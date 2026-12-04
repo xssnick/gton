@@ -281,6 +281,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	}
 	if cfg.LocalIndex != ObserverIndex {
 		e.voter = newVoterState(params.FirstBlockTimeout)
+		e.voter.validateAfterLocalParent = cfg.Workchain != -1 && cfg.RequireFullCollatedData
 	}
 	return e, nil
 }

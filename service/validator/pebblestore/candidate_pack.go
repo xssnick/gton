@@ -19,6 +19,7 @@ const (
 	candidatePackFileSuffix    = ".pack"
 	candidatePackPointerSize   = 1 + 4 + 8 + 4 + sha256.Size
 	candidatePackPointerV1     = byte(1)
+	candidatePackPointerV2     = byte(2)
 	candidatePackRecordHeader  = 4
 	defaultCandidatePackSize   = int64(1 << 30)
 )
@@ -26,10 +27,11 @@ const (
 var candidatePackMagic = [8]byte{'G', 'T', 'O', 'N', 'C', 'P', 'K', 1}
 
 type candidatePackPointer struct {
-	segment uint32
-	offset  uint64
-	size    uint32
-	hash    [sha256.Size]byte
+	legacyWire bool
+	segment    uint32
+	offset     uint64
+	size       uint32
+	hash       [sha256.Size]byte
 }
 
 type candidatePackFile struct {
@@ -270,7 +272,10 @@ func nextCandidatePackSegment(dir string) (uint32, error) {
 
 func encodeCandidatePackPointer(pointer candidatePackPointer) []byte {
 	value := make([]byte, candidatePackPointerSize)
-	value[0] = candidatePackPointerV1
+	value[0] = candidatePackPointerV2
+	if pointer.legacyWire {
+		value[0] = candidatePackPointerV1
+	}
 	binary.LittleEndian.PutUint32(value[1:5], pointer.segment)
 	binary.LittleEndian.PutUint64(value[5:13], pointer.offset)
 	binary.LittleEndian.PutUint32(value[13:17], pointer.size)
@@ -286,7 +291,7 @@ func decodeCandidatePackPointer(value []byte) (candidatePackPointer, error) {
 			len(value),
 		)
 	}
-	if value[0] != candidatePackPointerV1 {
+	if value[0] != candidatePackPointerV1 && value[0] != candidatePackPointerV2 {
 		return candidatePackPointer{}, fmt.Errorf(
 			"validator pebblestore: candidate pointer version %d",
 			value[0],
@@ -294,9 +299,10 @@ func decodeCandidatePackPointer(value []byte) (candidatePackPointer, error) {
 	}
 
 	pointer := candidatePackPointer{
-		segment: binary.LittleEndian.Uint32(value[1:5]),
-		offset:  binary.LittleEndian.Uint64(value[5:13]),
-		size:    binary.LittleEndian.Uint32(value[13:17]),
+		legacyWire: value[0] == candidatePackPointerV1,
+		segment:    binary.LittleEndian.Uint32(value[1:5]),
+		offset:     binary.LittleEndian.Uint64(value[5:13]),
+		size:       binary.LittleEndian.Uint32(value[13:17]),
 	}
 	copy(pointer.hash[:], value[17:])
 

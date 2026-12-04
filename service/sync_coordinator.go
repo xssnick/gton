@@ -10,6 +10,7 @@ import (
 
 	"github.com/xssnick/gton/service/blocksync"
 	"github.com/xssnick/gton/service/p2p"
+	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/state"
 	"github.com/xssnick/gton/service/storage"
 
@@ -140,6 +141,7 @@ func avgDuration(total time.Duration, count uint32) time.Duration {
 }
 
 type SyncCoordinator struct {
+	registryWatcher         *registry.Watcher
 	log                     zerolog.Logger
 	node                    *p2p.Node
 	blockSync               *blocksync.Service
@@ -211,6 +213,8 @@ type SyncCoordinator struct {
 	shardOverlayRunning         bool
 	shardOverlayReconcileMu     sync.Mutex
 	shardOverlayReconciledSeqno uint32
+	protectedRegistryHash       cell.Hash
+	protectedRegistry           *p2p.ProtectedOverlayRegistry
 	bindMu                      sync.Mutex
 	started                     bool
 	startOnce                   sync.Once
@@ -245,6 +249,7 @@ type SyncCoordinatorDependencies struct {
 }
 
 type SyncCoordinatorOptions struct {
+	RegistryWatcher                         *registry.Watcher
 	CurrentStatePublisher                   CurrentStatePublisher
 	LiveBlockCache                          *storage.LiveBlockCache
 	CurrentStatePublisherUsesLiveBlockCache bool
@@ -283,6 +288,7 @@ func NewSyncCoordinator(logger zerolog.Logger, deps SyncCoordinatorDependencies,
 		opts.MinSyncDiskFreeBytes = defaultMinSyncDiskFreeBytes
 	}
 	return &SyncCoordinator{
+		registryWatcher:                 opts.RegistryWatcher,
 		log:                             logger,
 		node:                            deps.Node,
 		blockSync:                       deps.BlockSync,
@@ -637,7 +643,7 @@ func (s *SyncCoordinator) processSyncedBlock(ctx context.Context, synced blocksy
 	// apply; preparing them ahead here turns the commit-stage resolve into a
 	// take of ready state-update cells.
 	if synced.Internal {
-		s.publishInternalNonfinalShardBlock(verified)
+		s.publishInternalNonfinalShardBlock(verified, !downloaded.NotarizedOnly)
 	}
 	s.prepareShardBlockAheadFromVerified(verified)
 	observation.PrepareDuration = time.Since(prepareStarted)

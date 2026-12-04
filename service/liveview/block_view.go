@@ -226,7 +226,7 @@ func (f *BlockView) BlockContext(now uint32, blockLT uint64) (*tvm.BlockContext,
 	}
 	return base.epoch.prepared.NewBlockContext(tvm.BlockOptions{
 		Now:           now,
-		BlockLT:       int64(blockLT),
+		BlockLTUint64: blockLT,
 		ConfigAddress: &base.configAddress,
 		PrevBlocks:    base.prevBlocks,
 		Libraries:     libraries,

@@ -51,7 +51,7 @@ func TestValidationDefersTheUpdateWalkPastTheMasterView(t *testing.T) {
 	artifact := candidateValidationArtifact(candidate)
 
 	prepared, err := prepareValidationCandidate(
-		t.Context(), artifact, req.CreatedBy, false, []PreviousBlock{req.Previous},
+		t.Context(), artifact, req.CreatedBy, collatedDataPolicy{}, []PreviousBlock{req.Previous},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +185,7 @@ func TestApplyPlansAreRecordedOnlyWhereOneIsApplied(t *testing.T) {
 		t.Context(),
 		candidateValidationArtifact(proven),
 		provenReq.CreatedBy,
-		true,
+		collatedDataPolicy{masterchain: true},
 		[]PreviousBlock{provenReq.Previous},
 	)
 	if err != nil {

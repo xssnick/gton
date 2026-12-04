@@ -23,7 +23,11 @@ func (s *overlaySubscription) startPeerWarmup(peer *overlayPeer) {
 	s.node.runAsync(func() {
 		defer peer.finishWarmup()
 
-		ctx, cancel := context.WithTimeout(s.node.runCtx, attachWarmupTimeout)
+		timeout := attachWarmupTimeout
+		if peer.isPending() {
+			timeout += overlayAdmissionAttempts * overlayAdmissionTimeout
+		}
+		ctx, cancel := context.WithTimeout(s.node.runCtx, timeout)
 		defer cancel()
 
 		s.warmupPeer(ctx, peer)
@@ -37,6 +41,9 @@ func (s *overlaySubscription) startPeerWarmup(peer *overlayPeer) {
 func (s *overlaySubscription) warmupPublicPeer(ctx context.Context, peer *overlayPeer) {
 	if s.spec.QueryCapabilities {
 		s.pingPeer(ctx, peer)
+		if peer.isPending() || s.peerByID(peer.id) != peer {
+			return
+		}
 	}
 	if ctx.Err() == nil && s.spec.RandomPeers {
 		s.exchangeRandomPeers(ctx, peer)
@@ -44,7 +51,11 @@ func (s *overlaySubscription) warmupPublicPeer(ctx context.Context, peer *overla
 }
 
 func (s *overlaySubscription) warmupCustomFixedPeer(ctx context.Context, peer *overlayPeer) {
-	s.sendCustomFixedNop(ctx, peer)
+	// QUIC establishment is already owned by prewarmQUICPeer, whose dial
+	// budget is independent of a short control-query timeout.
+	if !s.spec.UseQUIC {
+		s.sendCustomFixedNop(ctx, peer)
+	}
 }
 
 func (s *overlaySubscription) sendCustomFixedNop(ctx context.Context, peer *overlayPeer) {
@@ -174,7 +185,7 @@ func (s *overlaySubscription) exchangeRandomPeers(ctx context.Context, peer *ove
 
 	startedAt := time.Now()
 	var res overlay.NodesList
-	err = peer.overlay.Query(queryCtx, overlay.GetRandomPeers{
+	err = peer.queryTransport.Query(queryCtx, overlayPeerExchangeMaxAnswer, overlay.GetRandomPeers{
 		List: advertised,
 	}, &res)
 	if err != nil {
@@ -215,6 +226,9 @@ func (s *overlaySubscription) learnAdvertisedNodes(ctx context.Context, nodes []
 // rows that proved themselves, the write is refused rather than allowed to
 // displace one, and we do not spend a DHT lookup dialling it either.
 func (s *overlaySubscription) learnAdvertisedPeer(ctx context.Context, node overlay.NodeV2) {
+	if s.spec.isPublicShard() {
+		node.Certificate = overlay.EmptyMemberCertificate{}
+	}
 	identity, err := s.overlayNodeIdentity(node)
 	if err != nil || identity.self {
 		return
@@ -254,13 +268,28 @@ func (s *overlaySubscription) pingPublicPeers(ctx context.Context) {
 	s.runPeerMaintenance(ctx, s.pingTargets(), peerPingFanout, s.pingPeer)
 }
 
-func (s *overlaySubscription) pingPeer(ctx context.Context, peer *overlayPeer) {
-	queryCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
+func (p *overlayPeer) probeCapabilities(ctx context.Context, pending bool) (Capabilities, error) {
+	attempts, timeout := 1, time.Second
+	if pending {
+		attempts, timeout = overlayAdmissionAttempts, overlayAdmissionTimeout
+	}
+	var capabilities Capabilities
+	var err error
+	for range attempts {
+		queryCtx, cancel := context.WithTimeout(ctx, timeout)
+		err = p.queryTransport.Query(queryCtx, overlayPeerCapabilitiesMaxAnswer, GetCapabilities{}, &capabilities)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			break
+		}
+	}
+	return capabilities, err
+}
 
+func (s *overlaySubscription) pingPeer(ctx context.Context, peer *overlayPeer) {
 	startedAt := time.Now()
-	var res Capabilities
-	if err := peer.overlay.Query(queryCtx, GetCapabilities{}, &res); err != nil {
+	res, err := peer.probeCapabilities(ctx, peer.isPending())
+	if err != nil {
 		s.handlePeerQueryFailure(peer, err)
 		s.log.Debug().
 			Err(err).
@@ -269,6 +298,12 @@ func (s *overlaySubscription) pingPeer(ctx context.Context, peer *overlayPeer) {
 		return
 	}
 
+	compatible := peerEligibleVersion(res.VersionMajor, res.VersionMinor, 3, 3)
+	s.recordDirectoryCompatibility(peer.id, compatible)
+	if !compatible {
+		s.removePeerIfCurrent(peer)
+		return
+	}
 	peer.applyCapabilities(res)
 	if peer.querySuccess(time.Since(startedAt)) {
 		s.peerPromoted(peer)

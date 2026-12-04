@@ -72,32 +72,21 @@ func TestPrivateNetworkFastSyncUsesConsensusIdentity(t *testing.T) {
 	}
 }
 
-func TestPrivateNetworkFastSyncCertificatePersistsForDedicatedIdentity(t *testing.T) {
+func TestPrivateNetworkIgnoresLegacyCertificateSnapshot(t *testing.T) {
 	opts := privateNetworkTestOptions(t)
-	privateID := probeTestPeerID(t, opts.PrivateNetwork.PrivateKey)
-	issuer := newFastSyncMembershipTestIssuer(t, 0xb1)
-	certificate := fastSyncMembershipTestCertificate(t, issuer, privateID, 1, int32(time.Now().Add(time.Hour).Unix()))
-	store := &fastSyncCertificateTestStorage{}
-	snapshot, err := encodeFastSyncCertificateSnapshot([]overlay.MemberCertificate{certificate})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.snapshot = snapshot
+	store := &fastSyncCertificateTestStorage{snapshot: []byte{1, 2, 3}, loadErr: errors.New("obsolete snapshot read")}
 	opts.FastSyncCertificateStorage = store
 	node, err := New(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { node.EnterOffline("test complete"); waitForNodeStop(t, node) })
-	if len(node.privateNetwork.fastSyncCertificateSnapshot()) != 1 || store.deletes != 0 {
-		t.Fatal("loading the primary identity discarded the dedicated identity's stored certificate")
-	}
-	if len(node.fastSyncCertificateSnapshot()) != 0 {
-		t.Fatal("primary identity adopted the dedicated certificate")
+	if store.deletes != 0 || store.saves != 0 || !bytes.Equal(store.snapshot, []byte{1, 2, 3}) {
+		t.Fatal("legacy snapshot was modified")
 	}
 }
 
-func TestPrivateNetworkFastSyncLoopbackCertificateAndBlockServing(t *testing.T) {
+func TestPrivateNetworkFastSyncLoopbackRegistryAndBlockServing(t *testing.T) {
 	harness := startPrivateNetworkLoopback(t)
 	node, remote := harness.node, harness.remote
 	private := node.privateNetwork
@@ -106,6 +95,7 @@ func TestPrivateNetworkFastSyncLoopbackCertificateAndBlockServing(t *testing.T) 
 	copy(publicKey[:], issuer.public.Key)
 	state := FastSyncState{
 		Roster:                     NewFastSyncValidatorRoster(nil, []FastSyncValidator{{PublicKey: publicKey, ADNLID: remote.localID}}, nil),
+		Registry:                   &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{private.localID: {}}},
 		MasterchainPlumtreeEnabled: true,
 	}
 	for _, network := range []*Node{node, remote} {
@@ -113,40 +103,21 @@ func TestPrivateNetworkFastSyncLoopbackCertificateAndBlockServing(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	certificate := fastSyncMembershipTestCertificate(t, issuer, private.localID, 1, int32(time.Now().Add(time.Hour).Unix()))
-	peer, err := remote.gateway.RegisterClient(private.listenAddr, private.privKey.Public().(ed25519.PublicKey))
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if err = peer.SendCustomMessage(ctx, NewFastSyncMemberCertificate{ADNLID: private.localID[:], Certificate: certificate}); err != nil {
-		t.Fatal(err)
-	}
 	block := testStoredMasterBlockID(42)
-	var localSub *overlaySubscription
-	for localSub == nil {
-		localSub, err = node.fastSyncSubscriptionForBlock(block)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if localSub != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("certificate push did not create dedicated FastSync subscription")
-		case <-time.After(10 * time.Millisecond):
-		}
+	localSub, err := node.fastSyncSubscriptionForBlock(block)
+	if err != nil || localSub == nil {
+		t.Fatalf("dedicated registry subscription: %v", err)
 	}
 	if localSub.fastSync.spec.localValidator {
-		t.Fatal("certified collator was classified as validator")
+		t.Fatal("registered peer was classified as validator")
 	}
 	if _, err = node.resolvePublicBroadcastReceiver(localSub.spec.ShortID); !errors.Is(err, overlay.ErrBroadcastReceiverNotFound) {
 		t.Fatalf("FastSync receiver leaked onto primary identity: %v", err)
 	}
 	store := node.peerStorage.(*testPeerStore)
-	full := &storage.ServedBlockFull{ID: block, Block: []byte{1, 2, 3, 4}, Proof: []byte{5, 6, 7}}
+	full := &storage.ServedBlockFull{ID: block, Block: serializeCompressedBlockRoot(testPeerBlockRoot(t, block.Workchain, block.SeqNo)), Proof: []byte{5, 6, 7}}
 	if err = store.SaveBlockFull(full); err != nil {
 		t.Fatal(err)
 	}
@@ -155,14 +126,13 @@ func TestPrivateNetworkFastSyncLoopbackCertificateAndBlockServing(t *testing.T) 
 		t.Fatalf("remote overlay: %v", err)
 	}
 	connectPrivateNetworkLoopbackPeer(t, &PrivateOverlay{sub: localSub}, remote)
-	// Discovery must carry the certificate before the validator knows this
-	// collator, and makes the reverse ADNL/RLDP path eligible too.
+	// Exchange signed descriptors for the registered peers before connecting both directions.
 	localSub.exchangeFastSyncRandomPeers(ctx, localSub.peerByID(remote.localID))
 	connectPrivateNetworkLoopbackPeer(t, &PrivateOverlay{sub: remoteSub}, private)
 	remotePeer := remoteSub.peerByID(private.localID)
 	for _, protocol := range []string{"adnl", "rldp", "quic"} {
 		t.Run(protocol, func(t *testing.T) {
-			var answer tonnodeapi.DataFull
+			var answer DataFullCompressedV2
 			query := tonnodeapi.DownloadBlockFull{Block: block}
 			var queryErr error
 			switch protocol {
@@ -176,7 +146,8 @@ func TestPrivateNetworkFastSyncLoopbackCertificateAndBlockServing(t *testing.T) 
 			if queryErr != nil {
 				t.Fatal(queryErr)
 			}
-			if !bytes.Equal(answer.Block, full.Block) || !bytes.Equal(answer.Proof, full.Proof) {
+			_, blockBOC, err := decompressNetworkBlock(answer.BlockCompressed)
+			if err != nil || !bytes.Equal(blockBOC, full.Block) || !bytes.Equal(answer.Proof, full.Proof) {
 				t.Fatal("dedicated FastSync did not serve the shared chain store")
 			}
 		})

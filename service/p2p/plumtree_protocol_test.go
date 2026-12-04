@@ -331,12 +331,22 @@ func TestPlumtreeStatsPushPreflight(t *testing.T) {
 		t.Fatalf("parsed stats record = %+v, want %+v", parsed.Record, record)
 	}
 
+	if !bytes.Equal(boxed[4:36], source) {
+		t.Fatal("outgoing stats push wrapped its bare record in a constructor")
+	}
+	legacy := append(bytes.Clone(boxed[:4]), binary.LittleEndian.AppendUint32(nil, plumtreeStatsRecordConstructorID)...)
+	legacy = append(legacy, boxed[4:]...)
+	var old PlumtreeStatsPush
+	if err := parsePlumtreeMessage(&old, legacy); err != nil || !bytes.Equal(old.Record.Source, source) {
+		t.Fatalf("could not receive a legacy boxed stats push: %v", err)
+	}
+
 	oversizedSimple := record
 	oversizedSimple.EagerSimple = []int64{1, 2, 3, 4, 5}
 	oversizedRotating := record
 	oversizedRotating.EagerRotating = []int64{1, 2, 3, 4, 5}
 
-	const firstVectorCountOffset = 8 + sha256.Size + 8
+	const firstVectorCountOffset = 4 + sha256.Size + 8
 	hugeCount := bytes.Clone(boxed)
 	binary.LittleEndian.PutUint32(hugeCount[firstVectorCountOffset:], math.MaxUint32)
 

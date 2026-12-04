@@ -60,14 +60,19 @@ func (s *overlaySubscription) livePeerLimit() int {
 	if !s.spec.hasDirectoryTier() {
 		return s.peerLimit()
 	}
+	if s.spec.hasDirectoryTier() && s.node != nil && s.node.publicRebroadcast {
+		return max(maxLivePeersPerOverlay, s.node.publicRebroadcastFanout)
+	}
 	return maxLivePeersPerOverlay
 }
 
 func (s *overlaySubscription) peerLimit() int {
+	if s.spec.hasDirectoryTier() && s.node != nil && s.node.publicRebroadcast {
+		return max(600, s.node.publicRebroadcastFanout)
+	}
 	if s.spec.usesFastSyncRoster() {
-		expected := len(s.spec.FixedNodes) +
-			s.fastSync.spec.roster.rootCount()*
-				FastSyncMemberSlotCount
+		roster := s.fastSync.currentRoster()
+		expected := roster.Len() + s.fastSync.registryCount()
 		return max(maxPeersPerOverlay, expected)
 	}
 	if s.spec.rosterSizesPeerLimit() &&
@@ -86,7 +91,7 @@ func (s *overlaySubscription) peerReplacementCandidateLocked(candidateID PeerID,
 	evictID := PeerID{}
 	evictScore := -1.0
 	for id, peer := range s.peers {
-		if id == candidateID {
+		if id == candidateID || (s.plumtree != nil && s.plumtree.engine.isEager(id)) {
 			continue
 		}
 		if _, ok := protected[id]; ok {

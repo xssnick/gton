@@ -328,6 +328,11 @@ func collateWithWaves(
 // measured on the stand as +15% collated data over the reference on post-split
 // blocks). On these two zerostate-shaped fixtures the only such leaf is smaller
 // than the 36-byte pruned branch that now stands for it, hence +36 bytes each.
+//
+// The testnet update in 63fd327 recalculates storage usage when the previous
+// account records zero used cells. All five active accounts in each fixture
+// start that way. The resulting blocks grow by 12 bytes and the builder
+// advertises software version 18. The predecessor proof bytes stay identical.
 func assertBoundGolden(t *testing.T, candidate *Candidate, blockLen int, blockSum string, collatedLen int, collatedSum string) {
 	t.Helper()
 
@@ -433,7 +438,7 @@ func TestExternalTransactionLTClearsProcessedBoundAcrossExternalWaves(t *testing
 	}
 
 	assertBoundGolden(t, candidate,
-		5127, "155e13ff18cb2edb383b80848478a040a6d643c8e24cfcb601902ba2d2bcdadd",
+		5139, "39148e56128b08cd09c5bf0e482543ade318c5eda18bdaf513fa716f2b000fe2",
 		1197, "a4559892625dcd80bcc5be3ff1e3d962009e598c6da98c85665ae2527b3f2f4f")
 	assertBoundCandidateIsProofBacked(t, req, candidate)
 }
@@ -537,7 +542,7 @@ func TestExternalTransactionLTClearsBoundAdvancedByAnImportedMessage(t *testing.
 	}
 
 	assertBoundGolden(t, candidate,
-		5214, "218980f4c7192987efe0082d613c5a95cb380eac07b38b40b7223da08be91f0c",
+		5226, "f1fa040ac811e46195240a1597adb23ba725a40b09c610fa1b30a3f210327624",
 		1363, "bd11b15e6546b12ee4bea1530a4c3654af1c7439b6d7a2b09a2c561cdc5e526c")
 	assertBoundCandidateIsProofBacked(t, req, candidate)
 }

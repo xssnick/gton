@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/gton/service/validator/blockstats"
 	"github.com/xssnick/gton/service/validator/keyring"
@@ -57,6 +58,7 @@ type TrustedClient struct {
 }
 
 type Options struct {
+	VotingPolicy   *registry.VotingPolicyStore
 	ListenAddress  string
 	ServerKey      ed25519.PrivateKey
 	TrustedClients []TrustedClient
@@ -68,6 +70,7 @@ type Options struct {
 }
 
 type Server struct {
+	votingPolicy  *registry.VotingPolicyStore
 	listenAddress string
 	transport     *liteclient.Server
 	permissions   map[[32]byte]uint32
@@ -140,6 +143,7 @@ func New(options Options) (*Server, error) {
 		trustedClientIDs,
 	)
 	server := &Server{
+		votingPolicy:  options.VotingPolicy,
 		listenAddress: options.ListenAddress,
 		transport:     transport,
 		permissions:   permissions,
@@ -414,6 +418,31 @@ func (s *Server) execute(
 		}
 
 		return Signature{Signature: signature}
+
+	case SetRegistryVotingConfig:
+		if !hasPermission(permissions, PermissionModify) {
+			return controlError("not authorized")
+		}
+		if s.votingPolicy == nil {
+			return controlError("registry voting configuration is unavailable")
+		}
+		if err := s.votingPolicy.Set(request.Config); err != nil {
+			return controlError(err.Error())
+		}
+		return Success{}
+
+	case ShowRegistryVotingConfig:
+		if !hasPermission(permissions, PermissionDefault) {
+			return controlError("not authorized")
+		}
+		if s.votingPolicy == nil {
+			return controlError("registry voting configuration is unavailable")
+		}
+		config, err := s.votingPolicy.Config()
+		if err != nil {
+			return controlError(err.Error())
+		}
+		return config
 
 	case GetConfig:
 		if !hasPermission(permissions, PermissionDefault) {

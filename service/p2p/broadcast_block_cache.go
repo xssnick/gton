@@ -30,18 +30,19 @@ type broadcastBlockCache struct {
 }
 
 type broadcastBlockCacheEntry struct {
-	key          tnstore.BlockRootHash
-	element      *list.Element
-	block        ton.BlockIDExt
-	kind         string
-	blockBOC     []byte
-	proofBOC     []byte
-	isLink       bool
-	sourcePeerID PeerID
-	expiresAt    time.Time
-	bytes        int64
-	hot          *DownloadedBlock
-	hotExpiresAt time.Time
+	key           tnstore.BlockRootHash
+	element       *list.Element
+	block         ton.BlockIDExt
+	kind          string
+	blockBOC      []byte
+	proofBOC      []byte
+	isLink        bool
+	notarizedOnly bool
+	sourcePeerID  PeerID
+	expiresAt     time.Time
+	bytes         int64
+	hot           *DownloadedBlock
+	hotExpiresAt  time.Time
 	// signaturesVerifiedKey preserves DownloadedBlock.SignaturesVerifiedKey
 	// across the cache round-trip.
 	signaturesVerifiedKey []byte
@@ -69,6 +70,9 @@ func (c *broadcastBlockCache) storeEntry(entry *broadcastBlockCacheEntry, now ti
 	c.releaseExpiredHotLocked(now)
 
 	if old := c.entries[entry.key]; old != nil {
+		if !old.notarizedOnly && entry.notarizedOnly && !now.After(old.expiresAt) {
+			return
+		}
 		c.deleteEntryLocked(old)
 	}
 
@@ -189,6 +193,7 @@ func (e *broadcastBlockCacheEntry) downloaded(defaultKind string) (*DownloadedBl
 	if err != nil {
 		return nil, fmt.Errorf("decode cached %s block: %w", kind, err)
 	}
+	downloaded.NotarizedOnly = e.notarizedOnly
 	downloaded.SourcePeerID = e.sourcePeerID
 	downloaded.SignaturesVerifiedKey = append([]byte(nil), e.signaturesVerifiedKey...)
 

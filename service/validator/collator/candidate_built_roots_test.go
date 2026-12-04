@@ -93,7 +93,7 @@ func TestEmittedCandidateHandsItsBuiltRootsToValidation(t *testing.T) {
 	}
 
 	previous := []PreviousBlock{req.Previous}
-	borrowed, err := prepareValidationCandidate(t.Context(), artifact, req.CreatedBy, false, previous)
+	borrowed, err := prepareValidationCandidate(t.Context(), artifact, req.CreatedBy, collatedDataPolicy{}, previous)
 	if err != nil {
 		t.Fatalf("prepare the emitted candidate: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestEmittedCandidateHandsItsBuiltRootsToValidation(t *testing.T) {
 	// the same successor over the same predecessor.
 	decoded := artifact
 	decoded.blockRoot, decoded.collatedRoots = nil, nil
-	replayed, err := prepareValidationCandidate(t.Context(), decoded, req.CreatedBy, false, previous)
+	replayed, err := prepareValidationCandidate(t.Context(), decoded, req.CreatedBy, collatedDataPolicy{}, previous)
 	if err != nil {
 		t.Fatalf("prepare the same candidate from its bytes: %v", err)
 	}

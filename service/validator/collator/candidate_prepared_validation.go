@@ -87,6 +87,13 @@ type preparedValidationCandidate struct {
 	stateParsed bool
 }
 
+// A validator group fixes its proof policy at startup. Masterchain still
+// obtains its own predecessor locally when neighbor proofs are required.
+type collatedDataPolicy struct {
+	masterchain bool
+	requireFull bool
+}
+
 // prepareValidationCandidate performs the input-only stages for a consensus
 // candidate: it binds the codec's decoded roots or decodes the bytes once, then
 // decides which predecessor tree its successor will be built on. It deliberately
@@ -111,7 +118,7 @@ func prepareValidationCandidate(
 	ctx context.Context,
 	artifact CandidateArtifact,
 	createdBy [32]byte,
-	isMasterchain bool,
+	policy collatedDataPolicy,
 	previous []PreviousBlock,
 ) (*preparedValidationCandidate, error) {
 	p := &preparedValidationCandidate{resident: previous, previous: previous}
@@ -131,10 +138,10 @@ func prepareValidationCandidate(
 	}, artifact.blockRoot); err != nil {
 		return nil, err
 	}
-	if err := p.verifyCollated(artifact.collatedRoots); err != nil {
+	if err := p.verifyCollated(artifact.collatedRoots, policy.requireFull); err != nil {
 		return nil, err
 	}
-	if p.verified.collated.full && !isMasterchain {
+	if p.verified.collated.full && !policy.masterchain {
 		proven, err := provenPredecessorStates(&p.verified.collated, previous)
 		if err != nil {
 			return nil, err
@@ -217,7 +224,7 @@ func prepareVerificationCandidate(
 		return nil, err
 	}
 	p.stateRoot = candidate.State
-	if err := p.verifyCollated(nil); err != nil {
+	if err := p.verifyCollated(nil, config.capabilities&capFullCollatedData != 0); err != nil {
 		return nil, err
 	}
 	if err := p.bindConfig(ctx, config); err != nil {
@@ -345,11 +352,12 @@ func (p *preparedValidationCandidate) verifyCreator() error {
 // GenUtime. The byte path decodes them here first. One capsule owns both, so
 // collated data belonging to another block is not representable here and needs
 // no separate check.
-func (p *preparedValidationCandidate) verifyCollated(roots []*cell.Cell) error {
+func (p *preparedValidationCandidate) verifyCollated(roots []*cell.Cell, requireFull bool) error {
 	collated, err := verifyCollatedData(p.candidate, roots, p.verified.block.BlockInfo.GenUtime)
 	if err != nil {
 		return err
 	}
+	collated.full = requireFull || collated.full
 	p.verified.collated = collated
 
 	return nil

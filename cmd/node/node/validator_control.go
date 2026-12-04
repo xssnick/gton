@@ -38,6 +38,7 @@ func newValidatorControlFactory(
 
 		server, err := validatorcontrol.New(validatorcontrol.Options{
 			ListenAddress:  options.listenAddr,
+			VotingPolicy:   options.voting,
 			ServerKey:      options.serverKey,
 			TrustedClients: clients,
 			Keys:           keys,

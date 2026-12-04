@@ -20,8 +20,10 @@ import (
 
 // ChainStateRequest identifies the exact chain tips a backend must load.
 type ChainStateRequest struct {
-	Shard          groups.ShardID
-	Blocks         []ton.BlockIDExt
+	Shard  groups.ShardID
+	Blocks []ton.BlockIDExt
+	// MinMasterchain is the masterchain anchor established when the validator
+	// group activated. All state loads for that session carry the same anchor.
 	MinMasterchain ton.BlockIDExt
 	// Wait lets the backend block until a publication makes the tip readable,
 	// instead of reporting ErrBlockNotReady straight away. It replaces a caller
@@ -58,10 +60,9 @@ type ChainStateData struct {
 // ChainState is the local equivalent of consensus::ChainState. Its cells and
 // BOCs are immutable and shared between cached descendants.
 type ChainState struct {
-	shard          groups.ShardID
-	tips           []ChainTip
-	root           *cell.Cell
-	minMasterchain ton.BlockIDExt
+	shard groups.ShardID
+	tips  []ChainTip
+	root  *cell.Cell
 }
 
 func newChainState(request ChainStateRequest, data ChainStateData) (*ChainState, error) {
@@ -139,9 +140,8 @@ func newChainState(request ChainStateRequest, data ChainStateData) (*ChainState,
 	}
 
 	state := &ChainState{
-		shard:          request.Shard,
-		tips:           slices.Clone(data.Tips),
-		minMasterchain: request.MinMasterchain,
+		shard: request.Shard,
+		tips:  slices.Clone(data.Tips),
 	}
 	if len(data.Tips) == 2 {
 		if err := state.validateMergeTips(); err != nil {
@@ -233,8 +233,7 @@ func (s *ChainState) apply(artifact *CandidateArtifact) (*ChainState, error) {
 					Block:    root,
 					State:    next,
 				}},
-				root:           next,
-				minMasterchain: s.minMasterchain,
+				root: next,
 			}, nil
 		}
 	}
@@ -273,8 +272,7 @@ func (s *ChainState) apply(artifact *CandidateArtifact) (*ChainState, error) {
 			Block:    root,
 			State:    nextRoot,
 		}},
-		root:           nextRoot,
-		minMasterchain: s.minMasterchain,
+		root: nextRoot,
 	}, nil
 }
 
@@ -508,8 +506,7 @@ func (s *ChainState) validatedCandidateState(
 			Block:    successor.BlockRoot,
 			State:    nextRoot,
 		}},
-		root:           nextRoot,
-		minMasterchain: s.minMasterchain,
+		root: nextRoot,
 	}, nil
 }
 

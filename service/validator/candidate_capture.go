@@ -159,6 +159,7 @@ func (c *failedCandidateCapturer) capture(
 	candidate *simplex.Candidate,
 	artifact *CandidateArtifact,
 	parent *ChainState,
+	minMasterchain ton.BlockIDExt,
 	chain collator.MetricChain,
 	reason error,
 ) {
@@ -180,7 +181,7 @@ func (c *failedCandidateCapturer) capture(
 		return
 	}
 
-	path, err := c.write(candidate, artifact, parent, chain, reason)
+	path, err := c.write(candidate, artifact, parent, minMasterchain, chain, reason)
 	if err != nil {
 		if c.log != nil {
 			if event := c.log.Error(); event != nil {
@@ -267,6 +268,7 @@ func (c *failedCandidateCapturer) write(
 	candidate *simplex.Candidate,
 	artifact *CandidateArtifact,
 	parent *ChainState,
+	minMasterchain ton.BlockIDExt,
 	chain collator.MetricChain,
 	reason error,
 ) (string, error) {
@@ -341,10 +343,10 @@ func (c *failedCandidateCapturer) write(
 		for i := range parent.tips {
 			meta.Predecessors = append(meta.Predecessors, failedCandidateBlockIDOf(parent.tips[i].ID))
 		}
-		if parent.minMasterchain.SeqNo != 0 || len(parent.minMasterchain.RootHash) != 0 {
-			min := failedCandidateBlockIDOf(parent.minMasterchain)
-			meta.MinMasterchain = &min
-		}
+	}
+	if minMasterchain.SeqNo != 0 || len(minMasterchain.RootHash) != 0 {
+		min := failedCandidateBlockIDOf(minMasterchain)
+		meta.MinMasterchain = &min
 	}
 
 	encoded, err := json.MarshalIndent(meta, "", "  ")

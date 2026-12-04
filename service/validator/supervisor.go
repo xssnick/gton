@@ -118,11 +118,12 @@ type SessionConfig struct {
 	// AllCollators is the complete config-46 collator identity set. Unlike the
 	// delegation registry above, transport membership is not shard-roster
 	// filtered in the reference implementation.
-	AllCollators    [][32]byte
-	ShardPrefixLen  uint32
-	Protocol        SessionProtocol
-	CandidateLimits CandidateLimits
-	Identity        SessionIdentity
+	AllCollators            [][32]byte
+	ShardPrefixLen          uint32
+	Protocol                SessionProtocol
+	CandidateLimits         CandidateLimits
+	RequireFullCollatedData bool
+	Identity                SessionIdentity
 	// StorageID is the durable identity compared during reconciliation.
 	// Journal is its bound handle and is deliberately not interface-compared.
 	StorageID SessionStorageID
@@ -510,7 +511,14 @@ func (s *sessionSupervisor) pinCriticalSessionProtocols(
 ) {
 	for id, candidate := range next {
 		current, exists := previous[id]
-		if !exists || current.config.Protocol == candidate.config.Protocol {
+		if !exists || (current.config.RequireFullCollatedData == candidate.config.RequireFullCollatedData &&
+			current.config.Protocol == candidate.config.Protocol) {
+			continue
+		}
+		// The reference fixes the validation policy when it creates the group.
+		candidate.config.RequireFullCollatedData = current.config.RequireFullCollatedData
+		if current.config.Protocol == candidate.config.Protocol {
+			next[id] = candidate
 			continue
 		}
 
@@ -671,7 +679,7 @@ func (s *sessionSupervisor) desiredSessions(snapshot *groups.Snapshot) (map[sess
 		localKeys,
 		s.observerADNLIDs,
 	)
-	allCollators := groups.AllCollatorADNLIDs(snapshot.CollatorsByValidator)
+	allCollators := snapshot.CollatorIDs
 
 	var failures []sessionSpecError
 	add := func(group groups.Session, active bool) {
@@ -718,14 +726,8 @@ func (s *sessionSupervisor) desiredSessions(snapshot *groups.Snapshot) (map[sess
 			}
 			return
 		}
-		consensus := snapshot.Config.NewConsensus.Shard
-		if group.Shard.IsMasterchain() {
-			consensus = snapshot.Config.NewConsensus.Masterchain
-		}
-		// Protocol 0 has no pure non-validator identity. Protocol 1 keeps the
-		// identity for its block-sync observer even though it does not join the
-		// private consensus overlay.
-		if consensus == nil || !consensus.SupportedProtocol() || consensus.ProtocolVersion == 0 {
+		consensus := snapshot.Config.NewConsensus.ForWorkchain(group.Shard.Workchain)
+		if !consensus.SupportedProtocol() {
 			return
 		}
 
@@ -784,17 +786,7 @@ func (s *sessionSupervisor) buildDesiredSession(
 		)
 	}
 
-	consensus := snapshot.Config.NewConsensus.Shard
-	if group.Shard.IsMasterchain() {
-		consensus = snapshot.Config.NewConsensus.Masterchain
-	}
-	if consensus == nil {
-		return desiredSession{}, sessionSpecErrorf(
-			SessionSpecRejectionMissingSimplexConfig,
-			"validator session %x has no simplex config",
-			group.ID,
-		)
-	}
+	consensus := snapshot.Config.NewConsensus.ForWorkchain(group.Shard.Workchain)
 	if !consensus.SupportedProtocol() {
 		return desiredSession{}, sessionSpecErrorf(
 			SessionSpecRejectionUnsupportedSimplexProtocol,
@@ -844,18 +836,19 @@ func (s *sessionSupervisor) buildDesiredSession(
 
 	return desiredSession{
 		config: SessionConfig{
-			SessionID:            group.ID,
-			ExpectedStart:        group.ExpectedStart,
-			Shard:                group.Shard,
-			CatchainSeqno:        group.CatchainSeqno,
-			ValidatorSetHash:     group.ValidatorSetHash,
-			Validators:           group.Validators,
-			OverlayMembers:       overlayMembers,
-			AllCurrentValidators: snapshot.Config.AllCurrentValidators,
-			CollatorsByValidator: collatorsByValidator,
-			AllCollators:         allCollators,
-			ShardPrefixLen:       shardPrefixLen,
-			Protocol:             protocol,
+			SessionID:               group.ID,
+			ExpectedStart:           group.ExpectedStart,
+			Shard:                   group.Shard,
+			CatchainSeqno:           group.CatchainSeqno,
+			ValidatorSetHash:        group.ValidatorSetHash,
+			Validators:              group.Validators,
+			OverlayMembers:          overlayMembers,
+			AllCurrentValidators:    snapshot.Config.AllCurrentValidators,
+			CollatorsByValidator:    collatorsByValidator,
+			AllCollators:            allCollators,
+			ShardPrefixLen:          shardPrefixLen,
+			Protocol:                protocol,
+			RequireFullCollatedData: snapshot.Config.FullCollatedData,
 			CandidateLimits: CandidateLimits{
 				MaxBlockBytes:        snapshot.Config.MaxBlockSize,
 				MaxCollatedDataBytes: snapshot.Config.MaxCollatedDataSize,
@@ -1383,6 +1376,7 @@ func (s *sessionSupervisor) stopManaged(
 func sessionConfigChanged(previous, next SessionConfig) bool {
 	return previous.StorageID != next.StorageID ||
 		previous.ValidatorSetHash != next.ValidatorSetHash ||
+		previous.RequireFullCollatedData != next.RequireFullCollatedData ||
 		previous.CandidateLimits != next.CandidateLimits ||
 		!slices.Equal(previous.Validators, next.Validators) ||
 		!slices.Equal(previous.OverlayMembers, next.OverlayMembers) ||

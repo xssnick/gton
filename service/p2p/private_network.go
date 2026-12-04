@@ -161,8 +161,7 @@ func newPrivateNetwork(opts PrivateNetworkOptions, logger zerolog.Logger) (*Node
 		stopped:               make(chan struct{}),
 	}
 	n.privateOverlays = newPrivateOverlayRegistry(n)
-	// FastSync certificates are bound to the validator/collator ADNL identity.
-	n.pool = newPeerPool(n.gateway, n.resolvePublicBroadcastReceiver, n.handlePeerCustomMessage, n.peerRoutes)
+	n.pool = newPeerPool(n.gateway, n.resolvePublicBroadcastReceiver, n.peerRoutes)
 	n.pool.detachedQuery = &detachedQueryHandlers{
 		adnl: n.serveDetachedADNLQuery,
 		rldp: n.serveDetachedRLDPQuery,
@@ -177,7 +176,10 @@ func (n *Node) startPrivateNetwork(ctx context.Context) error {
 	private.runCtx, private.runCancel = context.WithCancel(ctx)
 	private.dht = n.dht
 	private.gateway.SetConnectionHandler(private.handleInboundPeer)
+	private.quicGateway.SetReceiveClassifier(private.quicReceiveClass)
+	private.quicGateway.SetPeerMTU(private.peerQUICMTU)
 	private.quicGateway.SetConnectionHandler(private.handleInboundQUICPeer)
+	private.quicGateway.SetInboundHandshakeHandler(private.handleInboundQUICHandshake)
 	if err := private.startGateway(); err != nil {
 		return fmt.Errorf("start private network gateways: %w", err)
 	}

@@ -7,6 +7,7 @@ import (
 	storage2 "github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
+	adnlquic "github.com/xssnick/tonutils-go/adnl/quic"
 	"github.com/xssnick/tonutils-go/ton"
 )
 
@@ -49,21 +50,31 @@ func adnlChannelStateLabel(state adnl.PeerChannelState) string {
 }
 
 type StatusSnapshot struct {
-	ListenAddr            string
-	QUICPeers             int
-	QUICPeersAccepted     uint64
-	Offline               bool
-	OfflineReason         string
-	LatestMasterchain     *ton.BlockIDExt
-	LatestBasechain       *ton.BlockIDExt
-	LatestBasechainShards []ton.BlockIDExt
-	Overlays              []OverlayStatusSnapshot
-	FECReceivers          []FECReceiverStatusSnapshot
-	Queues                []QueueStatusSnapshot
-	Rebroadcast           []RebroadcastStatusSnapshot
-	Broadcasts            []BroadcastStatusSnapshot
-	BroadcastDrops        []BroadcastDropStatusSnapshot
-	Plumtree              []PlumtreeStatusSnapshot
+	QUICFlood               []QUICFloodStatus
+	PublicRebroadcast       bool
+	PublicRebroadcastFanout int
+	PublicRelay             []PublicRelayStatus
+	PublicRelayExternal     [3]uint64 // relayed, no protected route, queue full
+	ListenAddr              string
+	QUICPeers               int
+	QUICPeersAccepted       uint64
+	Offline                 bool
+	OfflineReason           string
+	LatestMasterchain       *ton.BlockIDExt
+	LatestBasechain         *ton.BlockIDExt
+	LatestBasechainShards   []ton.BlockIDExt
+	Overlays                []OverlayStatusSnapshot
+	FECReceivers            []FECReceiverStatusSnapshot
+	Queues                  []QueueStatusSnapshot
+	Rebroadcast             []RebroadcastStatusSnapshot
+	Broadcasts              []BroadcastStatusSnapshot
+	BroadcastDrops          []BroadcastDropStatusSnapshot
+	Plumtree                []PlumtreeStatusSnapshot
+}
+
+type QUICFloodStatus struct {
+	Network string
+	Stats   adnlquic.FloodStats
 }
 
 type OverlayStatusSnapshot struct {
@@ -178,21 +189,29 @@ func (n *Node) StatusSnapshot() StatusSnapshot {
 		subscriptions = append(subscriptions, n.privateNetwork.subscriptionsSnapshot()...)
 	}
 	snapshot := StatusSnapshot{
-		ListenAddr:    n.listenAddr,
-		Offline:       n.IsOffline(),
-		OfflineReason: n.OfflineReason(),
-		Overlays:      make([]OverlayStatusSnapshot, 0, len(subscriptions)),
+		PublicRebroadcast: n.publicRebroadcast, PublicRebroadcastFanout: n.publicRebroadcastFanout, PublicRelay: n.publicRelayStats(),
+		PublicRelayExternal: [3]uint64{n.publicRelayExternal[0].Load(), n.publicRelayExternal[1].Load(), n.publicRelayExternal[2].Load()},
+		ListenAddr:          n.listenAddr,
+		Offline:             n.IsOffline(),
+		OfflineReason:       n.OfflineReason(),
+		Overlays:            make([]OverlayStatusSnapshot, 0, len(subscriptions)),
 	}
 
 	n.quicPeersMx.RLock()
 	snapshot.QUICPeers = len(n.quicPeers)
 	n.quicPeersMx.RUnlock()
 	snapshot.QUICPeersAccepted = n.quicPeersAccepted.Load()
+	if n.quicGateway != nil {
+		snapshot.QUICFlood = append(snapshot.QUICFlood, QUICFloodStatus{"public", n.quicGateway.FloodStats()})
+	}
 	if n.privateNetwork != nil {
 		n.privateNetwork.quicPeersMx.RLock()
 		snapshot.QUICPeers += len(n.privateNetwork.quicPeers)
 		n.privateNetwork.quicPeersMx.RUnlock()
 		snapshot.QUICPeersAccepted += n.privateNetwork.quicPeersAccepted.Load()
+		if gateway := n.privateNetwork.quicGateway; gateway != nil {
+			snapshot.QUICFlood = append(snapshot.QUICFlood, QUICFloodStatus{"validator", gateway.FloodStats()})
+		}
 	}
 
 	n.latestBlocksMx.RLock()

@@ -103,6 +103,7 @@ github.com/xssnick/raptorq v1.6.0/go.mod h1:mo5n6T4yaqZkNVMWonRuMS0tcyD4XQ6PwwTj
 github.com/xssnick/tonutils-go v1.18.1-0.20261001115605-60dbbadb3b59 h1:puJ5hFYlpr1FwCX9wIGIdU/LEGSSFrmuUE3yNubklSc=
 github.com/xssnick/tonutils-go v1.18.1-0.20261001115605-60dbbadb3b59/go.mod h1:AYKn7z6Jk+5VpkrxyDOvWCsJRTU7Dfb8xHZPzue6NhI=
 github.com/xssnick/tonutils-go v1.19.0/go.mod h1:ZsAIz1cnCT34A2XNuFKjmXUWNn6stnl9hkQYlyDIVks=
+github.com/xssnick/tonutils-go v1.19.1-0.20261104062101-beb6c4df5811/go.mod h1:ZsAIz1cnCT34A2XNuFKjmXUWNn6stnl9hkQYlyDIVks=
 github.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.2.1/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

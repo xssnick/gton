@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/rs/zerolog"
@@ -26,6 +27,15 @@ import (
 const blockContextCacheLimit = 8
 
 var ErrRejected = errors.New("external message was not accepted")
+
+func nextCheckBlockLT(stateLT uint64) (uint64, error) {
+	const alignment = uint64(1_000_000)
+	step := alignment - stateLT%alignment
+	if stateLT > math.MaxUint64-1-step {
+		return 0, errors.New("external message logical time exceeds the TVM range")
+	}
+	return stateLT + step, nil
+}
 
 type Store interface {
 	CurrentAccountBlocks(ctx context.Context, workchain int32, account []byte) (liveview.CurrentAccountBlockIDs, error)
@@ -133,12 +143,16 @@ func (c *Checker) Check(ctx context.Context, data []byte, msgCell *cell.Cell, ms
 		return CheckResult{}, err
 	}
 
-	block, err := c.blockContext(blocks, header, masterFragments)
+	blockLT, err := nextCheckBlockLT(header.GenLT)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	block, err := c.blockContext(blocks, header.GenUTime, blockLT, masterFragments)
 	if err != nil {
 		return CheckResult{}, err
 	}
 
-	accepted, err := c.checkAccepted(block, shardAccount, accountState, msgCell, msg, header)
+	accepted, err := c.checkAccepted(block, shardAccount, accountState, msgCell, msg, len(data), blockLT)
 	if err != nil {
 		return CheckResult{}, fmt.Errorf("%w: cannot run message on account: %w", ErrRejected, err)
 	}
@@ -152,7 +166,7 @@ func (c *Checker) Check(ctx context.Context, data []byte, msgCell *cell.Cell, ms
 	}, nil
 }
 
-func (c *Checker) checkAccepted(block *tvm.BlockContext, shardAccount *tlb.ShardAccount, accountState *tlb.AccountState, msgCell *cell.Cell, msg *tlb.ExternalMessage, header liveview.RunMethodShardHeader) (bool, error) {
+func (c *Checker) checkAccepted(block *tvm.BlockContext, shardAccount *tlb.ShardAccount, accountState *tlb.AccountState, msgCell *cell.Cell, msg *tlb.ExternalMessage, serializedSize int, blockLT uint64) (bool, error) {
 	account, err := tvm.PrepareParsedAccount(shardAccount, accountState, msg.DstAddr)
 	if err != nil {
 		return false, err
@@ -166,8 +180,9 @@ func (c *Checker) checkAccepted(block *tvm.BlockContext, shardAccount *tlb.Shard
 	}
 
 	return c.tvm.CheckExternalMessageAccepted(block, account, message, tvm.TransactionOptions{
-		LogicalTime: int64(header.GenLT + 2),
-		RandSeed:    randSeed(),
+		LogicalTimeUint64:             blockLT + 1,
+		ExternalMessageSerializedSize: uint64(serializedSize),
+		RandSeed:                      randSeed(),
 	})
 }
 
@@ -176,10 +191,10 @@ func (c *Checker) checkAccepted(block *tvm.BlockContext, shardAccount *tlb.Shard
 // validated another message against the same pair. The context carries only
 // block-scoped state (block time, prev blocks, config epoch, global
 // libraries); everything per-account or per-message is passed per call.
-func (c *Checker) blockContext(blocks liveview.CurrentAccountBlockIDs, header liveview.RunMethodShardHeader, master *liveview.BlockView) (*tvm.BlockContext, error) {
+func (c *Checker) blockContext(blocks liveview.CurrentAccountBlockIDs, now uint32, blockLT uint64, master *liveview.BlockView) (*tvm.BlockContext, error) {
 	key, ok := blockContextCacheKey(blocks)
 	if !ok {
-		return master.BlockContext(header.GenUTime, header.GenLT)
+		return master.BlockContext(now, blockLT)
 	}
 
 	c.mu.Lock()
@@ -191,7 +206,7 @@ func (c *Checker) blockContext(blocks liveview.CurrentAccountBlockIDs, header li
 	}
 	c.mu.Unlock()
 
-	block, err := master.BlockContext(header.GenUTime, header.GenLT)
+	block, err := master.BlockContext(now, blockLT)
 	if err != nil {
 		return nil, err
 	}

@@ -49,7 +49,7 @@ func TestPreparedValidationCandidateBuildsTheSuccessorOnTheProvenPredecessor(t *
 		t.Context(),
 		artifact,
 		req.CreatedBy,
-		request.Session.Shard.IsMasterchain(),
+		collatedDataPolicy{masterchain: request.Session.Shard.IsMasterchain()},
 		request.Previous,
 	)
 	if err != nil {
@@ -120,7 +120,7 @@ func TestPreparedValidationCandidateBuildsTheSuccessorOnTheProvenPredecessor(t *
 		t.Context(),
 		controlArtifact,
 		plainReq.CreatedBy,
-		control.Session.Shard.IsMasterchain(),
+		collatedDataPolicy{masterchain: control.Session.Shard.IsMasterchain()},
 		control.Previous,
 	)
 	if err != nil {

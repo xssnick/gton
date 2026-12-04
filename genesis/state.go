@@ -282,11 +282,10 @@ func buildValidatorRegistryAccount(genesisTime uint32) (*cell.Cell, *address.Add
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse embedded validator registry code: %w", err)
 	}
-	data := cell.BeginCell().
-		MustStoreUInt(0x9bc722a8, 32).
-		MustStoreDict(cell.NewDict(256)).
-		MustStoreUInt(0, 32).
-		EndCell()
+	data, err := tlb.ToCell(&tlb.ValidatorRegistryStorageV1{})
+	if err != nil {
+		return nil, nil, err
+	}
 	stateInit := &tlb.StateInit{Code: code, Data: data, Lib: cell.NewDict(256)}
 	registryAddress := stateInit.CalcAddress(-1)
 	storage := tlb.AccountStorage{

@@ -657,7 +657,12 @@ func TestStateResolverReplaysOnlyRecoveryCrashGap(t *testing.T) {
 
 	backend := newRuntimeTestBackend()
 	thirdReady := false
+	sessionAnchor := chainStateBlock(shard.Shard, 15, 0x53)
+	sessionAnchor.Workchain = -1
 	backend.load = func(_ context.Context, request ChainStateRequest) (ChainStateData, error) {
+		if !sameBlockID(request.MinMasterchain, sessionAnchor) {
+			return ChainStateData{}, errors.New("recovery requested a different masterchain anchor")
+		}
 		block := request.Blocks[0]
 		if block.SeqNo == 3 && !thirdReady {
 			return ChainStateData{}, ErrBlockNotReady
@@ -695,6 +700,7 @@ func TestStateResolverReplaysOnlyRecoveryCrashGap(t *testing.T) {
 	defer resolver.close()
 
 	start := runtimeTestStart()
+	start.MinMasterchain = sessionAnchor
 	start.Genesis[0].Workchain = -1
 	start.Genesis[0].Shard = -1 << 63
 	if err := resolver.start(context.Background(), start); err != nil {

@@ -27,17 +27,14 @@ const (
 	fastSyncPeerRetentionTTL    = time.Hour
 	fastSyncPeerFutureClockSkew = 60 * time.Second
 	// RandomPeerResultLimit matches OverlayImpl's getRandomPeersV2 bound.
-	RandomPeerResultLimit        = 4
+	RandomPeerResultLimit        = 3
 	fastSyncPeerDescriptorWindow = 10 * time.Second
-	// Matches OverlayImpl's ten bidirectional four-node peer exchanges per
+	// Matches OverlayImpl's ten bidirectional three-node peer exchanges per
 	// second retained for one descriptor window.
-	fastSyncPeerDescriptorLimit = 800
+	fastSyncPeerDescriptorLimit = 600
 )
 
 var (
-	errFastSyncMemberNodeCertificateRequired = errors.New(
-		"fast sync peer runtime: nonpermanent node requires member certificate",
-	)
 	errFastSyncPeerDescriptorsRateLimited = errors.New(
 		"fast sync peer runtime: advertised peer descriptor rate limit exceeded",
 	)
@@ -49,7 +46,6 @@ type PeerRuntimeCounts struct {
 	Alive             int
 	NonPermanent      int
 	AliveNonPermanent int
-	Membership        MembershipCounts
 }
 
 // PeerRuntime owns local and learned NodeV2 descriptors. It is safe for
@@ -61,7 +57,7 @@ type PeerRuntime struct {
 	privateKey ed25519.PrivateKey
 	localID    ID
 	overlayID  OverlayID
-	local      *localPeer
+	local      localPeer
 
 	peers             map[ID]*peerDescriptor
 	aliveNonPermanent []ID
@@ -74,30 +70,19 @@ type PeerRuntime struct {
 }
 
 type localPeer struct {
-	publicKey   [ed25519.PublicKeySize]byte
-	flags       uint32
-	certificate ownedMemberCertificate
+	publicKey [ed25519.PublicKeySize]byte
+	flags     uint32
 }
 
 type peerDescriptor struct {
-	publicKey   [ed25519.PublicKeySize]byte
-	signature   [ed25519.SignatureSize]byte
-	flags       uint32
-	version     int32
-	certificate ownedMemberCertificate
+	publicKey [ed25519.PublicKeySize]byte
+	signature [ed25519.SignatureSize]byte
+	flags     uint32
+	version   int32
 
 	permanent  bool
 	alive      bool
 	aliveIndex int
-}
-
-type ownedMemberCertificate struct {
-	present   bool
-	issuer    [ed25519.PublicKeySize]byte
-	flags     uint32
-	slot      int32
-	expireAt  int32
-	signature [ed25519.SignatureSize]byte
 }
 
 // NewPeerRuntime initializes descriptor state and enrolls the local node.
@@ -105,9 +90,7 @@ func NewPeerRuntime[SourceOverlay ID32](
 	privateKey ed25519.PrivateKey,
 	overlayID SourceOverlay,
 	localFlags uint32,
-	certificate any,
 	membership *Membership,
-	now time.Time,
 ) (*PeerRuntime, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf(
@@ -121,17 +104,7 @@ func NewPeerRuntime[SourceOverlay ID32](
 	copy(publicKeyValue[:], publicKey)
 	localID := ValidatorID[ID](publicKeyValue)
 
-	ownedCertificate, err := ownMemberCertificate(certificate)
-	if err != nil {
-		return nil, err
-	}
-	if err = enrollNode(
-		membership,
-		localID,
-		localFlags,
-		&ownedCertificate,
-		now,
-	); err != nil {
+	if err := membership.setFlags(localID, localFlags); err != nil {
 		return nil, fmt.Errorf(
 			"fast sync peer runtime: authorize local node: %w",
 			err,
@@ -149,53 +122,13 @@ func NewPeerRuntime[SourceOverlay ID32](
 			fastSyncPeerDescriptorLimit,
 		),
 	}
-	local := &localPeer{
-		flags:       localFlags,
-		certificate: ownedCertificate,
-	}
-	copy(local.publicKey[:], publicKey)
-	runtime.local = local
+	runtime.local = localPeer{publicKey: publicKeyValue, flags: localFlags}
 
 	return runtime, nil
 }
 
 func (r *PeerRuntime) LocalID() ID {
 	return r.localID
-}
-
-func (r *PeerRuntime) UpdateLocal(
-	flags uint32,
-	certificate any,
-	now time.Time,
-) error {
-	ownedCertificate, err := ownMemberCertificate(certificate)
-	if err != nil {
-		return err
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if err = enrollNode(
-		r.membership,
-		r.localID,
-		flags,
-		&ownedCertificate,
-		now,
-	); err != nil {
-		return fmt.Errorf(
-			"fast sync peer runtime: authorize local node: %w",
-			err,
-		)
-	}
-
-	local := &localPeer{
-		publicKey:   r.local.publicKey,
-		flags:       flags,
-		certificate: ownedCertificate,
-	}
-	r.local = local
-	return nil
 }
 
 func (r *PeerRuntime) LocalNode(
@@ -210,10 +143,9 @@ func (r *PeerRuntime) LocalNode(
 func (r *PeerRuntime) localNodeLocked(
 	now time.Time,
 ) (overlay.NodeV2, error) {
-	if err := r.membership.AuthorizeOmitted(r.localID, now); err != nil {
+	if !r.membership.Contains(r.localID) {
 		return overlay.NodeV2{}, fmt.Errorf(
-			"fast sync peer runtime: local node is not authorized: %w",
-			err,
+			"fast sync peer runtime: local node is not authorized: %w", ErrNotFound,
 		)
 	}
 
@@ -224,7 +156,7 @@ func (r *PeerRuntime) localNodeLocked(
 		Overlay:     r.overlayID[:],
 		Flags:       r.local.flags,
 		Version:     int32(now.Unix()),
-		Certificate: r.local.certificate.value(),
+		Certificate: overlay.EmptyMemberCertificate{},
 	}
 	if err := node.Sign(r.privateKey); err != nil {
 		return overlay.NodeV2{}, fmt.Errorf(
@@ -261,13 +193,7 @@ func (r *PeerRuntime) EnrollNode(
 	if existing != nil && candidate.version <= existing.version {
 		enrolledFlags = existing.flags
 	}
-	if err = enrollNode(
-		r.membership,
-		id,
-		enrolledFlags,
-		&candidate.certificate,
-		now,
-	); err != nil {
+	if err = r.membership.setFlags(id, enrolledFlags); err != nil {
 		return ID{}, fmt.Errorf(
 			"fast sync peer runtime: authorize node: %w",
 			err,
@@ -290,12 +216,6 @@ func (r *PeerRuntime) EnrollNode(
 		updated.signature = candidate.signature
 		updated.flags = candidate.flags
 		updated.version = candidate.version
-	}
-	if candidate.certificate.newerThan(
-		&existing.certificate,
-		now,
-	) {
-		updated.certificate = candidate.certificate
 	}
 	r.setPermanentLocked(id, &updated, candidate.permanent)
 	r.peers[id] = &updated
@@ -325,6 +245,9 @@ func (r *PeerRuntime) admitPeerDescriptor(
 		return nil, ID{}, ErrPeerIsLocal
 	}
 
+	if !r.membership.Contains(id) {
+		return nil, ID{}, ErrNotFound
+	}
 	r.recordPeerDescriptorLocked(now)
 	return candidate, id, nil
 }
@@ -376,32 +299,17 @@ func (r *PeerRuntime) SetAlive(id ID, alive bool) error {
 	return nil
 }
 
-func (r *PeerRuntime) updateRoster(
-	rootIDs,
-	permanentIDs []ID,
-	permanentFlags uint32,
-	now time.Time,
-) {
+func (r *PeerRuntime) UpdateMembership(permanent, registered []ID, permanentFlags uint32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.membership.updateRoster(rootIDs, permanentIDs, permanentFlags, now)
+	r.membership.replace(permanent, registered, permanentFlags)
 	for id, peer := range r.peers {
-		if !r.membership.Contains(id, now) {
+		if !r.membership.Contains(id) {
 			r.removePeerLocked(id, peer)
 			continue
 		}
-
-		permanent := r.membership.IsPermanent(id)
-		if permanent {
-			updated := *peer
-			updated.certificate = ownedMemberCertificate{}
-			r.setPermanentLocked(id, &updated, true)
-			r.peers[id] = &updated
-			continue
-		}
-
-		r.setPermanentLocked(id, peer, false)
+		r.setPermanentLocked(id, peer, r.membership.IsPermanent(id))
 	}
 }
 
@@ -415,7 +323,7 @@ func (r *PeerRuntime) Prune(now time.Time) int {
 			continue
 		}
 		if peerVersionValid(peer.version, now) &&
-			r.membership.AuthorizeOmitted(id, now) == nil {
+			r.membership.Contains(id) {
 			continue
 		}
 
@@ -470,7 +378,7 @@ func (r *PeerRuntime) RandomPeers(
 		id := r.aliveNonPermanent[index]
 		peer := r.peers[id]
 		if !peerRetained(peer.version, now) ||
-			r.membership.AuthorizeOmitted(id, now) != nil {
+			!r.membership.Contains(id) {
 			r.removePeerLocked(id, peer)
 			continue
 		}
@@ -492,7 +400,6 @@ func (r *PeerRuntime) Counts() PeerRuntimeCounts {
 		Alive:             r.aliveCount,
 		NonPermanent:      r.nonPermanentCount,
 		AliveNonPermanent: len(r.aliveNonPermanent),
-		Membership:        r.membership.counts(),
 	}
 }
 
@@ -594,16 +501,10 @@ func newPeerDescriptor(
 		)
 	}
 
-	certificate, err := ownMemberCertificate(node.Certificate)
-	if err != nil {
-		return nil, ID{}, err
-	}
-
 	descriptor := &peerDescriptor{
-		flags:       node.Flags,
-		version:     node.Version,
-		certificate: certificate,
-		aliveIndex:  -1,
+		flags:      node.Flags,
+		version:    node.Version,
+		aliveIndex: -1,
 	}
 	copy(descriptor.publicKey[:], publicKey.Key)
 	copy(descriptor.signature[:], node.Signature)
@@ -624,106 +525,8 @@ func (p *peerDescriptor) node(
 		Flags:       p.flags,
 		Version:     p.version,
 		Signature:   p.signature[:],
-		Certificate: p.certificate.value(),
+		Certificate: overlay.EmptyMemberCertificate{},
 	}
-}
-
-func ownMemberCertificate(
-	value any,
-) (ownedMemberCertificate, error) {
-	switch certificate := value.(type) {
-	case overlay.EmptyMemberCertificate:
-		return ownedMemberCertificate{}, nil
-	case overlay.MemberCertificate:
-		issuer, ok := certificate.IssuedBy.(keys.PublicKeyED25519)
-		if !ok {
-			return ownedMemberCertificate{}, fmt.Errorf(
-				"fast sync peer runtime: unsupported member certificate issuer type %T",
-				certificate.IssuedBy,
-			)
-		}
-		if len(issuer.Key) != ed25519.PublicKeySize {
-			return ownedMemberCertificate{}, fmt.Errorf(
-				"fast sync peer runtime: invalid member certificate issuer size %d",
-				len(issuer.Key),
-			)
-		}
-		if len(certificate.Signature) != ed25519.SignatureSize {
-			return ownedMemberCertificate{}, fmt.Errorf(
-				"fast sync peer runtime: invalid member certificate signature size %d",
-				len(certificate.Signature),
-			)
-		}
-
-		owned := ownedMemberCertificate{
-			present:  true,
-			flags:    certificate.Flags,
-			slot:     certificate.Slot,
-			expireAt: certificate.ExpireAt,
-		}
-		copy(owned.issuer[:], issuer.Key)
-		copy(owned.signature[:], certificate.Signature)
-		return owned, nil
-	default:
-		return ownedMemberCertificate{}, fmt.Errorf(
-			"fast sync peer runtime: unsupported member certificate type %T",
-			value,
-		)
-	}
-}
-
-func (c *ownedMemberCertificate) value() any {
-	if !c.present {
-		return overlay.EmptyMemberCertificate{}
-	}
-
-	return c.member()
-}
-
-func (c *ownedMemberCertificate) member() overlay.MemberCertificate {
-	return overlay.MemberCertificate{
-		IssuedBy: keys.PublicKeyED25519{
-			Key: c.issuer[:],
-		},
-		Flags:     c.flags,
-		Slot:      c.slot,
-		ExpireAt:  c.expireAt,
-		Signature: c.signature[:],
-	}
-}
-
-func (c *ownedMemberCertificate) newerThan(
-	current *ownedMemberCertificate,
-	now time.Time,
-) bool {
-	if !c.present {
-		return false
-	}
-	if !current.present || current.member().IsExpired(now) {
-		return true
-	}
-	return c.expireAt > current.expireAt
-}
-
-func enrollNode(
-	membership *Membership,
-	id ID,
-	flags uint32,
-	certificate *ownedMemberCertificate,
-	now time.Time,
-) error {
-	if certificate.present {
-		return membership.enrollCertifiedNode(
-			id,
-			flags,
-			certificate.member(),
-			now,
-		)
-	}
-	if !membership.IsPermanent(id) {
-		return errFastSyncMemberNodeCertificateRequired
-	}
-	return membership.updatePermanentNode(id, flags)
 }
 
 func peerVersionValid(version int32, now time.Time) bool {

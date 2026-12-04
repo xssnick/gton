@@ -102,7 +102,6 @@ type State struct {
 	LastKeyBlockSeqno uint32
 	ConfigRoot        *cell.Cell
 	Shards            []ShardDescription
-	configAddress     [32]byte
 	accounts          *tlb.ShardAccountsAugDict
 	shardIndex        map[ShardID]int
 }
@@ -192,9 +191,6 @@ func ParseState(input StateInput) (*State, error) {
 		shardIndex[shards[i].Shard] = i
 	}
 
-	var configAddress [32]byte
-	copy(configAddress[:], extra.ConfigParams.ConfigAddr)
-
 	return &State{
 		Block:             *input.Block.Copy(),
 		GenUTime:          shardState.GenUTime,
@@ -204,7 +200,6 @@ func ParseState(input StateInput) (*State, error) {
 		LastKeyBlockSeqno: lastKeySeqno,
 		ConfigRoot:        extra.ConfigParams.Config.Params.AsCell(),
 		Shards:            shards,
-		configAddress:     configAddress,
 		accounts:          shardState.Accounts.ShardAccounts,
 		shardIndex:        shardIndex,
 	}, nil

@@ -47,7 +47,7 @@ func (n *Node) resolvePeerAddresses(
 	ctx context.Context,
 	id PeerID,
 ) (*adnladdr.List, ed25519.PublicKey, error) {
-	return n.peerAddresses.resolve(ctx, n.dht, id, peerAddressCacheTTL)
+	return n.resolvePeerAddressesFresh(ctx, id, peerAddressCacheTTL)
 }
 
 func (n *Node) resolvePeerAddressesFresh(
@@ -55,6 +55,11 @@ func (n *Node) resolvePeerAddressesFresh(
 	id PeerID,
 	maxAge time.Duration,
 ) (*adnladdr.List, ed25519.PublicKey, error) {
+	if registry := n.chainNode().protectedRegistry.Load(); registry != nil {
+		if node, ok := registry.Addresses[id]; ok {
+			return node.Addresses, node.PublicKey, nil
+		}
+	}
 	return n.peerAddresses.resolve(ctx, n.dht, id, maxAge)
 }
 

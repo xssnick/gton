@@ -439,7 +439,8 @@ func verifyMasterSpecialEnvelope(
 	if err != nil {
 		return nil, fmt.Errorf("decode envelope: %v", err)
 	}
-	if envelope.current != envelope.destination || envelope.next != envelope.destination {
+	if envelope.current != envelope.destination || envelope.next != envelope.destination ||
+		envelope.value.CurAddr.UseDestBits != routingAddressBits || envelope.value.NextAddr.UseDestBits != routingAddressBits {
 		return nil, errors.New("message is not routed to its final destination")
 	}
 	if !target.ContainsPrefix(envelope.source) || !target.ContainsPrefix(envelope.destination) {

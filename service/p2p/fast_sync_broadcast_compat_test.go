@@ -48,7 +48,7 @@ func TestFastSyncPlumtreeFlagFiltersOnlyPlumtreeTargets(t *testing.T) {
 		node: newTestNode(t),
 		spec: overlaySpec{Kind: overlayKindFastSync},
 		fastSync: &fastSyncOverlayRuntime{membership: fastsync.NewMembership(
-			[]PeerID{peer.id}, []PeerID{peer.id}, overlayMemberDoNotReceivePlumtreeBroadcasts,
+			[]PeerID{peer.id}, nil, overlayMemberDoNotReceivePlumtreeBroadcasts,
 		)},
 		peers: map[PeerID]*overlayPeer{peer.id: peer},
 	})
@@ -97,19 +97,19 @@ func TestFastSyncLegacyOverlaysDoNotDeclinePlumtreeInMemberFlags(t *testing.T) {
 	}
 }
 
-func TestFastSyncCertifiedExternalBroadcastIngress(t *testing.T) {
+func TestFastSyncRegisteredExternalBroadcastIngress(t *testing.T) {
 	for _, fec := range []bool{false, true} {
 		name := "simple"
 		if fec {
 			name = "fec"
 		}
 		t.Run(name, func(t *testing.T) {
-			node, sub, issuer := newFastSyncExternalTestSubscription(t)
+			node, sub, _ := newFastSyncExternalTestSubscription(t)
 			sender := newTestNode(t)
 			admission := &testExternalMessageAdmission{}
 			node.externalMessageAdmission = admission
-			certificate := fastSyncMembershipTestCertificate(t, issuer, sender.localID, 1, int32(time.Now().Add(time.Hour).Unix()))
-			envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID, &certificate)
+			sub.fastSync.peers.UpdateMembership(fastSyncIDs(sub.fastSync.currentRoster().adnlIDsRef()), []fastsync.ID{fastsync.ID(sender.localID)}, sub.fastSync.spec.permanentFlags)
+			envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,7 +134,7 @@ func TestFastSyncCertifiedExternalBroadcastIngress(t *testing.T) {
 				t.Fatalf("external admission = %+v, want one remote priority-0 message", admission.events)
 			}
 			if sub.fastSync.permanent(sender.localID) {
-				t.Fatal("test sender must be a certified, non-validator FastSync member")
+				t.Fatal("test sender must be a registered, non-validator FastSync member")
 			}
 		})
 	}
@@ -146,7 +146,7 @@ func TestFastSyncExternalBroadcastRejectsInvalidAuthorityAndApplication(t *testi
 		sender := newTestNode(t)
 		admission := &testExternalMessageAdmission{}
 		node.externalMessageAdmission = admission
-		envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID, nil)
+		envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +206,7 @@ func TestFastSyncExternalSendUsesOrdinaryDeliveryAndKeepsPublicIsolation(t *test
 			fast := testOverlaySubscription(&overlaySubscription{
 				node:     node,
 				spec:     overlaySpec{Kind: overlayKindFastSync, ShortID: testPeerID("fast-overlay").Bytes()},
-				fastSync: &fastSyncOverlayRuntime{membership: fastsync.NewMembership(nil, []PeerID{fastPeer.id}, overlayMemberDoNotReceivePlumtreeBroadcasts)},
+				fastSync: &fastSyncOverlayRuntime{membership: fastsync.NewMembership([]PeerID{fastPeer.id}, nil, overlayMemberDoNotReceivePlumtreeBroadcasts)},
 				peers:    map[PeerID]*overlayPeer{fastPeer.id: fastPeer},
 			})
 			node.fastSyncSubscriptions[FastSyncShard{Workchain: 0, Shard: topShard}] = fast
@@ -307,7 +307,7 @@ func TestFastSyncBroadcastWireOmitsInternalTwoStepFlag(t *testing.T) {
 			sub := testOverlaySubscription(&overlaySubscription{
 				node:     node,
 				spec:     overlaySpec{Kind: overlayKindFastSync},
-				fastSync: &fastSyncOverlayRuntime{membership: fastsync.NewMembership(nil, []PeerID{peer.id}, 0)},
+				fastSync: &fastSyncOverlayRuntime{membership: fastsync.NewMembership([]PeerID{peer.id}, nil, 0)},
 				peers:    map[PeerID]*overlayPeer{peer.id: peer},
 			})
 			if !sub.enqueueRebroadcast(rebroadcastRequest{subscription: sub, kind: kind, payload: make([]byte, size), local: true}) {
@@ -365,8 +365,8 @@ func TestFastSyncOwnExternalRelaysOnceWithoutPoolReadmission(t *testing.T) {
 	}
 	relay := attachFastSyncSimpleRelayTestPeer(sub, issuer.id)
 	sender := newTestNode(t)
-	certificate := fastSyncMembershipTestCertificate(t, issuer, sender.localID, 1, int32(time.Now().Add(time.Hour).Unix()))
-	envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID, &certificate)
+	sub.fastSync.peers.UpdateMembership(fastSyncIDs(sub.fastSync.currentRoster().adnlIDsRef()), []fastsync.ID{fastsync.ID(sender.localID)}, sub.fastSync.spec.permanentFlags)
+	envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,8 +405,8 @@ func TestFastSyncSimpleRelayWaitsForApplicationAdmission(t *testing.T) {
 			}
 			node.externalMessageAdmission = admission
 			sender := newTestNode(t)
-			certificate := fastSyncMembershipTestCertificate(t, issuer, sender.localID, 1, int32(time.Now().Add(time.Hour).Unix()))
-			envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID, &certificate)
+			sub.fastSync.peers.UpdateMembership(fastSyncIDs(sub.fastSync.currentRoster().adnlIDsRef()), []fastsync.ID{fastsync.ID(sender.localID)}, sub.fastSync.spec.permanentFlags)
+			envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID)
 			if err != nil {
 				t.Fatal(err)
 			}

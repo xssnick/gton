@@ -187,7 +187,11 @@ func externalBroadcastCostBytes(targets []externalMessageTarget, payloadLen int)
 			payloadSize:  payloadLen,
 			local:        true,
 		}
-		cost += int64(payloadLen) * int64(target.sub.rebroadcastFanoutForRequest(req))
+		fanout := target.sub.rebroadcastFanoutForRequest(req)
+		if tree := target.sub.plumtree; tree != nil && !target.sub.spec.floodsWholeRoster() {
+			tree.engine.simpleEager.Range(func(key, value any) bool { fanout++; return true })
+		}
+		cost += int64(payloadLen) * int64(fanout)
 	}
 	return cost
 }

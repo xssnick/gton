@@ -1091,7 +1091,7 @@ func TestAcceptedPublicExternalDoesNotFanOutToCustomOverlay(t *testing.T) {
 	}
 }
 
-func TestAcceptedShardBlockBroadcastFansOutToCustomOverlay(t *testing.T) {
+func TestLegacyShardDescriptionIsAcceptedWithoutCrossOverlayFanout(t *testing.T) {
 	node := newTestNode(t)
 	publicSpec := overlaySpec{
 		Name:    "basechain",
@@ -1129,16 +1129,15 @@ func TestAcceptedShardBlockBroadcastFansOutToCustomOverlay(t *testing.T) {
 	}
 	node.acceptBroadcast(*accepted)
 
-	got, ok := customPeer.localRebroadcastQueue.TryPop()
-	if !ok {
-		t.Fatal("expected custom overlay fanout")
+	if event, ok := node.eventQueue.TryPop(); !ok || event.ShardDescription == nil || !event.Block.Equals(&block) {
+		t.Fatal("legacy shard description was not delivered")
 	}
-	if got.kind != "tonNode.newShardBlockBroadcast" || !got.local {
-		t.Fatalf("unexpected custom fanout request: %#v", got)
+	if _, ok := customPeer.localRebroadcastQueue.TryPop(); ok {
+		t.Fatal("legacy shard description was re-originated on a custom overlay")
 	}
 }
 
-func TestPendingBlockBroadcastDecodeFansOutToCustomOverlay(t *testing.T) {
+func TestPendingLegacyBlockDecodeKeepsNotarizationWithoutCrossOverlayFanout(t *testing.T) {
 	node := newTestNode(t)
 	publicSpec := overlaySpec{
 		Name:    "basechain",
@@ -1218,12 +1217,14 @@ func TestPendingBlockBroadcastDecodeFansOutToCustomOverlay(t *testing.T) {
 	if _, ok := target.rebroadcastQueue.TryPop(); ok {
 		t.Fatal("pending completion repeated same-overlay rebroadcast")
 	}
-	snapshot, ok := customSub.twoStepQueueStatusSnapshot()
-	if !ok {
-		t.Fatal("custom two-step queue was not initialized")
+	if event, ok := node.eventQueue.TryPop(); !ok || event.Downloaded == nil || !event.Downloaded.NotarizedOnly || !event.Block.Equals(&block) {
+		t.Fatal("legacy notarized block was not delivered with its certificate status")
 	}
-	if snapshot.Items != 1 {
-		t.Fatalf("custom fanout queue items = %d, want 1", snapshot.Items)
+	if snapshot, ok := customSub.twoStepQueueStatusSnapshot(); ok && snapshot.Items != 0 {
+		t.Fatal("pending legacy block was re-originated on a custom overlay")
+	}
+	if _, ok := customPeer.localRebroadcastQueue.TryPop(); ok {
+		t.Fatal("pending legacy block reached custom overlay FEC")
 	}
 }
 
@@ -1670,56 +1671,6 @@ func testExternalMessageBOCWithBody(t *testing.T, value uint64) []byte {
 	return root.ToBOCWithOptions(cell.BOCSerializeOptions{WithCRC32C: false})
 }
 
-// blockOverlayRouteFanoutKey feeds overlayFanoutDeduper, so its shape is a
-// dedup contract and not just a log string: it must stay per (route, class,
-// chain position) and must not distinguish competing blocks at one position.
-func TestBlockOverlayFanoutKeyIsPerRouteClassAndChainPosition(t *testing.T) {
-	block := ton.BlockIDExt{
-		Workchain: -1,
-		Shard:     topShard,
-		SeqNo:     7,
-		RootHash:  bytes.Repeat([]byte{0x01}, 32),
-		FileHash:  bytes.Repeat([]byte{0x02}, 32),
-	}
-	fork := block
-	fork.RootHash = bytes.Repeat([]byte{0x03}, 32)
-	fork.FileHash = bytes.Repeat([]byte{0x04}, 32)
-
-	key := blockOverlayRouteFanoutKey(blockOverlayFanoutRoutePublic, "block", block)
-	if want := "public:block:" + tnstore.FormatBlockRef(block); key != want {
-		t.Fatalf("fanout key = %q, want %q", key, want)
-	}
-	if got := blockOverlayRouteFanoutKey(blockOverlayFanoutRoutePublic, "block", fork); got != key {
-		t.Fatalf("competing block at the same position got key %q, want the shared %q", got, key)
-	}
-	if got := blockOverlayRouteFanoutKey(blockOverlayFanoutRoutePublic, "candidate", block); got == key {
-		t.Fatalf("candidate class shares the block class key %q", key)
-	}
-	if got := blockOverlayRouteFanoutKey(blockOverlayFanoutRouteFastSync, "block", block); got == key {
-		t.Fatalf("FastSync route shares the public route key %q", key)
-	}
-	if candidate := blockOverlayRouteFanoutKey(blockOverlayFanoutRouteCustom, "candidate", block); candidate ==
-		blockOverlayRouteFanoutKey(blockOverlayFanoutRouteCustom, "block", block) {
-		t.Fatalf("generic custom candidate and full-block keys match: %q", candidate)
-	}
-	if candidate := blockOverlayRouteFanoutKey(blockOverlayFanoutRouteFastSync, "candidate", block); candidate ==
-		blockOverlayRouteFanoutKey(blockOverlayFanoutRouteFastSync, "block", block) {
-		t.Fatalf("generic FastSync candidate and full-block keys match: %q", candidate)
-	}
-
-	next := block
-	next.SeqNo++
-	if got := blockOverlayRouteFanoutKey(blockOverlayFanoutRoutePublic, "block", next); got == key {
-		t.Fatalf("next seqno shares the key %q", key)
-	}
-
-	shard := block
-	shard.Workchain = 0
-	if got := blockOverlayRouteFanoutKey(blockOverlayFanoutRoutePublic, "block", shard); got == key {
-		t.Fatalf("other workchain shares the key %q", key)
-	}
-}
-
 // The Plumtree-only flag must reject a payload before parsing or hashing it.
 func TestFastSyncDeclinedPlumtreeBroadcastsAreDropped(t *testing.T) {
 	node := newTestNode(t)
@@ -1771,5 +1722,54 @@ func TestFastSyncDeclinedPlumtreeBroadcastsAreDropped(t *testing.T) {
 	zeroValued := &fastSyncOverlayRuntime{}
 	if zeroValued.declinesPlumtreeBroadcasts() {
 		t.Fatal("a zero-valued runtime must read as receiving, not declining")
+	}
+}
+
+func TestPublicCandidateBeforeProtectedCopyStillAllowsVerifiedPublicRelay(t *testing.T) {
+	n := newTestNode(t)
+	n.publicRebroadcast = true
+	public := testOverlaySubscription(&overlaySubscription{
+		node: n, spec: overlaySpec{Name: "public", Kind: overlayKindPublicShard, ShortID: []byte{1}}, log: discardLogger(),
+	})
+	protected := testOverlaySubscription(&overlaySubscription{
+		node: n, spec: overlaySpec{Name: "protected", Kind: overlayKindFastSync, ShortID: []byte{2}}, log: discardLogger(),
+		fastSync: &fastSyncOverlayRuntime{},
+	})
+	block := testBlockFinalityCandidate(t, 88)
+	wire, err := serializeBlockCandidateBroadcast(BlockCandidatePublication{
+		Block: block.ID, BlockBOC: block.BlockBOC, CatchainSeqno: 17, ValidatorSetHash: 31,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg tonnodeapi.NewBlockCandidateBroadcastCompressedV2
+	if _, err = tl.Parse(&msg, wire, true); err != nil {
+		t.Fatal(err)
+	}
+	classify := func(sub *overlaySubscription, data tonnodeapi.NewBlockCandidateBroadcastCompressedV2, identity byte) broadcastResult {
+		t.Helper()
+		result, err := sub.classifyBroadcastPayload(nil, data,
+			newKnownIdentifiedBroadcastPayload(wire, bytes.Repeat([]byte{identity}, 32)), DeliveryPlumtree, true, testPeerID("peer"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	first := classify(public, msg, 1)
+	if first.disposition != broadcastDispositionAccept || first.accepted.relayCandidate != nil {
+		t.Fatal("public ingress should only install the candidate")
+	}
+	n.acceptBroadcast(first.accepted)
+
+	invalid := msg
+	invalid.Compressed = []byte{0x23, 0x42}
+	if rejected := classify(protected, invalid, 2); rejected.disposition != broadcastDispositionIgnore {
+		t.Fatal("a corrupt protected copy inherited public verification")
+	}
+	second := classify(protected, msg, 3)
+	candidate := second.accepted.relayCandidate
+	if second.disposition != broadcastDispositionAccept || candidate == nil || candidate.CatchainSeqno != 17 || candidate.ValidatorSetHash != 31 ||
+		!candidate.Block.Equals(&block.ID) || !bytes.Equal(candidate.BlockBOC, block.BlockBOC) {
+		t.Fatal("a verified protected copy did not carry the canonical candidate to the public relay")
 	}
 }

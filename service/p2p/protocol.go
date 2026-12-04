@@ -16,11 +16,8 @@ func init() {
 	tl.Register(BlockDescriptionEmpty{}, "tonNode.blockDescriptionEmpty = tonNode.BlockDescription")
 	tl.Register(BlockDescription{}, "tonNode.blockDescription id:tonNode.blockIdExt = tonNode.BlockDescription")
 	tl.Register(GetNextBlockDescription{}, "tonNode.getNextBlockDescription prev_block:tonNode.blockIdExt = tonNode.BlockDescription")
-	tl.Register(DownloadNextBlockFull{}, "tonNode.downloadNextBlockFull prev_block:tonNode.blockIdExt = tonNode.DataFull")
 	tl.Register(KeyBlocks{}, "tonNode.keyBlocks blocks:(vector tonNode.blockIdExt) incomplete:Bool error:Bool = tonNode.KeyBlocks")
 	tl.Register(GetNextKeyBlockIDs{}, "tonNode.getNextKeyBlockIds block:tonNode.blockIdExt max_size:int = tonNode.KeyBlocks")
-	tl.Register(DataFullCompressed{}, "tonNode.dataFullCompressed id:tonNode.blockIdExt flags:# compressed:bytes is_link:Bool = tonNode.DataFull")
-	tl.Register(DataFullCompressedV2{}, "tonNode.dataFullCompressedV2 id:tonNode.blockIdExt flags:# proof:bytes block_compressed:bytes is_link:Bool = tonNode.DataFull")
 	tl.Register(Success{}, "tonNode.success = tonNode.Success")
 	tl.Register(ImportedMsgQueueLimits{}, "tonNode.importedMsgQueueLimits max_bytes:int max_msgs:int = ImportedMsgQueueLimits")
 	tl.Register(OutMsgQueueProof{}, "tonNode.outMsgQueueProof queue_proofs:bytes block_state_proofs:bytes msg_counts:(vector int) = tonNode.OutMsgQueueProof")
@@ -48,9 +45,13 @@ type GetNextBlockDescription struct {
 	PrevBlock ton.BlockIDExt `tl:"struct"`
 }
 
-type DownloadNextBlockFull struct {
-	PrevBlock ton.BlockIDExt `tl:"struct"`
-}
+// These exported names predate the shared tonutils-go node schema. Aliases
+// preserve existing Go type assertions and one registration per wire ID.
+type DownloadNextBlockFull = tonnodeapi.DownloadNextBlockFull
+type DownloadNextBlocksFull = tonnodeapi.DownloadNextBlocksFull
+type NextBlocksFull = tonnodeapi.NextBlocksFull
+type DataFullCompressed = tonnodeapi.DataFullCompressed
+type DataFullCompressedV2 = tonnodeapi.DataFullCompressedV2
 
 type KeyBlocks struct {
 	Blocks     []ton.BlockIDExt `tl:"vector struct"`
@@ -61,21 +62,6 @@ type KeyBlocks struct {
 type GetNextKeyBlockIDs struct {
 	Block   ton.BlockIDExt `tl:"struct"`
 	MaxSize int32          `tl:"int"`
-}
-
-type DataFullCompressed struct {
-	ID         ton.BlockIDExt `tl:"struct"`
-	Flags      uint32         `tl:"flags"`
-	Compressed []byte         `tl:"bytes"`
-	IsLink     bool           `tl:"bool"`
-}
-
-type DataFullCompressedV2 struct {
-	ID              ton.BlockIDExt `tl:"struct"`
-	Flags           uint32         `tl:"flags"`
-	Proof           []byte         `tl:"bytes"`
-	BlockCompressed []byte         `tl:"bytes"`
-	IsLink          bool           `tl:"bool"`
 }
 
 type Success struct{}

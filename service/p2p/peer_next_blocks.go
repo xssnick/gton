@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/pierrec/lz4/v4"
 	tnstore "github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton"
@@ -19,20 +18,6 @@ const (
 
 var errNextBlocksFullSizeLimit = errors.New("next blocks full size limit reached")
 
-func init() {
-	tl.Register(DownloadNextBlocksFull{}, "tonNode.downloadNextBlocksFull prev_block:tonNode.blockIdExt max_blocks:int = tonNode.NextBlocksFull")
-	tl.Register(NextBlocksFull{}, "tonNode.nextBlocksFull blocks:(vector tonNode.DataFull) = tonNode.NextBlocksFull")
-}
-
-type DownloadNextBlocksFull struct {
-	PrevBlock ton.BlockIDExt `tl:"struct"`
-	MaxBlocks int32          `tl:"int"`
-}
-
-type NextBlocksFull struct {
-	Blocks []any `tl:"vector struct boxed [tonNode.dataFull,tonNode.dataFullCompressed,tonNode.dataFullCompressedV2,tonNode.dataFullEmpty]"`
-}
-
 type nextBlocksFullBuilder struct {
 	blocks    []any
 	totalSize int
@@ -44,8 +29,8 @@ func newNextBlocksFullBuilder(maxBlocks uint32) *nextBlocksFullBuilder {
 	}
 }
 
-func (b *nextBlocksFullBuilder) add(block DataFullCompressed) error {
-	size := dataFullCompressedWireSize(block)
+func (b *nextBlocksFullBuilder) add(block DataFullCompressedV2) error {
+	size := dataFullCompressedV2WireSize(block)
 	if len(b.blocks) > 0 &&
 		(b.totalSize > nextBlocksFullMaxAggregateBytes ||
 			size > nextBlocksFullMaxAggregateBytes-b.totalSize) {
@@ -61,14 +46,21 @@ func (b *nextBlocksFullBuilder) sizeLimitReached() bool {
 	return b.totalSize > nextBlocksFullMaxAggregateBytes
 }
 
-func dataFullCompressedWireSize(block DataFullCompressed) int {
+func dataFullCompressedV2WireSize(block DataFullCompressedV2) int {
 	const fixedSize = 4 + 80 + 4 + 4 // constructor + blockIdExt + flags + Bool
 
-	size := 1 + len(block.Compressed)
-	if len(block.Compressed) >= 0xfe {
-		size += 3
+	return fixedSize + tlBytesWireSize(len(block.Proof)) + tlBytesWireSize(len(block.BlockCompressed))
+}
+
+func tlBytesWireSize(length int) int {
+	switch {
+	case length < 0xfe:
+		return (1 + length + 3) &^ 3
+	case length < 1<<24:
+		return (4 + length + 3) &^ 3
+	default:
+		return (8 + length + 3) &^ 3
 	}
-	return fixedSize + (size+3)&^3
 }
 
 func (s *overlaySubscription) serveNextBlocksFull(
@@ -103,7 +95,7 @@ func (s *overlaySubscription) serveNextBlocksFull(
 			break
 		}
 
-		block, err := compressNextBlockFull(full)
+		block, err := compressBlockFull(full)
 		if err != nil {
 			break
 		}
@@ -120,37 +112,31 @@ func (s *overlaySubscription) serveNextBlocksFull(
 	return NextBlocksFull{Blocks: builder.blocks}, nil
 }
 
-func compressNextBlockFull(full *tnstore.ServedBlockFull) (DataFullCompressed, error) {
-	proofRoot, err := cell.FromBOC(full.Proof)
+func parseBlockForCompression(boc []byte) ([]*cell.Cell, int, error) {
+	roots, cells, err := cell.FromBOCMultiRootReader(cell.NewBOCNoCopyReader(boc), cell.BOCParseOptions{NoCopyPayload: true})
 	if err != nil {
-		return DataFullCompressed{}, fmt.Errorf("parse block proof: %w", err)
+		return nil, 0, err
 	}
-	blockRoot, err := cell.FromBOC(full.Block)
+	if len(roots) != 1 {
+		return nil, 0, fmt.Errorf("block BOC contains %d roots, want one", len(roots))
+	}
+	return roots, len(cells), nil
+}
+
+func compressBlockFull(full *tnstore.ServedBlockFull) (DataFullCompressedV2, error) {
+	roots, count, err := parseBlockForCompression(full.Block)
 	if err != nil {
-		return DataFullCompressed{}, fmt.Errorf("parse block data: %w", err)
+		return DataFullCompressedV2{}, fmt.Errorf("parse block data: %w", err)
 	}
 
-	data, err := cell.ToBOCWithOptionsErr(
-		[]*cell.Cell{proofRoot, blockRoot},
-		cell.BOCSerializeOptions{WithCRC32C: true},
-	)
+	compressed, err := cell.CompressBOCWithCellHint(roots, cell.CompressionImprovedStructureLZ4, nil, count)
 	if err != nil {
-		return DataFullCompressed{}, fmt.Errorf("serialize block proof and data: %w", err)
+		return DataFullCompressedV2{}, fmt.Errorf("compress block data: %w", err)
 	}
-
-	compressed := make([]byte, lz4.CompressBlockBound(len(data)))
-	size, err := lz4.CompressBlock(data, compressed, nil)
-	if err != nil {
-		return DataFullCompressed{}, fmt.Errorf("compress block proof and data: %w", err)
-	}
-	if size == 0 {
-		return DataFullCompressed{}, errors.New("compress block proof and data: empty result")
-	}
-
-	return DataFullCompressed{
-		ID:         full.ID,
-		Flags:      0,
-		Compressed: compressed[:size],
-		IsLink:     false,
+	return DataFullCompressedV2{
+		ID:              full.ID,
+		Proof:           full.Proof,
+		BlockCompressed: compressed,
+		IsLink:          full.IsLink,
 	}, nil
 }

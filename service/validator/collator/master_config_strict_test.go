@@ -2,6 +2,7 @@ package collator
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math/big"
@@ -493,5 +494,42 @@ func TestPrepareConfigRejectsNonminimalCreateFee(t *testing.T) {
 		if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "nonminimal") {
 			t.Fatalf("nonminimal creation fee: %v", err)
 		}
+	}
+}
+
+func TestValidatorRegistryRoleConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		add, remove, period uint64
+		valid               bool
+	}{
+		{1, 10000, 2, true}, {10000, 1, 120, true}, {0, 1, 2, false}, {1, 10001, 2, false}, {1, 1, 1, false},
+	} {
+		roles := cell.NewDict(5)
+		role := cell.BeginCell().MustStoreUInt(0xe19f2d29, 32).MustStoreUInt(tc.add, 16).MustStoreUInt(tc.remove, 16).MustStoreUInt(30, 32).EndCell()
+		if err := roles.Set(cell.BeginCell().MustStoreUInt(1, 5).EndCell(), role); err != nil {
+			t.Fatal(err)
+		}
+		cfg := cell.BeginCell().MustStoreUInt(0x3601163f, 32).MustStoreSlice(make([]byte, 32), 256).
+			MustStoreBoolBit(true).MustStoreSlice(make([]byte, 32), 256).MustStoreDict(roles).
+			MustStoreUInt(120, 32).MustStoreCoins(9000000000).MustStoreUInt(tc.period, 32).EndCell()
+		if err := validateKnownConfigParameter(cfg, 46); (err == nil) != tc.valid {
+			t.Fatalf("roles %+v: %v", tc, err)
+		}
+	}
+}
+
+// Testnet config 46 at masterchain seqno 99801159.
+func TestValidateValidatorRegistryTestnet99801159(t *testing.T) {
+	const boc = "te6cckEBBAEAWAABYzYBFj8YEzEgAgRVH3awVXgStK6ii0X+AlE8bDZpXVFTReI9V0AAA4QUCVAvkAAAAAliAQIB0gIDABk4Z8tKRoLGgsAAABkgABk4Z8tKQ0FDQUAAABkg2BCDFw=="
+	raw, err := base64.StdEncoding.DecodeString(boc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	param, err := cell.FromBOC(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateKnownConfigParameter(param, tlb.ConfigParamValidatorRegistry); err != nil {
+		t.Fatal(err)
 	}
 }

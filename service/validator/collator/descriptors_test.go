@@ -55,10 +55,14 @@ func TestDescriptorBatchRejectsDuplicateMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	c := &collation{limits: newBlockLimitStatus(blockLimits{}, 0, nil, 0, 0)}
 	var batch descriptorBatch
-	batch.addKeyed(descriptorKey(msg), value)
-	batch.addKeyed(descriptorKey(msg), value)
-	err = batch.flush(dict.AugmentedDictionary)
+	for range 2 {
+		if err := c.insert(&batch, msg, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = batch.flush(dict.AugmentedDictionary, c.limits)
 	if err == nil {
 		t.Fatal("a batch holding the same message twice must be rejected")
 	}
@@ -69,13 +73,26 @@ func TestDescriptorBatchRejectsDuplicateMessage(t *testing.T) {
 
 	// And against what the dictionary already holds, not just within the batch.
 	var first descriptorBatch
-	first.addKeyed(descriptorKey(msg), value)
-	if err = first.flush(dict.AugmentedDictionary); err != nil {
+	c.limits = newBlockLimitStatus(blockLimits{}, 0, nil, 0, 0)
+	if err = c.insert(&first, msg, value); err != nil {
+		t.Fatal(err)
+	}
+	committed := *c.limits
+	committed.pendingDescriptors = 0
+	if delta := c.limits.estimatedBytes() - committed.estimatedBytes(); delta != 160 {
+		t.Fatalf("pending descriptor estimate is %d bytes", delta)
+	}
+	if err = first.flush(dict.AugmentedDictionary, c.limits); err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
+	if c.limits.pendingDescriptors != 0 {
+		t.Fatal("committed descriptor is still charged as pending")
+	}
 	var again descriptorBatch
-	again.addKeyed(descriptorKey(msg), value)
-	if err = again.flush(dict.AugmentedDictionary); err == nil {
+	if err = c.insert(&again, msg, value); err != nil {
+		t.Fatal(err)
+	}
+	if err = again.flush(dict.AugmentedDictionary, c.limits); err == nil {
 		t.Fatal("re-inserting a message already in the dictionary must be rejected")
 	}
 }

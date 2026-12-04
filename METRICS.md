@@ -24,6 +24,7 @@ Choose the file for the Grafana screen you are using:
 
 | Dashboard | V2 JSON Model editor | Dashboards → New → Import |
 | --- | --- | --- |
+| Public rebroadcaster | [rebroadcaster_metrics.json](rebroadcaster_metrics.json) | [rebroadcaster_metrics_calssic.json](rebroadcaster_metrics_calssic.json) |
 | Node | [metrics.json](metrics.json) | [metrics_calssic.json](metrics_calssic.json) |
 | Validator | [validator_metrics.json](validator_metrics.json) | [validator_metrics_calssic.json](validator_metrics_calssic.json) |
 | Collator | [collator_metrics.json](collator_metrics.json) | [collator_metrics_calssic.json](collator_metrics_calssic.json) |
@@ -37,6 +38,30 @@ including support for Grafana versions with incompatible V2 import handling.
 They contain the same panels and queries. The import selection initializes the
 **Data source** variable; panels and job/instance filters follow that variable.
 Update both formats together when changing dashboard content.
+
+## Public rebroadcaster
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `gton_rebroadcaster_enabled` | gauge | none | Public relay mode, enabled with `--public-rebroadcast`. |
+| `gton_rebroadcaster_configured_fanout` | gauge | none | Public Plumtree fanout configured by `--public-rebroadcast-fanout`, default 50. |
+| `gton_rebroadcaster_arrivals_total` | counter | `chain`, `type`, `source` | Accepted candidates and finality certificates before cross-overlay deduplication. |
+| `gton_rebroadcaster_broadcasts_total` | counter | `chain`, `type`, `source` | Blocks or certificates originated into public Plumtree. |
+| `gton_rebroadcaster_last_broadcast_timestamp_seconds` | gauge | `chain`, `type` | Unix time of the latest successful origination. |
+| `gton_rebroadcaster_external_messages_total` | counter | `result` | Outcomes of forwarding public external messages to their protected shard (`relayed`, `no_protected_route`, `queue_full`). |
+
+## QUIC resource limits
+
+The `network` label identifies the public gateway or the dedicated validator gateway.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `gton_quic_flood_closed_total` | counter | `network`, `code` | Local guard closes for inactivity (`ok`), reserved access (`forbidden`), stream churn (`too_many_requests`) or memory pressure (`service_unavailable`). |
+| `gton_quic_flood_ordinary_egress_bytes` | gauge | `network` | Bytes reserved by ordinary outbound application writes and streams. A one-way send releases its reservation when its write and FIN finish locally. |
+| `gton_quic_flood_incoming_bytes` | gauge | `network`, `class` | Incoming payload bytes currently charged to the ordinary or reserved budget, including payloads held by active handlers. |
+| `gton_quic_flood_buffered_bytes` | gauge | `network`, `class` | Payload under reassembly on authenticated inbound connections. |
+| `gton_quic_flood_inflight_bytes` | gauge | `network`, `class` | Payload and processing reservations held until the inbound handler returns. |
+| `gton_quic_flood_reserved_only` | gauge | `network` | One while the gateway accepts only authenticated reserved peers for inbound connections. |
 
 ## Liteserver
 

@@ -40,20 +40,9 @@ import (
 // restart A holds only the connection B opened, and a broadcast A originates
 // must wait for A's own dial rather than drop B's part.
 //
-// An external A sends while B is down for longer than the QUIC handshake
-// timeout fails the shared dial, and A's route to B is then failing behind a
-// 10-30 s retry gate. B's new connection to A once it is back reopens the
-// route (authenticatedQUICPeer.reopenFailingRoute), so the next external waits
-// for A's redial instead of being dropped until the gate expires
-// (TestCustomQUICInboundPathReopensFailingRoute).
-//
-// Not covered, and not asserted here (see reopenFailingRoute): externals
-// written to the zombie outbound connection a crash leaves behind; a crash
-// while A held only B's inbound connection, where B's new connection joins
-// that live path without a handler and A's failed dial keeps the route gated;
-// B coming back in the last ~2 s of an in-flight dial of A's, where the
-// handler runs before that dial's failure is recorded; and a B that never
-// dials A.
+// An authenticated connection from B clears A's failed-dial cooldown. The
+// fixed roster starts one background probe so the next local external can
+// wait for the outbound path to B.
 
 // TestCustomQUICFirstLocalBroadcastAfterPeerRestartIsDelivered: B restarts
 // gracefully (same key, same UDP port) and re-establishes its own connection to
@@ -87,7 +76,7 @@ func TestCustomQUICFirstLocalBroadcastAfterPeerCrashIsDelivered(t *testing.T) {
 
 // TestCustomQUICInboundPathReopensFailingRoute: B stays down long enough for
 // the dial A's external starts to fail on the handshake idle timeout, so A's
-// route to B is failing behind the 10 s retry gate and B's address is stale. B
+// route to B is failing behind the first retry window and B's address is stale. B
 // comes back on the same port and dials A; that new path reopens the route,
 // and A's next external, sent at once, reaches B. Without the reopen it is
 // dropped until the gate expires.
@@ -115,8 +104,7 @@ func TestCustomQUICInboundPathReopensFailingRoute(t *testing.T) {
 
 	h.returnRemote(t)
 	h.awaitInboundPath(t)
-	// The handler registers the path before it reopens the route; an external
-	// sent in between would meet the failing route and be dropped.
+	// The physical handshake resets the route before the path is registered.
 	quicRestartWait(t, time.Second, "B's new path to reopen A's route", func() bool {
 		return !route.QUICDialFailing()
 	})
@@ -128,9 +116,6 @@ func TestCustomQUICInboundPathReopensFailingRoute(t *testing.T) {
 	}
 	if !h.remote.awaitDelivery(payload, 5*time.Second) {
 		t.Fatalf("first external after B came back did not reach B\nlogs:\n%s", h.logs.String())
-	}
-	if elapsed := time.Since(failedAt); elapsed >= peerRouteRetryPolicy.MinDelay {
-		t.Fatalf("external delivered %s after the failed dial, past the retry gate", elapsed)
 	}
 
 	if route.QUICDialFailing() {
@@ -194,6 +179,7 @@ func newQUICRestartHarness(t *testing.T, prewarm bool) *quicRestartHarness {
 	// Production wiring from node_lifecycle.go: the gateway calls this for
 	// every new (local, peer) path, inbound or outbound.
 	node.quicGateway.SetConnectionHandler(node.handleInboundQUICPeer)
+	node.quicGateway.SetInboundHandshakeHandler(node.handleInboundQUICHandshake)
 	nodeAddr := startQUICOutboundTestGateway(t, node.quicGateway)
 	t.Cleanup(func() {
 		cancelRun()

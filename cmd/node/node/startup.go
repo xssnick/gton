@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -24,6 +25,8 @@ import (
 	nodeconfig "github.com/xssnick/gton/cmd/node/config"
 	"github.com/xssnick/gton/internal/logutil"
 	"github.com/xssnick/gton/service/hooks"
+	"github.com/xssnick/gton/service/p2p"
+	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/validator"
 	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/keyring"
@@ -350,6 +353,14 @@ func runConfiguredNode(startOpts startupOptions, cfg nodeconfig.Config, extensio
 
 			return 1
 		}
+		runOpts.Registry.Keys = validatorKeys
+		runOpts.Registry.RegisterCollators = validatorOpts.RegisterCollators
+		runOpts.Registry.Voting, err = registry.OpenVotingPolicy(filepath.Join(validatorDir, "registry-voting-config.json"))
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to open validator registry voting configuration")
+			return 1
+		}
+		validatorOpts.Control.voting = runOpts.Registry.Voting
 		validatorOpts.Extension.Keys = validatorKeys
 		if cfg.ConsensusADNL != nil && cfg.ConsensusADNL.Enabled {
 			if err = validateValidatorADNL(validatorKeys.Entries(), collationIdentity.keyID, time.Now()); err != nil {
@@ -388,14 +399,15 @@ func runConfiguredNode(startOpts startupOptions, cfg nodeconfig.Config, extensio
 			Msg("configured validator")
 
 		localValidator = &localValidatorComposition{
-			options:         validatorOpts.Extension,
-			runtime:         validatorRuntime,
-			keys:            validatorKeys,
-			control:         validatorOpts.Control,
-			delegations:     validatorStore.Validator(),
-			collatorStorage: validatorStore.Collator(),
-			collatorKeys:    collationIdentity.keys,
-			collatorKeyID:   collationIdentity.keyID,
+			preferredCollators: validatorOpts.Collators,
+			options:            validatorOpts.Extension,
+			runtime:            validatorRuntime,
+			keys:               validatorKeys,
+			control:            validatorOpts.Control,
+			delegations:        validatorStore.Validator(),
+			collatorStorage:    validatorStore.Collator(),
+			collatorKeys:       collationIdentity.keys,
+			collatorKeyID:      collationIdentity.keyID,
 		}
 	}
 
@@ -477,7 +489,8 @@ func runConfiguredNode(startOpts startupOptions, cfg nodeconfig.Config, extensio
 
 	if localValidator != nil || standaloneCollator != nil {
 		runOpts.RetainMasterchainHistory = true
-		runOpts.P2P.DisablePublicExternalMessages = true
+		runOpts.P2P.DisablePublicExternalMessages = !runOpts.P2P.PublicRebroadcast
+		runOpts.P2P.ValidatorOrCollator = true
 		extensionFactories = append(extensionFactories, newValidatorStackFactory(validatorStackComposition{
 			localValidator:     localValidator,
 			standaloneCollator: standaloneCollator,
@@ -558,10 +571,43 @@ func parseNodeFlags(args []string, stderr io.Writer) (startupOptions, cliCommand
 	liteQueryWorkersFlag := flags.Int("liteserver-query-workers", 0, "liteserver query worker goroutines, 0 uses tonutils default")
 	archiveCheckpointPeriodFlag := flags.Duration("archive-checkpoint-period", runOpts.ArchiveCheckpointPeriod, "archive catch-up current-state checkpoint max interval")
 	archivePrefetchWindowsFlag := flags.Int("archive-prefetch-windows", runOpts.ArchivePrefetchWindows, "archive catch-up imported window prefetch depth, 0 uses the default")
+	flags.StringVar(&runOpts.P2P.PlumtreeStatsFile, "collect-plumtree-stats", "", "append public and protected Plumtree topology records to a rotating JSONL file")
+	flags.StringVar(&runOpts.P2P.PlumtreeStatsFile, "plumtree-stats-file", "", "file for public and protected Plumtree topology records")
+	flags.BoolVar(&runOpts.P2P.PublicRebroadcast, "public-rebroadcast", false, "relay protected and custom block broadcasts to public shard overlays")
+	flags.IntVar(&runOpts.P2P.PublicRebroadcastFanout, "public-rebroadcast-fanout", 50, "number of public Plumtree destinations per part")
+	flags.Func("public-rebroadcast-certificate", "public overlay short ID in hex and boxed overlay certificate in base64, separated by = (repeatable)", func(value string) error {
+		idText, certText, ok := strings.Cut(value, "=")
+		if !ok {
+			return errors.New("expected OVERLAY_HEX=CERT_BASE64")
+		}
+		rawID, err := hex.DecodeString(idText)
+		if err != nil {
+			return err
+		}
+		id, err := p2p.NewPeerID(rawID)
+		if err != nil {
+			return err
+		}
+		cert, err := base64.StdEncoding.DecodeString(certText)
+		if err != nil {
+			return err
+		}
+		if runOpts.P2P.PublicRebroadcastCertificates == nil {
+			runOpts.P2P.PublicRebroadcastCertificates = make(map[p2p.PeerID][]byte)
+		}
+		if _, exists := runOpts.P2P.PublicRebroadcastCertificates[id]; exists {
+			return fmt.Errorf("duplicate certificate for overlay %x", rawID)
+		}
+		runOpts.P2P.PublicRebroadcastCertificates[id] = cert
+		return nil
+	})
 	if err := flags.Parse(args); err != nil {
 		return startupOptions{}, cliCommands{}, err
 	}
 
+	if runOpts.P2P.PublicRebroadcastFanout <= 0 {
+		return startupOptions{}, cliCommands{}, errors.New("public-rebroadcast-fanout must be positive")
+	}
 	startOpts.ConfigFile = resolveConfigPath(*configPath)
 	startOpts.DataDir = strings.TrimSpace(*dataDirFlag)
 	startOpts.GlobalConfigFile = strings.TrimSpace(*globalConfigFileFlag)

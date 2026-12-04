@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl"
+	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 	"github.com/xssnick/tonutils-go/tl"
@@ -67,7 +68,7 @@ func newPeerEndpointFixture(t *testing.T, endpoint peerEndpoint) *peerEndpointFi
 	gateway := adnl.NewGatewayWithNetManager(gatewayKey, manager)
 	gateway.SetAddressList(nil)
 	node := &Node{
-		pool:    newPeerPool(gateway, nil, nil, nil),
+		pool:    newPeerPool(gateway, nil, nil),
 		peerUse: map[PeerID]peerUse{},
 	}
 
@@ -182,13 +183,51 @@ func TestAcquirePeerEndpointReusesCanonicalAddressWhileDownloading(t *testing.T)
 	}
 }
 
+func TestQUICOnlyPeerCanAcquireUDPRouteLater(t *testing.T) {
+	endpoint := peerEndpoint{quicAddr: "127.0.0.1:22151"}
+	fixture := newPeerEndpointFixture(t, endpoint)
+	if fixture.peer.adnl.RemoteAddr() != "" || fixture.peer.route.QUICAddress() != endpoint.quicAddr {
+		t.Fatalf("QUIC-only peer registered with UDP %q and QUIC %q", fixture.peer.adnl.RemoteAddr(), fixture.peer.route.QUICAddress())
+	}
+	endpoint.adnlAddr = "127.0.0.1:21151"
+	peer, release, err := fixture.node.acquirePeerEndpoint(fixture.peer.id, endpoint, fixture.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if peer != fixture.peer || fixture.sendRoute(t) != endpoint.adnlAddr {
+		t.Fatal("UDP discovery did not update the existing identity")
+	}
+}
+
+func TestRegistryUpdatesAttachedPeerRoutes(t *testing.T) {
+	fixture := newPeerEndpointFixture(t, peerEndpoint{quicAddr: "127.0.0.1:22150"})
+	registry := &ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{
+		fixture.peer.id: {PublicKey: fixture.pub, Addresses: &adnladdr.List{Addresses: []adnladdr.Address{
+			adnladdr.UDP{IP: net.IPv4(127, 0, 0, 1), Port: 21152},
+			adnladdr.QUIC{IP: net.IPv4(127, 0, 0, 1), Port: 23001},
+		}}},
+	}}
+	fixture.node.replaceProtectedRegistry(registry)
+	if addr := fixture.peer.route.QUICAddress(); addr != "127.0.0.1:23001" {
+		t.Fatalf("registry QUIC endpoint = %s", addr)
+	}
+	if route := fixture.sendRoute(t); route != "127.0.0.1:21152" {
+		t.Fatalf("registry UDP endpoint = %s", route)
+	}
+	fixture.node.replaceProtectedRegistry(nil)
+	if fixture.node.protectedRegistry.Load() != nil {
+		t.Fatal("revocation retained static registry addresses")
+	}
+}
+
 func TestAcquireArchivePeerEndpointDoesNotEnterLiveAccounting(t *testing.T) {
 	fixture := newPeerEndpointFixture(t, peerEndpoint{
 		adnlAddr: "127.0.0.1:21151",
 		quicAddr: "127.0.0.1:22151",
 	})
 
-	peer, release, err := fixture.node.acquireArchivePeerEndpoint(fixture.peer.id, "127.0.0.1:21152", fixture.pub)
+	peer, release, err := fixture.node.acquireArchivePeerEndpoint(fixture.peer.id, peerEndpoint{adnlAddr: "127.0.0.1:21152"}, fixture.pub)
 	if err != nil {
 		t.Fatalf("acquire archive endpoint: %v", err)
 	}

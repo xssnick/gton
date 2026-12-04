@@ -2,6 +2,7 @@ package validator
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
@@ -448,6 +449,19 @@ func TestCandidateCodecBroadcastEmptyAndV2CanonicalWire(t *testing.T) {
 		}
 	})
 
+	t.Run("state-backed compression is not used for Simplex", func(t *testing.T) {
+		payload, err := tl.Serialize(simplex.ValidatorSessionCompressedCandidateV2{
+			Source: make([]byte, 32), RootHash: make([]byte, 32),
+			Data: []byte{byte(cell.CompressionImprovedStructureLZ4WithState)},
+		}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = codec.decodePayload(payload); err == nil || !strings.Contains(err.Error(), "state-backed compression") {
+			t.Fatalf("decode state-backed candidate: %v", err)
+		}
+	})
+
 	t.Run("compressed v2", func(t *testing.T) {
 		v1Config := config
 		v1Config.Protocol.ProtocolVersion = 1
@@ -517,7 +531,7 @@ func TestCandidateCodecBroadcastEmptyAndV2CanonicalWire(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(wire, canonical) {
-			t.Fatal("v2 broadcast did not materialize baseline byte-canonical wire")
+			t.Fatal("V2 broadcast did not materialize its canonical wire")
 		}
 	})
 }
@@ -873,5 +887,64 @@ func assertCandidateArtifactEqual(t *testing.T, got, want *CandidateArtifact) {
 		!bytes.Equal(got.Candidate.Signature, want.Candidate.Signature) ||
 		!bytes.Equal(got.BlockBOC, want.BlockBOC) || !bytes.Equal(got.CollatedData, want.CollatedData) {
 		t.Fatalf("candidate artifact changed during round trip\ngot:  %+v\nwant: %+v", got.Candidate, want.Candidate)
+	}
+}
+
+func TestRestoredLegacyCandidateIsMigratedBeforeServing(t *testing.T) {
+	config, key := runtimeTestConfig(resolverTestSessionTag, &runtimeTestJournal{})
+	artifact := runtimeOrdinaryArtifact(t, config, key, 3, simplex.Genesis())
+	current, err := simplex.SerializeCandidate(artifact.Candidate, artifact.BlockBOC, artifact.CollatedData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := candidateBroadcastBlockData(t, current)
+	blockRoot, err := cell.FromBOC(artifact.BlockBOC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collated, err := cell.FromBOCMultiRoot(artifact.CollatedData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := cell.CompressBOC(append([]*cell.Cell{blockRoot}, collated...), cell.CompressionBaselineLZ4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block.Candidate, err = tl.Serialize(simplex.ValidatorSessionCompressedCandidate{
+		Source: make([]byte, 32), Round: int32(artifact.Candidate.Block.SeqNo), RootHash: blockRoot.Hash(),
+		DecompressedSize: int32(binary.BigEndian.Uint32(baseline[1:5])), Data: baseline[5:],
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := tl.Serialize(block, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id := artifact.Candidate.ID
+	storage := newRuntimeTestStorage()
+	ns := validatorTestNamespaceOf(SessionStorageID{})
+	storage.candidates[ns] = map[simplex.CandidateID]CandidateRecord{
+		id: {ID: id, Wire: legacy, ContentHash: sha256.Sum256(legacy), LegacyWire: true},
+	}
+	resolver := newRestoredResolverForTest(storage, nil, 1, simplex.DefaultParams(), StoredSessionState{CandidateIDs: []simplex.CandidateID{id}})
+	defer resolver.close()
+
+	reply, err := resolver.response(context.Background(), simplex.PeerID{0x61}, CandidateRequest{
+		SessionID: resolver.sessionID, ID: id, WantCandidate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reply.CandidateWire, current) {
+		t.Fatal("restarted session returned a different wire from the current encoder")
+	}
+	if err = resolver.stage(artifact, current); err != nil {
+		t.Fatalf("rebroadcast conflicts with migrated candidate: %v", err)
+	}
+	saved, err := storage.Candidate(context.Background(), resolver.session, id)
+	if err != nil || saved.LegacyWire || saved.ContentHash != sha256.Sum256(current) || storage.saveCount() != 1 {
+		t.Fatalf("unexpected migrated record: legacy=%v saves=%d err=%v", saved.LegacyWire, storage.saveCount(), err)
 	}
 }

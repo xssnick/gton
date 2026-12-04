@@ -23,6 +23,9 @@ func (n *Node) querySubscriptionForBlock(block ton.BlockIDExt) (*overlaySubscrip
 	if selected := n.readyCustomQuerySubscription(time.Now()); selected != nil {
 		return selected, nil
 	}
+	if n.publicPaused.Load() {
+		return n.protectedDownloadSubscription(block)
+	}
 	selected, err := n.readyFastSyncQuerySubscription(block)
 	if err != nil {
 		return nil, err
@@ -37,18 +40,19 @@ func (n *Node) querySubscriptionForBlock(block ton.BlockIDExt) (*overlaySubscrip
 // querySubscriptionForHistoricalBlock picks the overlay for bulk historical
 // downloads of zero state and persistent state.
 //
-// FastSync is deliberately not a candidate here. Its pool holds exactly one
-// validator at a time, which disables everything the archive pool exists for -
-// hedging across peers, ranking by measured throughput, and rotating away from
-// a slow source. Historical traffic is bulk rather than latency-critical, so
-// the public pool's DHT-discovered peer set is the better source even though it
-// costs a few seconds of cold start on the first session.
+// While public overlays are active, their wider peer pool supports hedging and
+// rotation across historical sources. Validators can also fetch historical
+// data during their protected-only period.
 func (n *Node) querySubscriptionForHistoricalBlock(block ton.BlockIDExt) (*overlaySubscription, error) {
 	if err := sharddomain.Validate(block.Shard); err != nil {
 		return nil, err
 	}
 	if selected := n.readyCustomQuerySubscription(time.Now()); selected != nil {
 		return selected, nil
+	}
+
+	if n.publicPaused.Load() {
+		return n.protectedDownloadSubscription(block)
 	}
 
 	historical, err := n.historicalOverlayBlockForDownload(block)
@@ -66,10 +70,26 @@ func (n *Node) querySubscriptionForArchive(shard archive.ShardID) (*overlaySubsc
 		return selected, nil
 	}
 
+	if n.publicPaused.Load() {
+		return n.protectedDownloadSubscription(ton.BlockIDExt{Workchain: shard.Workchain, Shard: shard.Shard})
+	}
+
 	// C++ serves getShardArchiveInfo by the shard prefix in the query, not
 	// the receiving overlay. Keep one public root pool per workchain so old
 	// splits do not move archive downloads into deserted historical overlays.
 	return n.subscriptionForOverlayBlock(ton.BlockIDExt{Workchain: shard.Workchain, Shard: topShard})
+}
+
+// Keep this selection stable while the protected roster is still connecting.
+func (n *Node) protectedDownloadSubscription(block ton.BlockIDExt) (*overlaySubscription, error) {
+	sub, err := n.fastSyncSubscriptionForBlock(block)
+	if err != nil {
+		return nil, err
+	}
+	if sub == nil {
+		return nil, errOverlayInactive
+	}
+	return sub, nil
 }
 
 func (n *Node) readyCustomQuerySubscription(now time.Time) *overlaySubscription {

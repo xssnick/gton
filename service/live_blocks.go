@@ -68,7 +68,7 @@ func (s *SyncCoordinator) publishLiveBlockArtifacts(downloaded PreparedBlock, st
 // store consumes the already extracted state update: it verifies that the
 // update applies to the resident predecessor and retains only the destination
 // cells, instead of walking or serializing the complete resulting state.
-func (s *SyncCoordinator) publishInternalNonfinalShardBlock(block VerifiedBlock) {
+func (s *SyncCoordinator) publishInternalNonfinalShardBlock(block VerifiedBlock, finalized bool) {
 	// Recovery can accept a shard block without retaining its full state. Its
 	// proof must still be readable by the next shard-top description, otherwise
 	// registration waits for a proof that ordinary apply only publishes AFTER
@@ -97,13 +97,17 @@ func (s *SyncCoordinator) publishInternalNonfinalShardBlock(block VerifiedBlock)
 		return
 	}
 
+	kind := storage.LiveBlockNonfinalCandidate
+	if finalized {
+		kind = storage.LiveBlockNonfinalSigned
+	}
 	err := s.liveState.PublishNonfinalBlockArtifacts(storage.LiveBlockArtifacts{
 		Block:       block.ID,
 		Root:        block.BlockRoot,
 		BlockData:   block.BlockBOC,
 		Meta:        block.Meta,
 		StateUpdate: block.StateUpdate,
-	}, storage.LiveBlockNonfinalSigned)
+	}, kind)
 	if err != nil {
 		s.log.Debug().
 			Err(err).

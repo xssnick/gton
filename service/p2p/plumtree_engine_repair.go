@@ -160,7 +160,7 @@ func (e *plumtreeEngine) recordIHaveLocked(
 	)
 
 	missing := e.missing[key]
-	if missing == nil || e.slots[key.treeIndex].eagerCount != 0 {
+	if missing == nil || len(e.slots[key.treeIndex].eager) != 0 {
 		return plumtreeActions{}
 	}
 
@@ -308,7 +308,7 @@ func (e *plumtreeEngine) HandleRepairQuery(
 
 	slot := &e.slots[key.treeIndex]
 	if !e.canReserveFeedbackLocked(slot, from, now) ||
-		int(part.fullSentCount) >= e.localEagerLimit {
+		len(part.fullSentTo) >= e.localEagerLimit {
 		return e.notFoundBody, nil
 	}
 	if !e.peers.PlumtreePeerReceivesBroadcasts(from) {
@@ -332,7 +332,7 @@ func (e *plumtreeEngine) Alarm(now time.Time) plumtreeActions {
 	for i := range e.slots {
 		slot := &e.slots[i]
 		slot.expirePending(now)
-		for j := range int(slot.pendingCount) {
+		for j := range len(slot.pending) {
 			e.notePendingDeadlineLocked(
 				slot.pending[j].sent.Add(plumtreePendingFeedbackTTL),
 			)

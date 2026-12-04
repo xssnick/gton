@@ -12,18 +12,16 @@ import (
 )
 
 const (
-	capCreateStats                     = uint64(2)
-	capBounceMsgBody                   = uint64(4)
-	capReportVersion                   = uint64(8)
-	capShortDequeue                    = uint64(32)
-	capStoreOutQueueSize               = uint64(64)
-	capMessageMetadata                 = uint64(128)
-	capDeferMessages                   = uint64(256)
-	capFullCollatedData                = uint64(512)
-	defaultGlobalVersion               = uint32(14)
-	maxValidatorValidUntil             = ^uint32(0)
-	configParamValidatorRegistry       = uint32(46)
-	validatorRegistryConfigConstructor = uint64(0x3601163e)
+	capCreateStats         = uint64(2)
+	capBounceMsgBody       = uint64(4)
+	capReportVersion       = uint64(8)
+	capShortDequeue        = uint64(32)
+	capStoreOutQueueSize   = uint64(64)
+	capMessageMetadata     = uint64(128)
+	capDeferMessages       = uint64(256)
+	capFullCollatedData    = uint64(512)
+	defaultGlobalVersion   = uint32(14)
+	maxValidatorValidUntil = ^uint32(0)
 )
 
 var (
@@ -210,13 +208,9 @@ func buildConfigRoot(
 		return nil, 0, err
 	}
 	if registryAddress != nil {
-		registryConfig := cell.BeginCell().
-			MustStoreUInt(validatorRegistryConfigConstructor, 32).
-			MustStoreSlice(registryAddress.Data(), 256).
-			MustStoreUInt(uint64(spec.spec.ValidatorRegistry.MaxCollatorsPerValidator), 32).
-			MustStoreBoolBit(false).
-			EndCell()
-		if err = putConfigParam(params, configParamValidatorRegistry, registryConfig); err != nil {
+		if err = put(tlb.ConfigParamValidatorRegistry, &tlb.ValidatorRegistryConfigV1{
+			ContractAddress: registryAddress.Data(), MaxCollatorsPerValidator: spec.spec.ValidatorRegistry.MaxCollatorsPerValidator,
+		}); err != nil {
 			return nil, 0, err
 		}
 	}

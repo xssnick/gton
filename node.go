@@ -18,6 +18,7 @@ import (
 	"github.com/xssnick/gton/service/hooks"
 	"github.com/xssnick/gton/service/liveview"
 	"github.com/xssnick/gton/service/p2p"
+	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/state"
 	"github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/gton/service/storage/pebblestore"
@@ -116,6 +117,7 @@ type NodeOptions struct {
 	Extension    hooks.ExtensionFactory
 	HTTPAPI      *HTTPAPIOptions
 	Liteserver   *LiteserverOptions
+	Registry     registry.WatcherOptions
 
 	SyncBefore                time.Duration
 	SyncUntil                 uint32
@@ -292,9 +294,6 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 	}
 	if opts.PeerCache == nil {
 		opts.PeerCache = store
-	}
-	if opts.FastSyncCertificateStorage == nil {
-		opts.FastSyncCertificateStorage = store
 	}
 	logger.Info().
 		Str("storage", "pebble").
@@ -485,6 +484,7 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 	}()
 	eventHandlers := eventHandlersFromExtension(extension)
 
+	registryWatcher := registry.NewWatcher(node, runOpts.Registry, baseLogger.With().Str("component", "validator_registry").Logger())
 	coordinator := service.NewSyncCoordinator(serviceLogger, service.SyncCoordinatorDependencies{
 		Node:               node,
 		BlockSync:          blockSync,
@@ -495,6 +495,7 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 		Maintenance:        maintenance,
 		BroadcastAdmission: broadcastAdmission,
 	}, service.SyncCoordinatorOptions{
+		RegistryWatcher:                         registryWatcher,
 		CurrentStatePublisher:                   liveStore,
 		LiveBlockCache:                          liveBlockCache,
 		CurrentStatePublisherUsesLiveBlockCache: true,
@@ -710,6 +711,7 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 		}
 		closeAPIServers()
 		coordinator.Wait()
+		registryWatcher.Wait()
 		blockSync.Wait()
 		maintenance.Wait()
 		stateLifecycle.Wait()
@@ -778,6 +780,7 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 		logger.Error().Err(err).Msg("failed to start maintenance runner")
 		return fmt.Errorf("start maintenance runner: %w", err)
 	}
+	registryWatcher.Start(ctx)
 	blockSync.Start(ctx)
 	if err = coordinator.Start(ctx); err != nil {
 		logger.Error().Err(err).Msg("failed to start sync coordinator")

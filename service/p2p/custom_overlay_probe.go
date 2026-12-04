@@ -112,7 +112,7 @@ func (s *overlaySubscription) probeFixedPeers(ctx context.Context, policy fixedP
 func (s *overlaySubscription) probeFixedPeer(ctx context.Context, peer *overlayPeer, policy fixedProbePolicy) {
 	queryCtx, cancel := context.WithTimeout(ctx, policy.timeout)
 	var pong overlay.Pong
-	err := peer.overlay.Query(queryCtx, overlay.Ping{}, &pong)
+	err := peer.queryTransport.Query(queryCtx, overlayPeerCapabilitiesMaxAnswer, overlay.Ping{}, &pong)
 	cancel()
 
 	now := time.Now()
@@ -127,7 +127,7 @@ func (s *overlaySubscription) probeFixedPeer(ctx context.Context, peer *overlayP
 			Msg("custom overlay probe failed")
 	}
 
-	if ctx.Err() != nil {
+	if s.spec.UseQUIC || ctx.Err() != nil {
 		return
 	}
 	s.evaluateFixedPeerRecovery(ctx, peer, now, policy)

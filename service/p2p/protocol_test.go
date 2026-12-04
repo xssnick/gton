@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -447,7 +448,7 @@ func TestDecodeCompressedBlockV2(t *testing.T) {
 		Proof:           proofCell.ToBOC(),
 		BlockCompressed: compressed,
 		IsLink:          true,
-	}, nil)
+	}, false)
 	if err != nil {
 		t.Fatalf("decode compressed block v2: %v", err)
 	}
@@ -574,4 +575,21 @@ func testProofSignatureSet() *cell.Cell {
 		MustStoreUInt(0, 64).
 		MustStoreDict(nil).
 		EndCell()
+}
+
+func TestNetworkBlockFormatsRejectStateBackedCompression(t *testing.T) {
+	state := cell.BeginCell().MustStoreUInt(42, 32).EndCell()
+	historical, _ := testStateAwareCompressedV2Broadcast(t, 19, state)
+	_, err := decodeCompressedBlockV2(DataFullCompressedV2{
+		ID: historical.ID, Proof: historical.Proof, BlockCompressed: historical.DataCompressed, IsLink: true,
+	}, false)
+	if err == nil || !strings.Contains(err.Error(), "state-backed compression") {
+		t.Fatalf("download accepted state-backed compression: %v", err)
+	}
+	_, err = decodeBlockCandidateBroadcast(tonnodeapi.NewBlockCandidateBroadcastCompressedV2{
+		ID: historical.ID, Compressed: historical.DataCompressed,
+	})
+	if err == nil || !strings.Contains(err.Error(), "state-backed compression") {
+		t.Fatalf("candidate broadcast accepted state-backed compression: %v", err)
+	}
 }

@@ -131,6 +131,20 @@ func TestParseConfigConsensusCandidateLimits(t *testing.T) {
 	}
 }
 
+func TestParseConfigFullCollatedCapability(t *testing.T) {
+	current := buildTestValidatorSet(t, []testValidatorWire{{key: groupTestBytes(1), weight: 1}}, false, 0)
+	for _, caps := range []uint64{0, 1 << 8, 1 << 9, 1<<9 | 1<<8} {
+		root := buildTestConfig(t, map[uint32]*cell.Cell{
+			8:                            cell.BeginCell().MustStoreUInt(0xc4, 8).MustStoreUInt(18, 32).MustStoreUInt(caps, 64).EndCell(),
+			configParamCurrentValidators: current,
+		})
+		cfg, err := ParseConfig(root)
+		if err != nil || cfg.FullCollatedData != (caps&(1<<9) != 0) {
+			t.Fatalf("capabilities %#x: cfg %v, err %v", caps, cfg, err)
+		}
+	}
+}
+
 // Parameter 29 survives only as the carrier of the two candidate size limits;
 // the catchain-era constructors that preceded consensus_config_v4 are refused
 // outright rather than parsed for their limits, so a chain this node cannot
@@ -813,5 +827,18 @@ func TestSimplexCollatorAdmissionParams(t *testing.T) {
 	params = config.SimplexParams()
 	if params.CollatorMaxFutureWindow != 0 || params.CollatorMaxSyncDelay != 0 {
 		t.Fatal("explicit zero admission limits replaced with defaults")
+	}
+}
+
+func TestMissingLiveSimplexConfigurationDefaultsToProtocolTwo(t *testing.T) {
+	config := NewConsensusConfig{}
+	for _, wc := range []int32{-1, 0} {
+		active := config.ForWorkchain(wc)
+		if active.ProtocolVersion != 2 || active.SlotsPerLeaderWindow != 4 || !active.UseQUIC {
+			t.Fatalf("workchain %d default = %+v", wc, active)
+		}
+	}
+	if config.Masterchain != nil || config.Shard != nil {
+		t.Fatal("selecting live parameters materialized absent historical config")
 	}
 }

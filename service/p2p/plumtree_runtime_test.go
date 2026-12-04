@@ -326,7 +326,7 @@ func TestQUICOverlayEnvelopeWrapMessageBodyOwnsOneContiguousWire(t *testing.T) {
 	overlayID := testPeerID("plumtree-envelope")
 	body := []byte{1, 2, 3, 4, 5}
 
-	envelope, err := newQUICOverlayEnvelope(overlayID[:], nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID[:])
 	if err != nil {
 		t.Fatalf("create envelope: %v", err)
 	}

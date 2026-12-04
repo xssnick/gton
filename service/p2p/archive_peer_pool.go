@@ -311,7 +311,7 @@ func (p *archivePeerPool) enableContinuousDiscovery() {
 
 func (p *archivePeerPool) bootstrapLivePeers() {
 	if p.sub.spec.usesDedicatedQueryPeers() {
-		p.bootstrapCustomQueryPeers()
+		p.bootstrapDedicatedQueryPeers()
 		return
 	}
 
@@ -323,8 +323,8 @@ func (p *archivePeerPool) bootstrapLivePeers() {
 	}
 }
 
-func (p *archivePeerPool) bootstrapCustomQueryPeers() {
-	peers := p.sub.customQueryCandidates(0, 0)
+func (p *archivePeerPool) bootstrapDedicatedQueryPeers() {
+	peers := p.sub.queryCandidates(0, 0)
 	now := time.Now()
 
 	p.mx.Lock()
@@ -384,8 +384,11 @@ func (p *archivePeerPool) candidates(shard archive.ShardID) []*overlayPeer {
 		if !archivePeerUsable(entry, now) {
 			continue
 		}
-		if p.sub.spec.usesDedicatedQueryPeers() &&
-			!entry.peer.queryReady(now, 0, 0) {
+		if p.sub.fastSync != nil {
+			if !p.sub.fastSync.validatorAlive(peerID) {
+				continue
+			}
+		} else if p.sub.spec.usesDedicatedQueryPeers() && !entry.peer.queryReady(now, 0, 0) {
 			continue
 		}
 		if p.recentlyRejectedLocked(peerID, now) || p.transportBlockedLocked(peerID, now) || archivePeerCoolingDownLocked(state, peerID, now) {

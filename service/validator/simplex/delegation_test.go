@@ -56,6 +56,17 @@ func TestDelegationSignature(t *testing.T) {
 	}
 }
 
+func TestCandidateSignaturesRejectMalformedPublicKey(t *testing.T) {
+	key := make(ed25519.PublicKey, ed25519.PublicKeySize-1)
+	sig := make([]byte, ed25519.SignatureSize)
+	if VerifyDelegationSignature(key, [32]byte{}, 0, [32]byte{}, sig) {
+		t.Fatal("accepted delegation with a malformed leader public key")
+	}
+	if VerifyCandidateSignature(key, [32]byte{}, CandidateID{}, sig) {
+		t.Fatal("accepted candidate with a malformed public key")
+	}
+}
+
 func TestDelegatedCandidateAccepted(t *testing.T) {
 	collatorPub, collatorPriv, err := ed25519.GenerateKey(nil)
 	if err != nil {

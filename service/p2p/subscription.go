@@ -3,7 +3,6 @@ package p2p
 import (
 	"context"
 	"crypto/ed25519"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,9 +13,10 @@ import (
 )
 
 type overlaySubscription struct {
-	node *Node
-	spec overlaySpec
-	log  zerolog.Logger
+	permanentQUICMTU int64
+	node             *Node
+	spec             overlaySpec
+	log              zerolog.Logger
 	// localSendDropLog is log sampled to one entry per localSendDropLogPeriod,
 	// for own broadcasts that missed a recipient (noteLocalSendFailure).
 	localSendDropLog zerolog.Logger
@@ -72,7 +72,7 @@ func (s *overlaySubscription) isActive() bool {
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	return !s.removed && !s.inactive
+	return !s.removed && !s.inactive && !s.publicOverlayPaused()
 }
 
 // rosterPeerIfActive resolves a roster peer and the subscription's active
@@ -82,7 +82,7 @@ func (s *overlaySubscription) rosterPeerIfActive(id PeerID) (*overlayPeer, bool)
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	return s.peers[id], !s.removed && !s.inactive
+	return s.peers[id], !s.removed && !s.inactive && !s.publicOverlayPaused()
 }
 
 func (s *overlaySubscription) setActive(active bool, deleteAt time.Time) bool {
@@ -141,9 +141,9 @@ func (s *overlaySubscription) inactiveExpiredLocked(now time.Time) bool {
 
 func (s *overlaySubscription) beginArchiveUse() (func(), error) {
 	s.mx.Lock()
-	if s.removed {
+	if s.removed || s.publicOverlayPaused() {
 		s.mx.Unlock()
-		return nil, errors.New("overlay subscription was removed")
+		return nil, errOverlayInactive
 	}
 
 	if s.inactive {

@@ -214,6 +214,37 @@ func TestCollatedHashUsageProofKeepsStateUpdateSourceRoot(t *testing.T) {
 	}
 }
 
+func TestMerkleUpdateSourceShapeIncludesComplementaryViews(t *testing.T) {
+	leaf := cell.BeginCell().EndCell()
+	left := cell.BeginCell().MustStoreUInt(0, 1).MustStoreRef(leaf).EndCell()
+	right := cell.BeginCell().MustStoreUInt(1, 1).MustStoreRef(leaf).EndCell()
+	prunedLeft, err := cell.CreatePrunedBranch(left, 1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prunedRight, err := cell.CreatePrunedBranch(right, 1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftView := cell.BeginCell().MustStoreRef(left).MustStoreRef(prunedRight).EndCell()
+	rightView := cell.BeginCell().MustStoreRef(prunedLeft).MustStoreRef(right).EndCell()
+	if leftView.HashKeyAt(0) != rightView.HashKeyAt(0) || leftView.HashKey() == rightView.HashKey() {
+		t.Fatal("expected two proof bodies for one predecessor")
+	}
+	source := cell.BeginCell().MustStoreRef(leftView).MustStoreRef(rightView).EndCell()
+	update, err := cell.CreateMerkleUpdate(source, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shape, err := merkleUpdateSourceShape(update)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !shape.emitted(left.HashKey()) || !shape.emitted(right.HashKey()) {
+		t.Fatal("source selection lost a child from a complementary proof")
+	}
+}
+
 func TestMerkleUpdateSourceShapeUsesPredecessorVisibleHashes(t *testing.T) {
 	leaf := cell.BeginCell().MustStoreUInt(1, 1).EndCell()
 	deep := cell.BeginCell().MustStoreUInt(3, 2).MustStoreRef(leaf).EndCell()

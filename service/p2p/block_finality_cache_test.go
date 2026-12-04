@@ -409,3 +409,32 @@ func testMasterchainBlockFinality(t *testing.T, block ton.BlockIDExt) checkedBlo
 		payloadBytes:          256,
 	}
 }
+
+func TestPendingShardFinalizeOutranksNotarize(t *testing.T) {
+	for _, finalFirst := range []bool{true, false} {
+		candidate := testBlockFinalityCandidate(t, 419)
+		final := testShardBlockFinality(candidate.ID)
+		notar := final
+		notar.notarizedOnly = true
+		notar.signaturesVerifiedKey = []byte("notarization")
+		first, second := notar, final
+		if finalFirst {
+			first, second = final, notar
+		}
+
+		cache := newBlockFinalityCache(time.Minute, 1<<20, 16)
+		now := time.Now()
+		for _, cert := range []checkedBlockFinality{first, second} {
+			if _, err := cache.StoreFinality(cert, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		blocks, err := cache.StoreCandidate(candidate, now)
+		if err != nil || len(blocks) != 1 {
+			t.Fatalf("assemble final-first=%v: blocks=%d, err=%v", finalFirst, len(blocks), err)
+		}
+		if blocks[0].NotarizedOnly || !bytes.Equal(blocks[0].SignaturesVerifiedKey, final.signaturesVerifiedKey) {
+			t.Fatal("weaker certificate replaced finality")
+		}
+	}
+}

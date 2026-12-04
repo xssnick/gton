@@ -10,6 +10,7 @@ import (
 
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
+	"github.com/xssnick/tonutils-go/tvm"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -29,20 +30,24 @@ type SenderOptions struct {
 	Check          CheckFunc
 	Broadcast      BroadcastFunc
 	AllowDuplicate bool
-	Now            func() time.Time
-	MaxBodyBytes   int
-	Cache          *MessageCache
-	Limiter        *extmsg.AddressLimiter
+	// CompactOversizedBOC enables liteServer.sendMessage's single retry with
+	// mode-0 serialization when optional BOC data exceeds the admission limit.
+	CompactOversizedBOC bool
+	Now                 func() time.Time
+	MaxBodyBytes        int
+	Cache               *MessageCache
+	Limiter             *extmsg.AddressLimiter
 }
 
 type Sender struct {
-	check          CheckFunc
-	broadcast      BroadcastFunc
-	allowDuplicate bool
-	now            func() time.Time
-	maxBodyBytes   int
-	cache          *MessageCache
-	limiter        *extmsg.AddressLimiter
+	check               CheckFunc
+	broadcast           BroadcastFunc
+	allowDuplicate      bool
+	compactOversizedBOC bool
+	now                 func() time.Time
+	maxBodyBytes        int
+	cache               *MessageCache
+	limiter             *extmsg.AddressLimiter
 }
 
 type sendAttempt struct {
@@ -96,13 +101,14 @@ func NewSender(opts SenderOptions) (*Sender, error) {
 	}
 
 	return &Sender{
-		check:          opts.Check,
-		broadcast:      opts.Broadcast,
-		allowDuplicate: opts.AllowDuplicate,
-		now:            now,
-		maxBodyBytes:   maxBodyBytes,
-		cache:          cache,
-		limiter:        limiter,
+		check:               opts.Check,
+		broadcast:           opts.Broadcast,
+		allowDuplicate:      opts.AllowDuplicate,
+		compactOversizedBOC: opts.CompactOversizedBOC,
+		now:                 now,
+		maxBodyBytes:        maxBodyBytes,
+		cache:               cache,
+		limiter:             limiter,
 	}, nil
 }
 
@@ -172,6 +178,15 @@ func (s *Sender) send(ctx context.Context, body []byte, attempt sendAttempt) (*c
 	}
 
 	check, err := s.check(ctx, body, root, msg)
+	var oversized *tvm.ExternalMessageTooLargeError
+	if err != nil && s.compactOversizedBOC && errors.As(err, &oversized) {
+		// Keep the original cache reservation until the retry finishes. Only
+		// the encoding changes, so reuse the parsed root and message.
+		body, err = root.ToBOCWithOptionsErr(cell.BOCSerializeOptions{})
+		if err == nil {
+			check, err = s.check(ctx, body, root, msg)
+		}
+	}
 	if err != nil {
 		dropCached()
 		return nil, err

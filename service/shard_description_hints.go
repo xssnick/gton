@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,11 +46,53 @@ type shardDescriptionHintGeneration struct {
 	maxSeq uint64
 }
 
-func (s *SyncCoordinator) runShardDescriptionProcessor(ctx context.Context) {
+type shardFinalityGroup struct {
+	shard    storage.ShardKey
+	catchain uint32
+}
+
+type generatedShardTop struct {
+	seqno   uint32
+	expires time.Time
+}
+
+func (s *SyncCoordinator) runShardDescriptionProcessor(parent context.Context) {
+	// A slow predecessor download must not serialize descriptions from other shards.
+	const workers = 8
+	ctx, cancel := context.WithCancel(parent)
+	inflight := make(map[storage.BlockRootHash]bool)
+	latest := make(map[shardFinalityGroup]generatedShardTop)
+	completed := make(chan p2p.BroadcastEvent, workers)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	ticker := time.NewTicker(shardDescriptionHintTTL)
+	defer ticker.Stop()
+
+	install := func(ev p2p.BroadcastEvent) {
+		delete(inflight, storage.BlockKey(ev.Block))
+		if ev.ShardDescription == nil {
+			return
+		}
+		group := shardFinalityGroup{storage.ShardKeyFromBlock(ev.Block), ev.ShardDescription.CatchainSeqno}
+		if ev.Block.SeqNo <= latest[group].seqno || !s.rememberShardDescriptionHint(ev) {
+			return
+		}
+		latest[group] = generatedShardTop{ev.Block.SeqNo, time.Now().Add(shardDescriptionHintTTL)}
+		s.observeShardTopBlockDescription(ctx, ev)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case now := <-ticker.C:
+			for group, top := range latest {
+				if now.After(top.expires) {
+					delete(latest, group)
+				}
+			}
+		case ev := <-completed:
+			install(ev)
 		case ev, ok := <-s.blockSync.ShardDescriptions():
 			if !ok {
 				return
@@ -57,10 +100,38 @@ func (s *SyncCoordinator) runShardDescriptionProcessor(ctx context.Context) {
 			if s.syncUntilFrozen() {
 				continue
 			}
-			if !s.rememberShardDescriptionHint(ev) {
+			if ev.ShardFinalSignatures == nil {
+				if s.rememberShardDescriptionHint(ev) {
+					s.observeShardTopBlockDescription(ctx, ev)
+				}
 				continue
 			}
-			s.observeShardTopBlockDescription(ctx, ev)
+			if s.shardTopObserver == nil && (s.liveState == nil || !s.liveState.NonfinalBlockCacheEnabled()) {
+				continue
+			}
+			key := storage.BlockKey(ev.Block)
+			group := shardFinalityGroup{storage.ShardKeyFromBlock(ev.Block), ev.ShardCatchainSeqno}
+			if inflight[key] || ev.Block.SeqNo <= latest[group].seqno {
+				continue
+			}
+			if len(inflight) == workers {
+				select {
+				case <-ctx.Done():
+					return
+				case done := <-completed:
+					install(done)
+				}
+			}
+			inflight[key] = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.processShardFinality(ctx, &ev)
+				select {
+				case completed <- ev:
+				case <-ctx.Done():
+				}
+			}()
 		}
 	}
 }

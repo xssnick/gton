@@ -208,7 +208,7 @@ func (e *plumtreeEngine) OriginateSimple(
 		return plumtreeActions{}, err
 	}
 
-	wireBytes := uint64(len(state.part.wire.Message))
+	wireBytes := e.retainedPartBytes(state.part.wire.Message)
 	if !e.budget.reserve(1, wireBytes) {
 		return plumtreeActions{}, errPlumtreeMemoryCapacity
 	}
@@ -357,7 +357,7 @@ func (e *plumtreeEngine) OriginateFEC(
 
 	var wireBytes uint64
 	for partIndex := int32(0); partIndex < plumtreeFECTotalParts; partIndex++ {
-		wireBytes += uint64(len(state.parts[partIndex].wire.Message))
+		wireBytes += e.retainedPartBytes(state.parts[partIndex].wire.Message)
 	}
 	if !e.budget.reserve(1, wireBytes) {
 		return plumtreeActions{}, errPlumtreeMemoryCapacity
@@ -368,10 +368,10 @@ func (e *plumtreeEngine) OriginateFEC(
 
 	active := e.activePlumtreePeers()
 	verdicts := e.fecEagerReceiveVerdictsLocked()
-	outboundCapacity := int(plumtreeFECTotalParts) * len(active)
+	outboundCapacity := int(plumtreeFECTotalParts) * min(len(active), max(plumtreeIHaveFanout, e.rebroadcastFanout))
 	for partIndex := int32(0); partIndex < plumtreeFECTotalParts; partIndex++ {
 		treeIndex := partIndex + plumtreeFECTreeOffset
-		outboundCapacity += int(e.slots[treeIndex].eagerCount)
+		outboundCapacity += len(e.slots[treeIndex].eager)
 	}
 	actions := plumtreeActions{
 		Outbounds: make([]plumtreeOutboundAction, 0, outboundCapacity),

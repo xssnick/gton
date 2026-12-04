@@ -9,11 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/gton/service/validator/blockstats"
 	"github.com/xssnick/gton/service/validator/keyring"
@@ -74,6 +77,10 @@ func TestTLConstructorIDsMatchTONSchema(t *testing.T) {
 		id    uint32
 	}{
 		{name: "control query", value: ControlQuery{}, id: 0xa476bdc0},
+		{name: "registry voting rule", value: registry.VotingRule{}, id: 0xeb08f9cb},
+		{name: "registry voting config", value: registry.VotingConfig{}, id: 0x35a81d3c},
+		{name: "set registry voting", value: SetRegistryVotingConfig{}, id: 0xdd9e8743},
+		{name: "show registry voting", value: ShowRegistryVotingConfig{}, id: 0x19052a06},
 		{name: "key hash", value: KeyHash{}, id: 0xc2c6a54e},
 		{name: "signature", value: Signature{}, id: 0xfb6c4328},
 		{name: "one stat", value: OneStat{}, id: 0xa4983aed},
@@ -100,6 +107,29 @@ func TestTLConstructorIDsMatchTONSchema(t *testing.T) {
 				t.Fatalf("constructor ID = %08x, want %08x", got, want)
 			}
 		})
+	}
+}
+
+func TestRegistryVotingControlPermissionsAndRoundTrip(t *testing.T) {
+	rule := registry.VotingRule{ADNLID: repeatedBytes(0x72, 32), RolesAdd: 2, RolesRemove: 1}
+	want := registry.VotingConfig{Nodes: []registry.VotingRule{rule}}
+
+	server, _, client, closeServer := startTestServer(t, PermissionDefault|PermissionModify)
+	defer closeServer()
+	var missing ControlQueryError
+	queryControl(t, client, ShowRegistryVotingConfig{}, &missing)
+	assertControlError(t, missing, controlErrorCode)
+
+	set := SetRegistryVotingConfig{Config: want}
+	assertControlError(t, server.execute(t.Context(), repeatedID(1), PermissionDefault, set), controlErrorCode)
+	assertControlError(t, server.execute(t.Context(), repeatedID(1), PermissionModify, ShowRegistryVotingConfig{}), controlErrorCode)
+
+	var success Success
+	queryControl(t, client, set, &success)
+	var got registry.VotingConfig
+	queryControl(t, client, ShowRegistryVotingConfig{}, &got)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("registry voting config = %#v, want %#v", got, want)
 	}
 }
 
@@ -438,6 +468,10 @@ func startTestServer(
 
 	var trustedID [32]byte
 	copy(trustedID[:], clientID)
+	voting, err := registry.OpenVotingPolicy(filepath.Join(t.TempDir(), "registry-voting-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	server, err := New(Options{
 		ListenAddress: "127.0.0.1:0",
 		ServerKey:     serverPrivateKey,
@@ -445,11 +479,12 @@ func startTestServer(
 			ID:          trustedID,
 			Permissions: permissions,
 		}},
-		Keys:        keyStore,
-		LocalADNLID: localADNLID,
-		State:       state,
-		BlockStats:  blockstats.New(),
-		Logger:      zerolog.Nop(),
+		VotingPolicy: voting,
+		Keys:         keyStore,
+		LocalADNLID:  localADNLID,
+		State:        state,
+		BlockStats:   blockstats.New(),
+		Logger:       zerolog.Nop(),
 	})
 	if err != nil {
 		t.Fatalf("construct validator control server: %v", err)

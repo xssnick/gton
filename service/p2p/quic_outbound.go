@@ -18,6 +18,8 @@ import (
 
 var errQUICRouteMissing = errors.New("quic peer route is missing")
 var errAuthenticatedQUICPeerNotFound = errors.New("authenticated quic peer is not connected")
+var peerRouteRetryPolicy = peerroute.RetryPolicy{MinDelay: time.Second, MaxDelay: time.Minute}
+
 var errQUICDialDeferred = errors.New("QUIC dial retry is deferred")
 
 const (
@@ -96,13 +98,10 @@ func (quicBroadcastSource) SendPreparedCustomMessage(context.Context, []byte) er
 	return nil
 }
 
-// sendForgetPeerOverInboundPath answers on the path the query arrived on.
-// Deriving an outbound sender from the peer id instead would dial - and, for a
-// peer this node has never dialled itself, resolve through the DHT, since an
-// inbound connection never populates the route - all while the inbound handler
-// still holds one of its query slots. Peer.SendMessage falls back to the
-// inbound client, so the connection the peer already holds carries the notice.
-func (s *overlaySubscription) sendForgetPeerOverInboundPath(
+// A forget notice opens a new stream, which requires an outbound connection.
+// A stale overlay can answer an arbitrary inbound peer: avoid resolving or
+// dialing that peer while its query occupies an inbound admission slot.
+func (s *overlaySubscription) sendForgetPeerOnConnectedPath(
 	ctx context.Context,
 	peer *authenticatedQUICPeer,
 ) {
@@ -113,7 +112,7 @@ func (s *overlaySubscription) sendForgetPeerOverInboundPath(
 	if err != nil {
 		return
 	}
-	_ = peer.peer.SendMessage(ctx, payload)
+	_ = peer.peer.SendOutboundMessage(ctx, payload)
 }
 
 func (p quicRouteBroadcastPeer) ID() []byte {
@@ -176,30 +175,10 @@ func (p quicRouteBroadcastPeer) outbound() (*adnlquic.Peer, error) {
 // handshake, not the broadcast. A connection the peer opened to us is never
 // written to, as in C++.
 //
-// It does not wait on a route whose last dial that reached a verdict failed:
-// the part is then dropped with errQUICPeerOffline and a gated background
-// dial, exactly like a relay. The two-step queue of a custom or FastSync
-// overlay is one worker and tonutils returns only when every recipient is
-// done, so waiting on an unreachable member would stall the broadcast for
-// every member for a whole send budget (5 s) and, with the retry gate, again
-// every 10-30 s. Everything else is waited on - a never-dialed route, a dial
-// in flight - so the skip bounds the stall to one dial attempt per outage, and
-// to one more for a fixed member whose new connection reopens its route
-// (reopenFailingRoute): usually the 5 s handshake when the address is known,
-// up to quicRelayDialTimeout (two send budgets) when the route is resolved
-// through the DHT (measured with a known address: a plain wait stalled every
-// attempt by 5.0 s, with the skip only the first send stalled).
-//
-// A dial that failed while the peer was down leaves the route failing until a
-// redial succeeds, and the retry gate lets one through only 10-30 s after the
-// failure. A custom fixed or private overlay member that opens a new
-// connection to us once it is back ends that early: reopenFailingRoute reopens
-// the route and redials at once, and own broadcasts wait for that dial (its
-// doc lists the restarts it does not reach). Otherwise - a FastSync member, a
-// member that never dials us - the gate is waited out and the send that
-// requests the redial is dropped too. After a crash the old outbound
-// connection takes writes until the 15 s QUIC idle timeout closes it, so parts
-// written to it count as sent and are lost.
+// A failed handshake makes local broadcasts skip that recipient until a shared
+// redial succeeds or an authenticated inbound handshake clears the backoff.
+// Fixed overlay members get one proactive probe per outage. Other peers can
+// be dialed again by the next actual send, without delaying unrelated members.
 //
 // Writes defer to this node's own candidate symbol in flight to the same peer,
 // like relay writes (see quicPrioritySendLatch).
@@ -287,7 +266,7 @@ func (p quicRouteBroadcastPeer) writeMessage(ctx context.Context, peer *adnlquic
 }
 
 func (p quicRouteBroadcastPeer) writePrepared(ctx context.Context, peer *adnlquic.Peer, body []byte) error {
-	prefix := p.envelope.state.Load().messagePrefix
+	prefix := p.envelope.messagePrefix
 	if err := peer.SendOutboundMessageParts(ctx, prefix, body); err != nil {
 		return fmt.Errorf("send prepared quic overlay message: %w", err)
 	}
@@ -299,7 +278,8 @@ func (p quicRouteBroadcastPeer) writePrepared(ctx context.Context, peer *adnlqui
 // peer through the gateway.
 func (p quicPeerPath) requestBackgroundQUICDial() {
 	route := p.route
-	if !route.QUICDialPermitted(time.Now()) {
+	now := time.Now()
+	if !route.QUICDialPermitted(now) || p.cachedDiscoveryError(now) != nil {
 		return
 	}
 	if !route.ClaimBackgroundQUICDial() {
@@ -317,110 +297,31 @@ func (p quicPeerPath) requestBackgroundQUICDial() {
 	}
 }
 
-// reopenFailingRoute runs for every new gateway path to this peer, from the
-// connection handler (handleInboundQUICPeer). An authenticated QUIC connection
-// the peer opened to us is fresh proof that it is alive, so when the path
-// belongs to a member of a custom fixed or private QUIC overlay whose route is
-// failing, the route is reopened (peerroute.Route.ReopenFailingQUICDial) and
-// one background dial starts at once. Own broadcasts and consensus messages
-// that arrive while it is in flight wait for it (dialForMessage joins it)
-// instead of being dropped.
-//
-// Without it, a member that was down long enough for one of our dials to fail
-// (the 5 s QUIC handshake idle timeout) stays failing for the 10-30 s retry
-// window after it is back and has dialed us: every own broadcast to it is
-// dropped, the one whose send finally requests the redial included (measured:
-// 11 externals lost over ~11 s after the member returned; 26 over 26 s after a
-// 50 s outage). This is gton policy rather than C++ parity - C++ QuicSender has
-// no retry gate at all and re-dials for every message after a failed init - and
-// it narrows the gap only for fixed members (see
-// inboundQUICReopensFailingRoute for why FastSync is left out).
-//
-// It reacts to a new path - what a returning member opens - never to inbound
-// messages: those arrive on the hot path (every FEC part), and a peer that is
-// alive but not dialable from here (NAT, a firewall, a wrong advertised
-// address) keeps talking to us over its own connection, so reopening on its
-// traffic would turn the gate into back-to-back 5 s handshakes, which is what
-// it exists to prevent. Nothing bounds how often a member opens new paths
-// either, so the route reopens only once per failing streak - until a dial of
-// ours succeeds - and keeps its backoff count. Such a member then costs one
-// more failed dial per streak: while it is in flight own broadcasts wait for
-// it, which in a custom overlay holds the single two-step worker - every
-// member's own broadcasts - for up to quicRelayDialTimeout (the kept stale
-// flag makes the dial re-resolve through the DHT), and its failure arms the
-// gate where the backoff left off. The dial is started, never run here: the
-// gateway keeps the path not ready until the handler returns, and a dial for
-// the same path waits on that.
-//
-// The route is left alone when the path already has our outbound connection
-// (the gateway runs the handler for paths our own dial creates too), when it is
-// not failing, already reopened in this streak or has a dial in flight, and
-// when the peer is no such member. The learned address stays stale: the remote
-// address of an inbound connection is the peer's listener only for a serving
-// peer without NAT - behind NAT it is a mapping, and a client-mode peer dials
-// from an ephemeral socket - and it is no signed advertisement, so the signed
-// DHT record stays the authority and the dial re-resolves through it.
-//
-// Not covered:
-//   - A crash of the peer leaves our old path to it alive until the 15 s QUIC
-//     idle timeout, and its new connection joins that path without a handler:
-//     the gateway runs it only for a path it creates, and an inbound connection
-//     replacing the one of a live path has no callback. If the path carried our
-//     outbound connection, own broadcasts went over the zombie and were lost
-//     while no dial ran, so the route is normally not failing. If it held only
-//     the peer's inbound connection - what the idle sweep or an earlier restart
-//     of the peer leaves behind - an own broadcast during the outage dials,
-//     fails and arms the gate, and the member waits it out as before. Closing
-//     that needs a gateway hook for an inbound connection joining a live path.
-//   - A connection the peer opens while our dial to it is in flight joins the
-//     path that dial created, and the handler runs as the dial gives up, before
-//     its failure is recorded: the dial is still in flight here, its failure
-//     then arms the gate, and the member waits it out although its connection
-//     is newer than the probes that failed. Our Initial is retransmitted with a
-//     backoff from 200 ms - at about 0.2, 0.6, 1.4 and 3.0 s; the next, at
-//     6.2 s, falls past the 5 s handshake idle timeout - so a peer whose
-//     listener is back within the first ~3 s of our dial answers a probe and
-//     the dial succeeds, while one back in the last ~2 s that dials us before
-//     our dial gives up waits out the gate (measured on loopback: back at
-//     2.5 s, our dial succeeded at 3.0 s; back at 3.3-4.5 s, it failed at 5.0 s
-//     with the route gated). That is 2 s of every 15-35 s retry cycle while
-//     own broadcasts keep dialing a member that is down.
-//   - A member that never dials us (a pure receiver) gives no proof of life and
-//     waits out the gate too.
-func (p *authenticatedQUICPeer) reopenFailingRoute() {
-	node := p.node
-	if _, err := node.quicGateway.OutboundPeerDefaultID(p.id[:]); err == nil {
+// handleInboundQUICHandshake runs once per authenticated inbound connection,
+// including one replacing the peer's connection on an existing logical path.
+// An inbound source port is not the peer's advertised listener. Recovery uses
+// the signed DHT/registry route, through the usual bounded outbound dial flow.
+func (n *Node) handleInboundQUICHandshake(peer *adnlquic.Peer) {
+	id := PeerID(peer.PeerID())
+	route := n.peerRoutes.Get(id)
+	if !route.InboundQUICHandshake() {
+		return
+	}
+	if _, err := n.quicGateway.OutboundPeerDefaultID(id[:]); err == nil || !n.probeInboundQUICMember(id) {
 		return
 	}
 
-	// Every new path comes through here, so a healthy route - the common
-	// case - costs one route lock and no subscription scan.
-	if !p.route.QUICDialFailing() || !node.inboundReopensQUICRoute(p.id) {
-		return
-	}
-	if !p.route.ReopenFailingQUICDial() {
-		return
-	}
-
-	node.log.Info().
-		Str("peer_id", p.id.String()).
-		Str("peer", p.addr).
-		Msg("inbound QUIC path from a fixed member reopened its failing route; redialing")
-	// A background dial that has just recorded its failure may still hold the
-	// single-flight claim, and then none starts here. The route is no longer
-	// failing either way, so the next own broadcast starts the dial itself
-	// through dialForMessage and waits for it.
-	p.quicPath().requestBackgroundQUICDial()
+	n.log.Debug().Str("peer_id", id.String()).Msg("inbound QUIC handshake reopened a fixed member's failing route")
+	path := quicPeerPath{node: n, id: id, publicKey: peer.PeerKey(), route: route}
+	path.requestBackgroundQUICDial()
 }
 
-// inboundReopensQUICRoute reports whether id is on the roster of an overlay
-// whose members' failing routes a new inbound path reopens.
-func (n *Node) inboundReopensQUICRoute(id PeerID) bool {
+func (n *Node) probeInboundQUICMember(id PeerID) bool {
 	n.subscriptionsMx.RLock()
 	defer n.subscriptionsMx.RUnlock()
 
 	for _, sub := range n.subscriptions {
-		if sub.spec.inboundQUICReopensFailingRoute() && sub.acceptsPeerID(id) {
+		if sub.spec.membersArePermanent() && sub.acceptsPeerID(id) {
 			return true
 		}
 	}
@@ -487,6 +388,18 @@ func resolveQUICRoute(
 	publicKey ed25519.PublicKey,
 	route *peerroute.Route,
 ) (string, error) {
+	if registry := node.chainNode().protectedRegistry.Load(); registry != nil {
+		if entry, ok := registry.Addresses[id]; ok {
+			if !bytes.Equal(entry.PublicKey, publicKey) {
+				return "", errors.New("registry QUIC peer identity mismatch")
+			}
+			addr, err := peerQUICRouteFromAddresses(entry.Addresses.Addresses)
+			if err == nil && (addr != route.QUICAddress() || route.QUICAddressStale()) {
+				route.RefreshQUICAddress(addr)
+			}
+			return addr, err
+		}
+	}
 	if addr := route.QUICAddress(); addr != "" && !route.QUICAddressStale() {
 		return addr, nil
 	}
@@ -541,6 +454,28 @@ type quicPeerPath struct {
 	route     *peerroute.Route
 }
 
+// An unusable DHT result has its own short TTL. Skip transport setup for
+// each queued part during that interval, while permitting a newly learned
+// endpoint or an authoritative registry address to take effect immediately.
+func (p quicPeerPath) cachedDiscoveryError(now time.Time) error {
+	if p.route.QUICAddress() != "" && !p.route.QUICAddressStale() {
+		return nil
+	}
+	resolver := &p.node.peerAddresses
+	resolver.mx.Lock()
+	entry, cached := resolver.cachedLocked(p.id, now, quicAddressCacheMaxAge)
+	resolver.mx.Unlock()
+	if !cached || entry.result.err == nil {
+		return nil
+	}
+	if registry := p.node.chainNode().protectedRegistry.Load(); registry != nil {
+		if _, exists := registry.Addresses[p.id]; exists {
+			return nil
+		}
+	}
+	return entry.result.err
+}
+
 // quicDialTurn is always one of two valid states: an established peer the
 // caller can use immediately, or ownership of the route dial claim.
 type quicDialTurn struct {
@@ -552,7 +487,7 @@ type quicDialTurn struct {
 // transport-setup budget. Its only caller is requestBackgroundQUICDial, whose
 // context is the reachability probe itself (quicRelayDialTimeout), which is
 // what makes dialClaimed's retry gate honest: a broadcast that entered here
-// under its own send budget would arm a 10-30s per-peer gate for a peer that
+// under its own send budget would arm the per-peer gate for a peer that
 // was merely slower than one candidate. Waiting senders get the same
 // reachability budget through dialForMessage, whose attempt runs on the node
 // context under quicRelayDialTimeout while they only wait for it. A nil
@@ -580,7 +515,7 @@ func (p quicPeerPath) dialClaimedBounded(ctx context.Context) (*adnlquic.Peer, e
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	case <-ctx.Done():
-		p.route.FinishQUICDial()
+		p.route.FinishQUICDial(nil)
 		return nil, fmt.Errorf("wait for QUIC dial slot: %w", ctx.Err())
 	}
 
@@ -592,6 +527,7 @@ func (p quicPeerPath) dialClaimedBounded(ctx context.Context) (*adnlquic.Peer, e
 // Expiring a vote only stops its wait: it must not abort a healthy cold
 // handshake or arm the route's retry gate for later votes.
 func (p quicPeerPath) dialForMessage(ctx context.Context) (*adnlquic.Peer, error) {
+	retried := false
 	for {
 		if err := p.node.runCtx.Err(); err != nil {
 			return nil, err
@@ -605,14 +541,31 @@ func (p quicPeerPath) dialForMessage(ctx context.Context) (*adnlquic.Peer, error
 			return turn.peer, nil
 		}
 
+		type dialResult struct {
+			peer *adnlquic.Peer
+			err  error
+		}
+		result := make(chan dialResult, 1)
 		spawned := p.node.runAsync(func() {
 			dialCtx, cancel := context.WithTimeout(p.node.runCtx, quicRelayDialTimeout)
 			defer cancel()
-			_, _ = p.dialClaimedBounded(dialCtx)
+			peer, err := p.dialClaimedBounded(dialCtx)
+			result <- dialResult{peer, err}
 		})
 		if !spawned {
-			p.route.FinishQUICDial()
+			p.route.FinishQUICDial(nil)
 			return nil, context.Canceled
+		}
+		select {
+		case ready := <-result:
+			if !retried && errors.Is(ready.err, adnlquic.ErrHandshakeFailed) && !p.route.QUICDialFailing() {
+				// An authenticated inbound handshake arrived during the failed probe.
+				retried = true
+				continue
+			}
+			return ready.peer, ready.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
 }
@@ -659,11 +612,18 @@ func (p quicPeerPath) awaitQUICDialTurn(ctx context.Context) (quicDialTurn, erro
 		if err := ctx.Err(); err != nil {
 			return quicDialTurn{}, fmt.Errorf("dial QUIC peer: %w", err)
 		}
-		if p.route.BeginQUICDial(time.Now()) {
+		now := time.Now()
+		if err := p.cachedDiscoveryError(now); err != nil {
+			return quicDialTurn{}, fmt.Errorf("resolve QUIC peer: %w", err)
+		}
+		if p.route.BeginQUICDial(now) {
 			return quicDialTurn{owner: true}, nil
 		}
 		if !p.route.QUICDialInFlight() {
-			return quicDialTurn{}, fmt.Errorf("dial QUIC peer: %w", errQUICDialDeferred)
+			if p.route.QUICDialPermitted(time.Now()) {
+				continue
+			}
+			return quicDialTurn{}, fmt.Errorf("dial QUIC peer: %w", errors.Join(errQUICDialDeferred, p.route.LastHandshakeError()))
 		}
 		if err := p.route.WaitQUICDial(ctx); err != nil {
 			return quicDialTurn{}, fmt.Errorf("wait for QUIC peer dial: %w", err)
@@ -681,24 +641,18 @@ func (p quicPeerPath) awaitQUICDialTurn(ctx context.Context) (quicDialTurn, erro
 // only through dialForMessage's background attempt, under quicRelayDialTimeout
 // on the node context.
 func (p quicPeerPath) dialClaimed(ctx context.Context) (*adnlquic.Peer, error) {
-	endpointChosen := false
 	peer, err := p.node.quicGateway.DialDefaultResolvedID(
 		ctx,
 		p.id[:],
 		p.publicKey,
 		func(ctx context.Context) (string, error) {
-			addr, resolveErr := resolveQUICRoute(
+			return resolveQUICRoute(
 				ctx,
 				p.node,
 				p.id,
 				p.publicKey,
 				p.route,
 			)
-			if resolveErr != nil {
-				return "", resolveErr
-			}
-			endpointChosen = true
-			return addr, nil
 		},
 	)
 	if err == nil {
@@ -709,14 +663,16 @@ func (p quicPeerPath) dialClaimed(ctx context.Context) (*adnlquic.Peer, error) {
 		p.node.noteOutboundQUICPath(p.id)
 		return peer, nil
 	}
-	if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
-		p.route.FinishQUICDial()
-		return nil, fmt.Errorf("dial QUIC peer: %w", ctxErr)
-	}
-	if endpointChosen {
+	if errors.Is(err, adnlquic.ErrHandshakeFailed) {
 		p.route.MarkQUICAddressStale()
+		p.route.FailQUICDial(time.Now(), err)
+	} else if ctx.Err() != nil {
+		p.route.FinishQUICDial(nil)
+	} else {
+		// Coalesced callers share discovery and local setup errors without
+		// marking the authenticated peer as unreachable.
+		p.route.FinishQUICDial(err)
 	}
-	p.route.FailQUICDial(time.Now())
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, fmt.Errorf("dial QUIC peer: %w", ctxErr)
 	}

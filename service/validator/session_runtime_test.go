@@ -3271,6 +3271,7 @@ func TestSessionRuntimeLogsCompletedEmptyCandidateValidation(t *testing.T) {
 	storage := newRuntimeTestStorage()
 	runtime, _ := prepareRuntimeTest(t, 0x56, storage, newRuntimeTestNetwork(), newRuntimeTestBackend())
 	defer runtime.Close()
+	runtime.config.RequireFullCollatedData = true
 
 	var output bytes.Buffer
 	logger := zerolog.New(&output).Level(zerolog.InfoLevel)
@@ -3286,13 +3287,12 @@ func TestSessionRuntimeLogsCompletedEmptyCandidateValidation(t *testing.T) {
 	stateRoot := cell.BeginCell().MustStoreUInt(0x63, 8).EndCell()
 	parentID := simplex.CandidateID{Slot: 4, Hash: [32]byte{0x64}}
 	parent := simplex.Parent(parentID)
-	flight := &stateFlight{done: make(chan struct{}), result: ResolvedState{State: &ChainState{
+	parentState := ResolvedState{GenUtime: time.Unix(123, 456), State: &ChainState{
 		shard: runtime.config.Shard,
 		tips:  []ChainTip{{ID: block, State: stateRoot}},
 		root:  stateRoot,
-	}}}
-	close(flight.done)
-	runtime.states.states[parent] = flight
+	}}
+	runtime.states.rememberValidatedState(parentID, parentState)
 
 	candidate := simplex.Candidate{
 		Parent: parent,
@@ -3307,6 +3307,13 @@ func TestSessionRuntimeLogsCompletedEmptyCandidateValidation(t *testing.T) {
 	}
 	if err := runtime.validateCandidate(context.Background(), &artifact.Candidate); err != nil {
 		t.Fatal(err)
+	}
+	// An empty slot inherits the state and exact block time without a certificate.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	inherited, err := runtime.states.resolve(ctx, simplex.Parent(candidate.ID))
+	if err != nil || inherited.State != parentState.State || !inherited.GenUtime.Equal(parentState.GenUtime) {
+		t.Fatalf("empty slot did not retain its validated parent: %+v, %v", inherited, err)
 	}
 
 	var event map[string]any

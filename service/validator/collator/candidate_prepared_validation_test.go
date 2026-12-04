@@ -49,7 +49,7 @@ func TestPreparedValidationCandidateIsTheOnlyParse(t *testing.T) {
 		t.Context(),
 		candidateValidationArtifact(candidate),
 		req.CreatedBy,
-		false,
+		collatedDataPolicy{},
 		[]PreviousBlock{req.Previous},
 	)
 	if err != nil {
@@ -132,7 +132,7 @@ func TestPreparedValidationCandidateUsesBorrowedNetworkRoots(t *testing.T) {
 		t.Context(),
 		artifact,
 		req.CreatedBy,
-		false,
+		collatedDataPolicy{},
 		[]PreviousBlock{req.Previous},
 	)
 	if err != nil {
@@ -153,7 +153,7 @@ func TestPreparedValidationCandidateUsesBorrowedNetworkRoots(t *testing.T) {
 	incomplete := artifact
 	incomplete.collatedRoots = nil
 	if _, err = prepareValidationCandidate(
-		t.Context(), incomplete, req.CreatedBy, false, []PreviousBlock{req.Previous},
+		t.Context(), incomplete, req.CreatedBy, collatedDataPolicy{}, []PreviousBlock{req.Previous},
 	); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "parsed candidate payload is incomplete") {
 		t.Fatalf("incomplete parsed payload error = %v", err)
 	}
@@ -161,7 +161,7 @@ func TestPreparedValidationCandidateUsesBorrowedNetworkRoots(t *testing.T) {
 	unbound := artifact
 	unbound.digested = false
 	if _, err = prepareValidationCandidate(
-		t.Context(), unbound, req.CreatedBy, false, []PreviousBlock{req.Previous},
+		t.Context(), unbound, req.CreatedBy, collatedDataPolicy{}, []PreviousBlock{req.Previous},
 	); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "no digest provenance") {
 		t.Fatalf("unbound parsed payload error = %v", err)
 	}
@@ -169,7 +169,7 @@ func TestPreparedValidationCandidateUsesBorrowedNetworkRoots(t *testing.T) {
 	wrong := artifact
 	wrong.blockRoot = cell.BeginCell().MustStoreUInt(1, 1).EndCell()
 	if _, err = prepareValidationCandidate(
-		t.Context(), wrong, req.CreatedBy, false, []PreviousBlock{req.Previous},
+		t.Context(), wrong, req.CreatedBy, collatedDataPolicy{}, []PreviousBlock{req.Previous},
 	); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "root hash mismatch") {
 		t.Fatalf("foreign parsed block error = %v", err)
 	}
@@ -206,7 +206,7 @@ func BenchmarkPrepareValidationCandidatePayload(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, prepareErr := prepareValidationCandidate(
-					b.Context(), benchmark.artifact, req.CreatedBy, false, previous,
+					b.Context(), benchmark.artifact, req.CreatedBy, collatedDataPolicy{}, previous,
 				); prepareErr != nil {
 					b.Fatal(prepareErr)
 				}
@@ -731,7 +731,7 @@ func TestValidatedSuccessorLeavesVerificationOnTheProofBackedRoot(t *testing.T) 
 		t.Context(),
 		candidateValidationArtifact(candidate),
 		req.CreatedBy,
-		false,
+		collatedDataPolicy{},
 		[]PreviousBlock{narrowed},
 	)
 	if err != nil {
@@ -854,7 +854,7 @@ func runLazyBudgetValidation(
 		t.Context(),
 		candidateValidationArtifact(candidate),
 		req.CreatedBy,
-		false,
+		collatedDataPolicy{},
 		[]PreviousBlock{req.Previous},
 	)
 	if err != nil {

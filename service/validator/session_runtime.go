@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -40,8 +41,7 @@ type SessionReceiver interface {
 	// private overlay and the parsed delegation from its extra. It verifies both
 	// again and installs the candidate without first copying the payload into a
 	// resolver-only wrapper. A successful return transfers an immutable decoded
-	// view to the transport so it can relay the non-empty block into
-	// public/custom overlays without a second candidate decompression pass.
+	// view to the transport so it can cache the non-empty block locally.
 	ReceiveCandidate(
 		ctx context.Context,
 		expectedSlot uint32,
@@ -69,8 +69,7 @@ type SessionNetwork interface {
 	simplex.Transport
 	CandidateProvider
 	// BroadcastCandidate validates and hands off CandidateGenerated without
-	// waiting for private-overlay delivery. Public relay and private delivery are
-	// independent best-effort paths. The buffers remain runtime-owned and
+	// waiting for private-overlay delivery. The buffers remain runtime-owned and
 	// immutable; the network may retain their backing storage until its bounded
 	// workers finish or the session is stopped.
 	BroadcastCandidate(
@@ -80,6 +79,11 @@ type SessionNetwork interface {
 	) error
 	Start(context.Context, SessionReceiver) error
 	Run(context.Context) error
+}
+
+// certifiedCandidateRelay publishes candidate bodies authorized by Simplex.
+type certifiedCandidateRelay interface {
+	RelayCertifiedCandidate(CandidateArtifact)
 }
 
 type sessionConsensusProgress struct {
@@ -171,16 +175,17 @@ const (
 )
 
 type sessionRuntime struct {
-	config    SessionConfig
-	storage   ValidatorStorage
-	network   SessionNetwork
-	backend   SessionBackend
-	codec     *candidateCodec
-	observe   consensusProgressObserver
-	speculate speculativeWindowObserver
-	notarized func(simplex.CandidateID, time.Time)
-	metrics   ValidationObserver
-	log       *zerolog.Logger
+	config          SessionConfig
+	storage         ValidatorStorage
+	network         SessionNetwork
+	passiveObserver bool
+	backend         SessionBackend
+	codec           *candidateCodec
+	observe         consensusProgressObserver
+	speculate       speculativeWindowObserver
+	notarized       func(simplex.CandidateID, time.Time)
+	metrics         ValidationObserver
+	log             *zerolog.Logger
 
 	// ownSlots holds, for every slot this node published a candidate for, when
 	// it went out — until consensus says what became of it. It is the only
@@ -372,6 +377,7 @@ func prepareSessionRuntime(
 		config:                 config,
 		storage:                options.Storage,
 		network:                options.Network,
+		passiveObserver:        config.Identity.Validator == nil && !slices.Contains(config.AllCollators, config.Identity.ADNLID),
 		backend:                options.Backend,
 		codec:                  codec,
 		observe:                options.observeConsensusProgress,
@@ -431,23 +437,24 @@ func prepareSessionRuntime(
 		signer = config.Identity.Validator.Signer
 	}
 	engine, err := simplex.NewEngine(simplex.Config{
-		SessionID:            config.SessionID,
-		ProtocolVersion:      config.Protocol.ProtocolVersion,
-		Validators:           validators,
-		LocalIndex:           localIndex,
-		SlotsPerLeaderWindow: config.Protocol.SlotsPerLeaderWindow,
-		ShardPrefixLen:       config.ShardPrefixLen,
-		Workchain:            config.Shard.Workchain,
-		Shard:                uint64(config.Shard.Shard),
-		CCSeqno:              config.CatchainSeqno,
-		Params:               &params,
-		Journal:              config.Journal,
-		Bootstrap:            bootstrap,
-		Transport:            options.Network,
-		Hooks:                runtime,
-		Tracer:               options.Tracer,
-		Signer:               signer,
-		Logger:               options.Logger,
+		SessionID:               config.SessionID,
+		RequireFullCollatedData: config.RequireFullCollatedData,
+		ProtocolVersion:         config.Protocol.ProtocolVersion,
+		Validators:              validators,
+		LocalIndex:              localIndex,
+		SlotsPerLeaderWindow:    config.Protocol.SlotsPerLeaderWindow,
+		ShardPrefixLen:          config.ShardPrefixLen,
+		Workchain:               config.Shard.Workchain,
+		Shard:                   uint64(config.Shard.Shard),
+		CCSeqno:                 config.CatchainSeqno,
+		Params:                  &params,
+		Journal:                 config.Journal,
+		Bootstrap:               bootstrap,
+		Transport:               options.Network,
+		Hooks:                   runtime,
+		Tracer:                  options.Tracer,
+		Signer:                  signer,
+		Logger:                  options.Logger,
 	})
 	if err != nil {
 		closeErr := runtime.closeResources()
@@ -1070,6 +1077,12 @@ func (r *sessionRuntime) ReceiveConsensusMessage(
 	})
 }
 
+func (r *sessionRuntime) BadSignatureBanDuration() time.Duration {
+	r.stateMu.RLock()
+	defer r.stateMu.RUnlock()
+	return r.state.Params.BadSignatureBanDuration
+}
+
 func (r *sessionRuntime) PrecheckCandidateBroadcast(
 	slot uint32,
 	broadcastID [32]byte,
@@ -1109,6 +1122,14 @@ func (r *sessionRuntime) ReceiveCandidate(
 		// this is what keeps the window that opens on this candidate from paying
 		// the apply itself — and, for the tail of a window, what makes the
 		// bet on the next one possible at all.
+		if r.passiveObserver {
+			r.StoreCandidate(&artifact.Candidate, func(err error) {
+				if err != nil && r.log != nil {
+					r.log.Debug().Err(err).Uint32("slot", expectedSlot).Msg("observer could not store received candidate")
+				}
+			})
+		}
+		r.relayCandidate(artifact.Candidate.ID, false)
 		r.warmCandidateState(artifact.Candidate.ID)
 		received = *artifact
 
@@ -1207,6 +1228,11 @@ func (r *sessionRuntime) validateCandidateCore(
 
 			return 0, fmt.Errorf("%w: empty candidate references the wrong block", ErrCandidateRejected)
 		}
+		// An empty slot inherits the exact parent and its generation time.
+		// The next slot may start validating before this slot is notarized.
+		if r.config.RequireFullCollatedData && !r.config.Shard.IsMasterchain() {
+			r.states.rememberValidatedState(candidate.ID, parent)
+		}
 		r.observeValidationStage(chain, ValidationStageSemanticValidation, stageStarted)
 		r.logBlockValidated(candidate, artifact, time.Since(started))
 
@@ -1262,7 +1288,7 @@ func (r *sessionRuntime) validateCandidateCore(
 	// collated proofs and the resolved parent are all in hand; a not-ready or
 	// cancelled abstain is benign and is filtered out inside the capturer.
 	if r.capturer != nil && isCapturableValidationFailure(validateErr) {
-		r.capturer.capture(candidate, artifact, parent.State, chain, validateErr)
+		r.capturer.capture(candidate, artifact, parent.State, r.states.startAt.MinMasterchain, chain, validateErr)
 	}
 	if errors.Is(validateErr, ErrCandidateRejected) {
 		r.reportSelfRejection(candidate, validateErr)
@@ -1395,6 +1421,9 @@ func (r *sessionRuntime) HandleWindow(window simplex.Window) {
 		r.fail(errors.New("validator runtime: leader window received while stopped"))
 
 		return
+	}
+	if _, ok := r.network.(certifiedCandidateRelay); ok {
+		r.candidates.observeRelayWindow(window.StartSlot)
 	}
 	r.noteObservedWindow(window.StartSlot)
 	if window.LocalLeader {
@@ -2035,8 +2064,17 @@ func (r *sessionRuntime) metricChain() collator.MetricChain {
 	return collator.MetricChainShardchain
 }
 
+func (r *sessionRuntime) relayCandidate(id simplex.CandidateID, certified bool) {
+	if relay, ok := r.network.(certifiedCandidateRelay); ok {
+		if artifact := r.candidates.certifiedRelay(id, certified); artifact != nil {
+			relay.RelayCertifiedCandidate(*artifact)
+		}
+	}
+}
+
 func (r *sessionRuntime) OnNotarized(id simplex.CandidateID, certificate simplex.VerifiedCertificate) {
 	r.candidates.observeNotarization(id, certificate)
+	r.relayCandidate(id, certificate.Vote() == simplex.NotarizeVote(id))
 	r.observeOwnNotarization(id.Slot, time.Now())
 	if r.notarized != nil {
 		// A map update on the collator's side; nothing here waits on it.
@@ -2265,6 +2303,7 @@ func (r *sessionRuntime) OnFinalized(id simplex.CandidateID, certificate simplex
 	// own retained payloads, and handed to the state resolver: the two never
 	// nest their locks, and the bound is a memory budget rather than a slot
 	// distance.
+	r.relayCandidate(id, certificate.Vote() == simplex.FinalizeVote(id))
 	r.observeOwnFinalization(id.Slot, time.Now())
 	budgetFloor := r.candidates.retentionCapFloor(id.Slot)
 	floor := r.states.notifyFinalized(id.Slot, budgetFloor)
@@ -2623,6 +2662,7 @@ func (r *sessionRuntime) publishCandidate(ctx context.Context, artifact *Candida
 		if err = r.candidates.stage(artifact, wire); err != nil {
 			return err
 		}
+		r.relayCandidate(artifact.Candidate.ID, false)
 		// Staged, so the resolve below reads it from this session rather than
 		// asking a peer for a block this node just made.
 		r.warmPublishedCandidateState(artifact.Candidate.ID)

@@ -108,9 +108,11 @@ type candidateResolver struct {
 	// retentionScratch is the slot/size list retentionCapFloor sorts. It is
 	// reused because that walk runs on the Simplex engine goroutine for every
 	// finalization and its length is bounded by the budget itself.
-	retentionScratch []retainedPayload
-	requests         map[simplex.PeerID]*candidateRequestWindow
-	closed           bool
+	retentionScratch  []retainedPayload
+	requests          map[simplex.PeerID]*candidateRequestWindow
+	closed            bool
+	lastFinalizedSlot uint32
+	relayWindow       uint32
 }
 
 // retainedPayload is one retained candidate that still costs memory: its slot
@@ -161,12 +163,14 @@ type candidateEntry struct {
 	// durable-index comparison.
 	// It is cleared by the materialization that fills wire and wireHash, and by
 	// release, which drops the payload it would have produced.
-	lazyWire     *lazyCandidateWire
-	notarization simplex.VerifiedCertificate
-	notarized    chan struct{}
-	load         *resolverFlight
-	resolve      *resolverFlight
-	store        *resolverFlight
+	lazyWire       *lazyCandidateWire
+	notarization   simplex.VerifiedCertificate
+	notarized      chan struct{}
+	relayCertified bool
+	relayed        bool
+	load           *resolverFlight
+	resolve        *resolverFlight
+	store          *resolverFlight
 	// storeBuilds counts StoreCandidate calls which have claimed this payload
 	// but are still materializing its lazy wire. They have not created the
 	// storage flight yet, but the finalization sweep must already treat them as
@@ -333,10 +337,14 @@ func newCandidateResolver(options candidateResolverOptions) (*candidateResolver,
 	for _, id := range options.Stored.CandidateIDs {
 		r.markDurableLocked(r.entry(id))
 	}
-	if options.Bootstrap.State() == nil {
+	bootstrap := options.Bootstrap.State()
+	if bootstrap == nil {
 		cancel()
 
 		return nil, errors.New("validator runtime: bootstrap state was not validated")
+	}
+	if bootstrap.FirstNonAnnouncedWindow > 0 {
+		r.relayWindow = bootstrap.FirstNonAnnouncedWindow - 1
 	}
 	// These signatures were verified when the bootstrap state was validated.
 	// The binding check is what makes that statement about *this* session and
@@ -439,6 +447,33 @@ func (r *candidateResolver) observeNotarization(id simplex.CandidateID, certific
 		entry.notarized = nil
 	}
 	r.completeResolveLocked(id, entry)
+	r.mu.Unlock()
+}
+
+// certifiedRelay joins the two consensus events under the same lock used to
+// install immutable candidate payloads. Certificates can precede their bodies.
+// Keep five finalized slots eligible for late arrivals, as in the Simplex relay.
+func (r *candidateResolver) certifiedRelay(id simplex.CandidateID, certified bool) *CandidateArtifact {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	spw := uint64(r.session.Protocol.SlotsPerLeaderWindow)
+	firstTooNew := (uint64(r.relayWindow) + uint64(r.params.MaxLeaderWindowDesync) + 1) * spw
+	if r.closed || uint64(id.Slot)+5 <= uint64(r.lastFinalizedSlot) || uint64(id.Slot) >= firstTooNew {
+		return nil
+	}
+	entry := r.entry(id)
+	entry.relayCertified = entry.relayCertified || certified
+	if entry.relayed || !entry.relayCertified || entry.candidate == nil || entry.candidate.Candidate.Empty {
+		return nil
+	}
+	entry.relayed = true
+	return entry.candidate
+}
+
+func (r *candidateResolver) observeRelayWindow(startSlot uint32) {
+	r.mu.Lock()
+	r.relayWindow = max(r.relayWindow, startSlot/r.session.Protocol.SlotsPerLeaderWindow)
 	r.mu.Unlock()
 }
 
@@ -1196,6 +1231,8 @@ func (r *candidateResolver) notifyFinalized(slot uint32, floor uint32) candidate
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.lastFinalizedSlot = max(r.lastFinalizedSlot, slot)
+
 	if margin := candidateRetainedSlots(r.params.TargetRate); !r.closed && slot >= margin {
 		watermark := min(slot-margin, floor)
 		for id, entry := range r.retained {
@@ -1402,7 +1439,7 @@ func (r *candidateResolver) loadStoredWire(
 
 		return nil, nil
 	}
-	known := entry.hasWireHash
+	known := entry.hasWireHash && !record.LegacyWire
 	// The store is content-addressed, so this compares the identity it indexes
 	// this candidate under against the one this session saw on the wire. That is
 	// the part the store cannot check for us; that its content really hashes to
@@ -1420,8 +1457,15 @@ func (r *candidateResolver) loadStoredWire(
 	// A restart stub knows the id but has never seen its bytes. Verifying them
 	// once is exactly what the retaining load path did, id binding and leader
 	// signature included; only the decoded artifact is discarded.
-	if _, err = r.codec.decode(record.Wire, &id); err != nil {
+	artifact, err := r.codec.decode(record.Wire, &id)
+	if err != nil {
 		return nil, fmt.Errorf("validator runtime: decode stored candidate: %w", err)
+	}
+	if record.LegacyWire {
+		record, err = r.migrateStoredCandidate(ctx, record, artifact)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	r.mu.Lock()
@@ -1768,6 +1812,37 @@ func (r *candidateResolver) loadCandidateLoop(id simplex.CandidateID, flight *re
 	r.mu.Unlock()
 }
 
+// migrateStoredCandidate upgrades the exact digest used by the released V1
+// resolver on first access. The caller has verified this original candidate
+// under the session's limits and signing roster. Concurrent readers compute
+// identical V2 bytes and update the pack pointer idempotently.
+func (r *candidateResolver) migrateStoredCandidate(ctx context.Context, record CandidateRecord, artifact *CandidateArtifact) (CandidateRecord, error) {
+	lazy, err := deferredCandidateWire(artifact)
+	if err != nil {
+		return CandidateRecord{}, err
+	}
+	record.Wire, record.ContentHash, err = lazy.materialize()
+	if err != nil {
+		return CandidateRecord{}, fmt.Errorf("validator runtime: upgrade legacy candidate: %w", err)
+	}
+	if err = ctx.Err(); err != nil {
+		return CandidateRecord{}, err
+	}
+
+	record.LegacyWire = false
+	done := make(chan error, 1)
+	r.storage.SaveCandidate(r.session, record, func(err error) { done <- err })
+	select {
+	case <-ctx.Done():
+		return CandidateRecord{}, ctx.Err()
+	case err = <-done:
+		if err != nil {
+			return CandidateRecord{}, err
+		}
+	}
+	return record, nil
+}
+
 func (r *candidateResolver) loadDurableCandidate(id simplex.CandidateID) (*CandidateArtifact, error) {
 	record, err := r.storage.Candidate(r.ctx, r.session, id)
 	if err != nil {
@@ -1783,6 +1858,12 @@ func (r *candidateResolver) loadDurableCandidate(id simplex.CandidateID) (*Candi
 	artifact, err := r.codec.decode(record.Wire, &id)
 	if err != nil {
 		return nil, fmt.Errorf("validator runtime: decode stored candidate: %w", err)
+	}
+	if record.LegacyWire {
+		record, err = r.migrateStoredCandidate(r.ctx, record, artifact)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// A durable copy is read back for finalization, lineage, replay and state
 	// reconstruction, and none of them claims the parsed roots. Handed on, those

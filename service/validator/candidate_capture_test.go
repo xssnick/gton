@@ -115,7 +115,7 @@ func TestFailedCandidateCaptureWritesAndRoundTrips(t *testing.T) {
 	parent := captureTestParent(t)
 	reason := fmt.Errorf("%w: TVM execution failed: failed to set value in dict: invalid dictionary fork node", collator.ErrSemanticExecution)
 
-	capturer.capture(candidate, artifact, parent, collator.MetricChainShardchain, reason)
+	capturer.capture(candidate, artifact, parent, ton.BlockIDExt{}, collator.MetricChainShardchain, reason)
 
 	if observer.captured[collator.MetricChainShardchain] != 1 {
 		t.Fatalf("captured metric = %d, want 1", observer.captured[collator.MetricChainShardchain])
@@ -205,7 +205,7 @@ func TestFailedCandidateCaptureBoundEvicts(t *testing.T) {
 		clock = base.Add(time.Duration(i) * 2 * time.Hour)
 		artifact, block := captureTestArtifact(uint64(0x40 + i))
 		candidate := captureTestCandidate(uint32(100+i), block)
-		capturer.capture(candidate, artifact, captureTestParent(t), collator.MetricChainShardchain, reason)
+		capturer.capture(candidate, artifact, captureTestParent(t), ton.BlockIDExt{}, collator.MetricChainShardchain, reason)
 		if i == 0 {
 			dumps := capturer.listDumpDirs()
 			if len(dumps) != 1 {
@@ -242,7 +242,7 @@ func TestFailedCandidateCaptureHourlyCap(t *testing.T) {
 	capture := func(i int) {
 		artifact, block := captureTestArtifact(uint64(0x40 + i))
 		candidate := captureTestCandidate(uint32(200+i), block)
-		capturer.capture(candidate, artifact, nil, collator.MetricChainShardchain, reason)
+		capturer.capture(candidate, artifact, nil, ton.BlockIDExt{}, collator.MetricChainShardchain, reason)
 	}
 
 	// Fill the hourly budget within a few seconds. maxKept >= perHour, so eviction
@@ -310,9 +310,15 @@ func TestSessionRuntimeCapturesRefusedCandidateAtValidation(t *testing.T) {
 			logger := zerolog.Nop()
 			runtime.capturer = newFailedCandidateCapturer(dir, observer, &logger).withIdentity("sess", "ns")
 
-			if err := runtime.states.start(context.Background(), runtimeTestStart()); err != nil {
+			start := runtimeTestStart()
+			start.MinMasterchain = chainStateBlock(shard.Root, 41, 0x45)
+			start.MinMasterchain.Workchain = -1
+			wantMinMasterchain := failedCandidateBlockIDOf(start.MinMasterchain)
+			if err := runtime.states.start(context.Background(), start); err != nil {
 				t.Fatal(err)
 			}
+			// Capture uses the immutable activation owned by the session.
+			start.MinMasterchain.RootHash[0] ^= 1
 			artifact := runtimeOrdinaryArtifact(t, runtime.config, privateKey, 0, simplex.Genesis())
 			if err := runtime.candidates.stage(artifact, []byte{0x01}); err != nil {
 				t.Fatal(err)
@@ -323,13 +329,25 @@ func TestSessionRuntimeCapturesRefusedCandidateAtValidation(t *testing.T) {
 				t.Fatal("validation of a refused candidate returned no error")
 			}
 
-			dumped := len(capturerDumps(t, dir))
+			dumps := capturerDumps(t, dir)
+			dumped := len(dumps)
 			if tc.wantDumped {
 				if dumped != 1 {
 					t.Fatalf("dumps written = %d, want 1", dumped)
 				}
 				if observer.captured[runtime.validationChain()] != 1 {
 					t.Fatalf("capture metric = %d, want 1", observer.captured[runtime.validationChain()])
+				}
+				encoded, err := os.ReadFile(filepath.Join(dir, dumps[0], "meta.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var meta failedCandidateMeta
+				if err = json.Unmarshal(encoded, &meta); err != nil {
+					t.Fatal(err)
+				}
+				if meta.MinMasterchain == nil || *meta.MinMasterchain != wantMinMasterchain {
+					t.Fatalf("dump masterchain anchor = %+v, want %+v", meta.MinMasterchain, wantMinMasterchain)
 				}
 			} else {
 				if dumped != 0 {

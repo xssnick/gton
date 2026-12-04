@@ -175,6 +175,9 @@ func (c *collation) finishMaster(req MasterRequest) (*Candidate, error) {
 	if err := c.processNewMessages(c.blockFull || c.haveUnprocessedDispatchQueue || common.internalsIncomplete()); err != nil {
 		return nil, err
 	}
+	if err := c.inDescr.flush(c.inMessages.AugmentedDictionary, c.limits); err != nil {
+		return nil, fmt.Errorf("inbound %w", err)
+	}
 	if err := c.processMasterTickTock(true); err != nil {
 		return nil, err
 	}
@@ -1126,7 +1129,7 @@ func (c *collation) processMasterSpecial(amount tlb.CurrencyCollection, destinat
 		return nil, err
 	}
 	c.stats.ImmediateMessages++
-	if err = c.insert(c.inMessages.AugmentedDictionary, &c.inDescr, root, in); err != nil {
+	if err = c.insert(&c.inDescr, root, in); err != nil {
 		return nil, err
 	}
 	if err = c.registerOutputs(result, lane, nil, true); err != nil {

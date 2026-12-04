@@ -29,7 +29,7 @@ func TestOverlayPolicyMatrix(t *testing.T) {
 		{"hasDirectoryTier", (*overlaySpec).hasDirectoryTier, true, false, false},
 		{"shufflesSeedOrder", (*overlaySpec).shufflesSeedOrder, false, false, true},
 		{"rosterSizesPeerLimit", (*overlaySpec).rosterSizesPeerLimit, false, true, false},
-		{"usesDedicatedQueryPeers", (*overlaySpec).usesDedicatedQueryPeers, false, true, false},
+		{"usesDedicatedQueryPeers", (*overlaySpec).usesDedicatedQueryPeers, false, true, true},
 		{"usesV1PeerGossip", (*overlaySpec).usesV1PeerGossip, true, false, false},
 		{"usesFastSyncPeerGossip", (*overlaySpec).usesFastSyncPeerGossip, false, false, true},
 		{"runsFixedPeerProbes", (*overlaySpec).runsFixedPeerProbes, false, true, false},

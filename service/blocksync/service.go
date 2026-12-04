@@ -330,7 +330,10 @@ func (s *Service) emitDirectMasterchainBroadcast(ctx context.Context, ev p2p.Bro
 }
 
 func (s *Service) emitShardDescriptionBroadcast(ev p2p.BroadcastEvent) bool {
-	if ev.Kind != "tonNode.newShardBlockBroadcast" || ev.ShardDescription == nil || isMasterchainBlock(ev.Block) {
+	if isMasterchainBlock(ev.Block) {
+		return false
+	}
+	if ev.ShardFinalSignatures == nil && (ev.Kind != "tonNode.newShardBlockBroadcast" || ev.ShardDescription == nil) {
 		return false
 	}
 

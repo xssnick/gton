@@ -15,7 +15,7 @@ import (
 )
 
 func TestBlockViewConfigAddressControlsExternalImportFees(t *testing.T) {
-	data, err := os.ReadFile("../../../tonutils-go/tlb/testdata/blockchain_config_mainnet.boc")
+	data, err := os.ReadFile("../testdata/blockchain_config_mainnet.boc")
 	if err != nil {
 		t.Fatal(err)
 	}

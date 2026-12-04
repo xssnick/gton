@@ -72,24 +72,10 @@ func descriptorDequeueShort(envHash [32]byte, key msgpool.QueueKey, importBlockL
 	return b.EndCell(), nil
 }
 
-// descriptorFlushMask flushes a batch every 64 descriptors, matching the cadence
-// on which the limiter already sampled the dictionary root.
-const descriptorFlushMask = 63
-
-// descriptorBatch collects descriptor writes and applies them to their
-// dictionary together. One write at a time rebuilds the whole path from leaf to
-// root, recomputing the augmentation and rehashing every fork on the way; a
-// batch walks the shared upper nodes once for the whole group. Nothing reads
-// these dictionaries while the block is being executed — only the limiter, and
-// only its root, on the cadence below — so the entries owe their presence to
-// the flush rather than to each individual insert.
-// The dictionary is passed in rather than held: a collation is built in several
-// places, and a batch carrying its own reference is one more field each of them
-// could forget to wire.
+// Only finalization needs the dictionary. Admission charges pending entries
+// until the batch commits and the limiter can account for the actual root.
 type descriptorBatch struct {
-	ops     uint64
 	pending []descriptorEntry
-	entries []cell.AugmentedBytesEntry
 }
 
 type descriptorEntry struct {
@@ -97,23 +83,11 @@ type descriptorEntry struct {
 	value *cell.Cell
 }
 
-// descriptorKey is the message-hash key both descriptor dictionaries use.
-func descriptorKey(message *cell.Cell) cell.Hash {
-	return message.HashKey()
-}
-
-func (b *descriptorBatch) addKeyed(key cell.Hash, descriptor *cell.Cell) {
-	b.pending = append(b.pending, descriptorEntry{
-		key:   key,
-		value: descriptor,
-	})
-}
-
 func (c *collation) flushDescriptors() error {
-	if err := c.inDescr.flush(c.inMessages.AugmentedDictionary); err != nil {
+	if err := c.inDescr.flush(c.inMessages.AugmentedDictionary, c.limits); err != nil {
 		return fmt.Errorf("inbound %w", err)
 	}
-	if err := c.outDescr.flush(c.outMessages.AugmentedDictionary); err != nil {
+	if err := c.outDescr.flush(c.outMessages.AugmentedDictionary, c.limits); err != nil {
 		return fmt.Errorf("outbound %w", err)
 	}
 	return nil
@@ -123,27 +97,27 @@ func (c *collation) flushDescriptors() error {
 // message, both against the dictionary and within the batch itself, so the
 // duplicate check the one-at-a-time path performed is preserved rather than
 // dropped — it just reports on the group instead of on the single insert.
-func (b *descriptorBatch) flush(dict *cell.AugmentedDictionary) error {
+func (b *descriptorBatch) flush(dict *cell.AugmentedDictionary, limits *blockLimitStatus) error {
 	if len(b.pending) == 0 {
 		return nil
 	}
-	b.entries = b.entries[:0]
+	entries := make([]cell.AugmentedBytesEntry, len(b.pending))
 	for i := range b.pending {
-		b.entries = append(b.entries, cell.AugmentedBytesEntry{
+		entries[i] = cell.AugmentedBytesEntry{
 			Key:   b.pending[i].key[:],
 			Value: b.pending[i].value,
 			Mode:  cell.DictSetModeAdd,
-		})
+		}
 	}
-	if err := dict.SetManyByBytes(b.entries, collationParallelism); err != nil {
+	if err := dict.SetManyByBytes(entries, collationParallelism); err != nil {
 		if hash, found := b.duplicateMessage(dict); found {
 			return fmt.Errorf("%w: duplicate message descriptor %x", ErrInvalidInput, hash)
 		}
 		return fmt.Errorf("%w: message descriptors: %w", ErrInvalidInput, err)
 	}
-	b.pending = b.pending[:0]
-	b.entries = b.entries[:0]
-	return nil
+	limits.pendingDescriptors -= uint64(len(b.pending))
+	b.pending = nil
+	return limits.storage.AddCell(dict.RootCell())
 }
 
 // duplicateMessage names the message a rejected batch collided on. A bulk write

@@ -65,6 +65,9 @@ func PrepareValidatorSet(catchainSeqno uint32, validators []*tlb.ValidatorAddr) 
 		validators:    make(map[[32]byte]preparedValidator, len(validators)),
 	}
 	for ordinal, validator := range validators {
+		if len(validator.PublicKey.Key) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("invalid public key length for validator %d: %d", ordinal, len(validator.PublicKey.Key))
+		}
 		nodeID, err := tl.Hash(keys.PublicKeyED25519{Key: validator.PublicKey.Key})
 		if err != nil {
 			return nil, fmt.Errorf("calc validator key id: %w", err)

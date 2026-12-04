@@ -40,14 +40,7 @@ func (n *Node) newOverlaySubscriptionWithPrivate(
 		)
 	}
 
-	var memberCertificate *overlay.MemberCertificate
-	if spec.FastSync != nil {
-		memberCertificate = spec.FastSync.certificate
-	}
-	quicEnvelope, err := newQUICOverlayEnvelope(
-		spec.ShortID,
-		memberCertificate,
-	)
+	quicEnvelope, err := newQUICOverlayEnvelope(spec.ShortID)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"create QUIC envelope for %s: %w",
@@ -67,10 +60,21 @@ func (n *Node) newOverlaySubscriptionWithPrivate(
 	}
 
 	subLog := n.log.With().Str("overlay", spec.Name).Logger()
+	maxSize := uint32(0)
+	if spec.membersArePermanent() && !spec.isPrivateOverlay() {
+		maxSize = maxOverlayPayloadSize
+	}
+	if spec.isPrivateOverlay() {
+		maxSize = spec.PrivateUnauthenticatedBroadcast
+	}
+	for _, size := range spec.AuthorizedKeys {
+		maxSize = max(maxSize, size)
+	}
 	sub := &overlaySubscription{
-		node: n,
-		spec: spec,
-		log:  subLog,
+		permanentQUICMTU: int64(maxSize) + 1024,
+		node:             n,
+		spec:             spec,
+		log:              subLog,
 		localSendDropLog: subLog.Sample(&zerolog.BurstSampler{
 			Burst:  1,
 			Period: localSendDropLogPeriod,
@@ -96,7 +100,6 @@ func (n *Node) newOverlaySubscriptionWithPrivate(
 			n,
 			spec.ShortID,
 			*spec.FastSync,
-			quicEnvelope,
 		)
 		if err != nil {
 			receiver.Close()
@@ -166,6 +169,10 @@ func (s *overlaySubscription) handleReceivedBroadcast(msg tl.Serializable, info 
 	var immediatePeer *overlayPeer
 	var active bool
 	immediatePeerID, immediatePeerErr := NewPeerID(info.ImmediatePeerID)
+	if s.fastSync != nil && (immediatePeerErr != nil || !s.fastSync.contains(immediatePeerID)) {
+		// Leave this broadcast deliverable through a currently authorized peer.
+		return overlay.BroadcastDispositionRetry
+	}
 	if immediatePeerErr == nil {
 		immediatePeer, active = s.rosterPeerIfActive(immediatePeerID)
 		if immediatePeer == nil {

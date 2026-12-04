@@ -571,6 +571,7 @@ func TestSessionSupervisorDoesNotDuplicateCollatorAsProtocolOneObserver(t *testi
 		ValidatorKeyID:  localKey,
 		CollatorADNLIDs: [][32]byte{collatorADNL},
 	}}
+	snapshot.CollatorIDs = groups.AllCollatorADNLIDs(snapshot.CollatorsByValidator)
 
 	desired, failures := supervisor.desiredSessions(snapshot)
 	if len(failures) != 0 {
@@ -647,15 +648,13 @@ func TestSessionSupervisorProtocolIdentityAndAllCollatorMatrix(t *testing.T) {
 			{ValidatorKeyID: localKey, CollatorADNLIDs: [][32]byte{rosterCollator}},
 			{ValidatorKeyID: supervisorTestID(0xcf), CollatorADNLIDs: [][32]byte{foreignCollator}},
 		}
+		snapshot.CollatorIDs = groups.AllCollatorADNLIDs(snapshot.CollatorsByValidator)
 
 		desired, failures := supervisor.desiredSessions(snapshot)
 		if len(failures) != 0 {
 			t.Fatalf("protocol %d failures = %+v", protocolVersion, failures)
 		}
 		wantSessions := 2
-		if protocolVersion == 0 {
-			wantSessions = 1
-		}
 		if len(desired) != wantSessions {
 			t.Fatalf("protocol %d desired sessions = %d, want %d", protocolVersion, len(desired), wantSessions)
 		}
@@ -759,6 +758,7 @@ func TestSessionSupervisorUpdatesParamsAndPinsCriticalRuntime(t *testing.T) {
 
 	group := supervisorTestGroup(0x62, supervisorTestShard(), localKey)
 	first := supervisorTestSnapshot(30, []groups.Session{group}, nil)
+	first.Config.FullCollatedData = true
 	first.Config.NewConsensus.Shard.NoncriticalParams = []groups.NoncriticalParam{{ID: 0, Value: 500}}
 	supervisor.Reconcile(first)
 	waitFor(t, func() bool {
@@ -808,6 +808,9 @@ func TestSessionSupervisorUpdatesParamsAndPinsCriticalRuntime(t *testing.T) {
 		return initial.isClosed() && preparer.sessionCount(group.ID) == 2
 	}, "overlay membership change did not recreate the runtime")
 	second := preparer.latestSession(group.ID)
+	if !initial.config.RequireFullCollatedData || !second.config.RequireFullCollatedData {
+		t.Fatal("session lost its full collated data policy across masterchain updates")
+	}
 	if got := second.config.Protocol.SlotsPerLeaderWindow; got != first.Config.NewConsensus.Shard.SlotsPerLeaderWindow {
 		t.Fatalf("recreated runtime critical slots = %d, want pinned %d", got, first.Config.NewConsensus.Shard.SlotsPerLeaderWindow)
 	}
@@ -1432,6 +1435,7 @@ func TestSessionSupervisorOmitsMasterchainCollatorRegistry(t *testing.T) {
 	)
 	masterSnapshot := supervisorTestSnapshot(102, []groups.Session{masterchain}, nil)
 	masterSnapshot.CollatorsByValidator = registry
+	masterSnapshot.CollatorIDs = groups.AllCollatorADNLIDs(masterSnapshot.CollatorsByValidator)
 	masterDesired, failures := supervisor.desiredSessions(masterSnapshot)
 	if len(failures) != 0 || len(masterDesired) != 1 {
 		t.Fatalf("masterchain desired/failures = %d/%d", len(masterDesired), len(failures))
@@ -1448,6 +1452,7 @@ func TestSessionSupervisorOmitsMasterchainCollatorRegistry(t *testing.T) {
 	basechain := supervisorTestGroup(0x85, supervisorTestShard(), localKey)
 	baseSnapshot := supervisorTestSnapshot(103, []groups.Session{basechain}, nil)
 	baseSnapshot.CollatorsByValidator = registry
+	baseSnapshot.CollatorIDs = groups.AllCollatorADNLIDs(baseSnapshot.CollatorsByValidator)
 	baseDesired, failures := supervisor.desiredSessions(baseSnapshot)
 	if len(failures) != 0 || len(baseDesired) != 1 {
 		t.Fatalf("basechain desired/failures = %d/%d", len(baseDesired), len(failures))
@@ -1544,6 +1549,7 @@ func TestSessionConfigRoundTripsThroughCollatorSession(t *testing.T) {
 		ValidatorKeyID:  validator.PublicKeyHash,
 		CollatorADNLIDs: [][32]byte{localADNL},
 	}}
+	snapshot.CollatorIDs = groups.AllCollatorADNLIDs(snapshot.CollatorsByValidator)
 
 	supervisor := newSessionSupervisor(
 		zerolog.Nop(),

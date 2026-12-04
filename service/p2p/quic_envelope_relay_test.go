@@ -1,7 +1,6 @@
 package p2p
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -27,13 +26,6 @@ func TestHandleQUICMessageRewrapsCertifiedPlumtreeRelay(t *testing.T) {
 		nil,
 	)
 
-	localCertificate := fastSyncMembershipTestCertificate(
-		t,
-		issuer,
-		node.localID,
-		0,
-		int32(now.Add(time.Hour).Unix()),
-	)
 	relayID := testPeerID("certified-plumtree-relay")
 	relayCertificate := fastSyncMembershipTestCertificate(
 		t,
@@ -42,11 +34,9 @@ func TestHandleQUICMessageRewrapsCertifiedPlumtreeRelay(t *testing.T) {
 		1,
 		int32(now.Add(time.Hour).Unix()),
 	)
-	node.fastSyncCertificates = []overlay.MemberCertificate{
-		localCertificate,
-	}
 	if err := node.SetFastSyncOverlays(FastSyncState{
 		Roster:                     roster,
+		Registry:                   &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{relayID: {}, node.localID: {}}},
 		MasterchainPlumtreeEnabled: true,
 	}); err != nil {
 		t.Fatalf("create FastSync overlay: %v", err)
@@ -94,14 +84,7 @@ func TestHandleQUICMessageRewrapsCertifiedPlumtreeRelay(t *testing.T) {
 		Data:        data,
 		Signature:   ed25519.Sign(issuer.private, signedData),
 	}
-	relayEnvelope, err := newQUICOverlayEnvelope(
-		sub.spec.ShortID,
-		&relayCertificate,
-	)
-	if err != nil {
-		t.Fatalf("create relay envelope: %v", err)
-	}
-	inboundWire, err := relayEnvelope.Message(message)
+	inboundWire, err := tl.Serialize([]tl.Serializable{overlay.MessageWithExtra{Overlay: sub.spec.ShortID, Extra: overlay.MessageExtra{Flags: 1, Certificate: relayCertificate}}, message}, true)
 	if err != nil {
 		t.Fatalf("serialize relayed message: %v", err)
 	}
@@ -131,17 +114,8 @@ func TestHandleQUICMessageRewrapsCertifiedPlumtreeRelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse retained local envelope: %v", err)
 	}
-	if header.certificateKind != quicMembershipCertificateMember ||
-		header.certificate.Slot != localCertificate.Slot ||
-		!bytes.Equal(
-			header.certificate.Signature,
-			localCertificate.Signature,
-		) {
-		t.Fatalf(
-			"retained envelope certificate = %+v, want local slot %d",
-			header.certificate,
-			localCertificate.Slot,
-		)
+	if header.withExtra {
+		t.Fatal("relayed legacy envelope was not converted to plain")
 	}
 	if len(retainedBody) == 0 ||
 		&retainedBody[0] != &parsedBody[0] {

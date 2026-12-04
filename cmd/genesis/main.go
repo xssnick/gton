@@ -24,9 +24,21 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "make-registry-state":
+			return makeRegistryState(args[1:], stderr)
+		case "dump-validator-registry":
+			return dumpValidatorRegistry(args[1:], stdout, stderr)
+		}
+	}
 	paths := genesis.DefaultPaths()
 	flags := flag.NewFlagSet("gton-genesis", flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: gton-genesis [genesis flags] | make-registry-state | dump-validator-registry")
+		flags.PrintDefaults()
+	}
 	flags.StringVar(&paths.Genesis, "genesis", paths.Genesis, "path to genesis JSON")
 	flags.StringVar(&paths.Data, "data", paths.Data, "output node data directory")
 	flags.StringVar(&paths.GlobalConfig, "global-config", paths.GlobalConfig, "output TON global config JSON")

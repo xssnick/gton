@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xssnick/gton/service/p2p/internal/fastsync"
 	"github.com/xssnick/gton/service/p2p/internal/peerroute"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 	adnlquic "github.com/xssnick/tonutils-go/adnl/quic"
@@ -72,18 +71,9 @@ func (p *authenticatedQUICPeer) lastActive() time.Time {
 	return lastActive
 }
 
-type quicMembershipCertificateKind uint8
-
-const (
-	quicMembershipCertificateOmitted quicMembershipCertificateKind = iota
-	quicMembershipCertificateEmpty
-	quicMembershipCertificateMember
-)
-
 type quicOverlayHeader struct {
-	overlay         []byte
-	certificateKind quicMembershipCertificateKind
-	certificate     overlay.MemberCertificate
+	overlay   []byte
+	withExtra bool
 }
 
 func (n *Node) startQUICServer() error {
@@ -261,7 +251,6 @@ func (n *Node) handleInboundQUICPeer(peer *adnlquic.Peer) error {
 		}
 	})
 
-	authenticated.reopenFailingRoute()
 	return nil
 }
 
@@ -304,7 +293,7 @@ func (n *Node) handleQUICQuery(
 	if err != nil {
 		return nil, fmt.Errorf("parse QUIC overlay query: %w", err)
 	}
-	sub, err := n.quicSubscription(header, peer.id, now)
+	sub, err := n.quicSubscription(header, peer.id)
 	if err != nil {
 		return nil, err
 	}
@@ -329,10 +318,12 @@ func (n *Node) handleQUICQuery(
 		return nil, queryCtx.Err()
 	}
 
-	resp, err := sub.handlePeerQueryFrom(queryCtx, peer.id, peer.addr, req)
+	// An incoming QUIC stream authenticates the peer. Its source port does
+	// not advertise a listening UDP address for the peer directory.
+	resp, err := sub.handlePeerQueryFrom(queryCtx, peer.id, "", req)
 	if err != nil {
 		if errors.Is(err, errOverlayInactive) {
-			sub.sendForgetPeerOverInboundPath(queryCtx, peer)
+			sub.sendForgetPeerOnConnectedPath(queryCtx, peer)
 		}
 		return nil, err
 	}
@@ -360,7 +351,7 @@ func (n *Node) handleQUICMessage(
 	if err != nil {
 		return fmt.Errorf("parse QUIC overlay message: %w", err)
 	}
-	sub, err := n.quicSubscription(header, peer.id, now)
+	sub, err := n.quicSubscription(header, peer.id)
 	if err != nil {
 		return err
 	}
@@ -398,7 +389,7 @@ func (n *Node) handleQUICMessage(
 		case broadcastPlumtreeSimpleConstructorID,
 			broadcastPlumtreeFECConstructorID:
 			wire = payload
-			if !sub.quicEnvelope.CanReuseMessage(header) {
+			if header.withExtra {
 				wire, body = sub.quicEnvelope.WrapMessageBody(body)
 			}
 		}
@@ -458,8 +449,7 @@ func parseQUICQueryEnvelope(
 		var envelope overlay.Query
 		body, err := parseQUICOverlayBody(payload, &envelope)
 		return quicOverlayHeader{
-			overlay:         envelope.Overlay,
-			certificateKind: quicMembershipCertificateOmitted,
+			overlay: envelope.Overlay,
 		}, body, err
 	case overlayQueryWithExtraConstructorID:
 		var envelope overlay.QueryWithExtra
@@ -467,11 +457,7 @@ func parseQUICQueryEnvelope(
 		if err != nil {
 			return quicOverlayHeader{}, nil, err
 		}
-		header, err := quicOverlayHeaderFromExtra(
-			envelope.Overlay,
-			envelope.Extra,
-		)
-		return header, body, err
+		return quicOverlayHeader{overlay: envelope.Overlay, withExtra: true}, body, nil
 	default:
 		return quicOverlayHeader{}, nil, errors.New(
 			"unsupported QUIC overlay query header",
@@ -500,8 +486,7 @@ func parseQUICMessageEnvelope(
 		// Parsing it directly avoids the generic TL dispatch and its 24-byte
 		// escaping overlay.Message allocation on every inbound message.
 		header := quicOverlayHeader{
-			overlay:         payload[4:plainOverlayMessageEnvelopeSize:plainOverlayMessageEnvelopeSize],
-			certificateKind: quicMembershipCertificateOmitted,
+			overlay: payload[4:plainOverlayMessageEnvelopeSize:plainOverlayMessageEnvelopeSize],
 		}
 		if len(payload) == plainOverlayMessageEnvelopeSize {
 			return header, nil, errors.New(
@@ -516,43 +501,12 @@ func parseQUICMessageEnvelope(
 		if err != nil {
 			return quicOverlayHeader{}, nil, err
 		}
-		header, err := quicOverlayHeaderFromExtra(
-			envelope.Overlay,
-			envelope.Extra,
-		)
-		return header, body, err
+		return quicOverlayHeader{overlay: envelope.Overlay, withExtra: true}, body, nil
 	default:
 		return quicOverlayHeader{}, nil, errors.New(
 			"unsupported QUIC overlay message header",
 		)
 	}
-}
-
-func quicOverlayHeaderFromExtra(
-	overlayID []byte,
-	extra overlay.MessageExtra,
-) (quicOverlayHeader, error) {
-	header := quicOverlayHeader{
-		overlay:         overlayID,
-		certificateKind: quicMembershipCertificateOmitted,
-	}
-	if extra.Flags&1 == 0 {
-		return header, nil
-	}
-
-	switch certificate := extra.Certificate.(type) {
-	case overlay.EmptyMemberCertificate:
-		header.certificateKind = quicMembershipCertificateEmpty
-	case overlay.MemberCertificate:
-		header.certificateKind = quicMembershipCertificateMember
-		header.certificate = certificate
-	default:
-		return quicOverlayHeader{}, fmt.Errorf(
-			"unsupported member certificate type %T",
-			extra.Certificate,
-		)
-	}
-	return header, nil
 }
 
 func parseOneQUICOverlayObject(body []byte) (tl.Serializable, error) {
@@ -570,7 +524,6 @@ func parseOneQUICOverlayObject(body []byte) (tl.Serializable, error) {
 func (n *Node) quicSubscription(
 	header quicOverlayHeader,
 	peerID PeerID,
-	now time.Time,
 ) (*overlaySubscription, error) {
 	n.subscriptionsMx.RLock()
 	sub := n.subscriptions[string(header.overlay)]
@@ -578,32 +531,8 @@ func (n *Node) quicSubscription(
 	if sub == nil {
 		return nil, errQUICOverlayNotFound
 	}
-	if err := sub.authorizeQUICPeer(peerID, header, now); err != nil {
+	if !sub.acceptsPeerID(peerID) {
 		return nil, errQUICOverlayNotFound
 	}
 	return sub, nil
-}
-
-func (s *overlaySubscription) authorizeQUICPeer(
-	peerID PeerID,
-	header quicOverlayHeader,
-	now time.Time,
-) error {
-	if s.fastSync == nil {
-		if s.acceptsPeerID(peerID) {
-			return nil
-		}
-		return errQUICOverlayNotFound
-	}
-
-	if header.certificateKind == quicMembershipCertificateMember {
-		return s.fastSync.membership.AuthorizeMember(
-			fastsync.ID(peerID),
-			header.certificate,
-			now,
-		)
-	}
-	// Empty and omitted are distinct TL states, but C++ resolves both through
-	// the enrolled peer's last verified certificate.
-	return s.fastSync.membership.AuthorizeOmitted(fastsync.ID(peerID), now)
 }

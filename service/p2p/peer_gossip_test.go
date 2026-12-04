@@ -80,7 +80,7 @@ func TestPublicRandomPeersV2PreservesSignedDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := peerRuntimeTestPeerID(key.Public().(ed25519.PublicKey))
-	peer := &overlayPeer{id: id, announced: &overlay.NodeV2{Version: node.Version - 1}}
+	peer := &overlayPeer{id: id, alive: true, versionMajor: 3, versionMinor: 4, announced: &overlay.NodeV2{Version: node.Version - 1}}
 	sub.peers[id] = peer
 	response, err := sub.dispatchPeerQueryFrom(t.Context(), id, "10.1.1.1:30303", overlay.GetRandomPeersV2{
 		Peers: overlay.NodesV2{Nodes: []overlay.NodeV2{*node}},
@@ -123,9 +123,10 @@ func TestPublicRandomPeersV2PreservesSignedDescriptor(t *testing.T) {
 	if err := entry.announced.CheckSignature(); err != nil {
 		t.Fatalf("directory retained borrowed signature: %v", err)
 	}
-	cert := entry.announced.Certificate.(overlay.MemberCertificate)
-	if cert.Signature[0] != 0x83 || cert.IssuedBy.(keys.PublicKeyED25519).Key[0] != 0x82 {
-		t.Fatal("directory retained borrowed member certificate")
+	for _, descriptor := range []*overlay.NodeV2{entry.announced, peer.announced, &decoded.Nodes[1]} {
+		if _, ok := descriptor.Certificate.(overlay.EmptyMemberCertificate); !ok {
+			t.Fatalf("public overlay retained certificate %T", descriptor.Certificate)
+		}
 	}
 }
 
@@ -176,13 +177,12 @@ func TestFastSyncAnswersBothRandomPeerVersions(t *testing.T) {
 	sub.spec.Kind = overlayKindFastSync
 	sub.spec.AcceptQueries = true
 	sub.advertisedPeerLearning.Store(true)
-	now := time.Now()
 	localID := peerRuntimeTestPeerID(sub.node.privKey.Public().(ed25519.PublicKey))
 	remoteKey := peerRuntimeTestKey(0xa1)
 	remoteID := peerRuntimeTestPeerID(remoteKey.Public().(ed25519.PublicKey))
 	roster := peerRuntimeTestRoster(sub.node.privKey.Public().(ed25519.PublicKey), FastSyncValidator{ADNLID: localID}, FastSyncValidator{ADNLID: remoteID})
 	membership := newFastSyncTestMembership(roster, 1)
-	peers, err := fastsync.NewPeerRuntime(sub.node.privKey, FastSyncOverlayShortID(spec.ShortID), uint32(1), overlay.EmptyMemberCertificate{}, membership, now)
+	peers, err := fastsync.NewPeerRuntime(sub.node.privKey, FastSyncOverlayShortID(spec.ShortID), uint32(1), membership)
 	if err != nil {
 		t.Fatal(err)
 	}

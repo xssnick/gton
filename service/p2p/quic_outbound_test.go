@@ -605,14 +605,14 @@ func TestResolveQUICRouteRejectsDifferentPeerIdentity(t *testing.T) {
 }
 
 func TestPeerEndpointRoutesAreSelectedIndependently(t *testing.T) {
-	_, err := peerEndpointFromAddresses([]adnladdr.Address{
+	quicOnly, err := peerEndpointFromAddresses([]adnladdr.Address{
 		adnladdr.QUIC{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: 25002,
 		},
 	})
-	if err == nil {
-		t.Fatal("endpoint without an ADNL route was accepted")
+	if err != nil || quicOnly.quicAddr != "127.0.0.1:25002" || quicOnly.adnlAddr != "" {
+		t.Fatalf("QUIC-only endpoint = %+v, err = %v", quicOnly, err)
 	}
 
 	addresses := []adnladdr.Address{
@@ -1035,6 +1035,22 @@ func TestOverlayPeerDialQUICDoesNotReuseInboundOnlyPath(t *testing.T) {
 	}
 }
 
+func TestQUICMessageAddressResolutionFailureLeavesHandshakeGateOpen(t *testing.T) {
+	n := newTestNode(t)
+	key := quicOutboundTestKey(t).Public().(ed25519.PublicKey)
+	id := peerIDForQUICOutboundTest(t, key)
+	route := n.peerRoutes.Get(id)
+	path := quicPeerPath{node: n, id: id, publicKey: key, route: route}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := path.dialForMessage(ctx); !errors.Is(err, errQUICRouteMissing) {
+		t.Fatalf("dial error = %v, want missing route", err)
+	}
+	if route.QUICDialFailing() || !route.QUICDialPermitted(time.Now()) {
+		t.Fatal("DHT resolution failure armed the handshake backoff")
+	}
+}
+
 func TestOverlayPeerDialQUICRecoversChangedEndpointThroughDHT(t *testing.T) {
 	node := newTestNode(t)
 	startQUICOutboundTestGateway(t, node.quicGateway)
@@ -1078,7 +1094,7 @@ func TestOverlayPeerDialQUICRecoversChangedEndpointThroughDHT(t *testing.T) {
 		pub: remote.PublicKey(),
 	}
 	node.dht = dht
-	route := newTestPeerRouteWithRetry(deadAddr, time.Millisecond, time.Millisecond)
+	route := newTestPeerRouteWithRetry(deadAddr, 50*time.Millisecond, 50*time.Millisecond)
 	peer := &overlayPeer{
 		node:  node,
 		id:    remoteID,
@@ -1086,7 +1102,14 @@ func TestOverlayPeerDialQUICRecoversChangedEndpointThroughDHT(t *testing.T) {
 		route: route,
 	}
 
-	failedCtx, cancelFailed := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	_, err = peer.dialQUIC(shortCtx)
+	cancelShort()
+	if !errors.Is(err, context.DeadlineExceeded) || route.QUICAddressStale() || route.QUICDialFailing() {
+		t.Fatalf("caller deadline affected reachability: err %v, stale %v, failing %v", err, route.QUICAddressStale(), route.QUICDialFailing())
+	}
+
+	failedCtx, cancelFailed := context.WithTimeout(context.Background(), 8*time.Second)
 	_, err = peer.dialQUIC(failedCtx)
 	cancelFailed()
 	if err == nil {
@@ -1317,10 +1340,7 @@ func TestQUICOutboundOperationsRequireRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate peer key: %v", err)
 	}
-	envelope, err := newQUICOverlayEnvelope(
-		overlayID[:],
-		nil,
-	)
+	envelope, err := newQUICOverlayEnvelope(overlayID[:])
 	if err != nil {
 		t.Fatalf("create envelope: %v", err)
 	}
@@ -1443,7 +1463,7 @@ func newQUICRouteDiscoveryNode(t *testing.T, dht dhtBackend) *Node {
 	})
 
 	node.dht = dht
-	node.pool = newPeerPool(gateway, nil, nil, nil)
+	node.pool = newPeerPool(gateway, nil, nil)
 	runCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	node.runCtx = runCtx

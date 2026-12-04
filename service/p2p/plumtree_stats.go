@@ -1,9 +1,11 @@
 package p2p
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,12 +28,11 @@ type plumtreeStatsJitter struct {
 }
 
 type plumtreeStatsEagerPeers struct {
-	peers [plumtreeRegularEagerLimit]PeerID
-	count uint8
+	peers []PeerID
 }
 
 func (p *plumtreeStatsEagerPeers) contains(peer PeerID) bool {
-	for i := range int(p.count) {
+	for i := range len(p.peers) {
 		if p.peers[i] == peer {
 			return true
 		}
@@ -50,8 +51,7 @@ type plumtreeStatsForward struct {
 	// once for every destination without per-peer clones.
 	ready  bool
 	record PlumtreeStatsRecord
-	to     [plumtreeRegularEagerLimit]PeerID
-	count  uint8
+	to     []PeerID
 }
 
 type plumtreeStatsTickResult struct {
@@ -246,7 +246,9 @@ type plumtreeStatsEpoch struct {
 }
 
 type plumtreeStats struct {
-	mu sync.Mutex
+	original atomic.Bool
+	public   bool
+	mu       sync.Mutex
 
 	counters plumtreeStatsCounters
 	epoch    plumtreeStatsEpoch
@@ -359,7 +361,7 @@ func (s *plumtreeStats) Tick(
 		s.epoch.sendDone = true
 
 		record, exists := s.epoch.store[localID]
-		if exists {
+		if exists && !s.original.Load() {
 			result.forward = plumtreeStatsForwardRecord(
 				record,
 				&eager.simple,
@@ -422,7 +424,11 @@ func (s *plumtreeStats) HandlePush(
 	if record.PartsInP99 > plumtreeFECTotalParts {
 		return plumtreeStatsPushResult{}, nil
 	}
-	if len(s.epoch.store) >= plumtreeStatsStoreLimit {
+	storeLimit := plumtreeStatsStoreLimit
+	if s.public {
+		storeLimit = 3000
+	}
+	if len(s.epoch.store) >= storeLimit {
 		return plumtreeStatsPushResult{}, nil
 	}
 
@@ -433,10 +439,11 @@ func (s *plumtreeStats) HandlePush(
 	s.ensureStoreLocked()
 	s.epoch.store[source] = record
 
-	return plumtreeStatsPushResult{
-		accepted: true,
-		forward:  plumtreeStatsForwardRecord(record, simpleEager, from),
-	}, nil
+	result := plumtreeStatsPushResult{accepted: true}
+	if !s.original.Load() {
+		result.forward = plumtreeStatsForwardRecord(record, simpleEager, from)
+	}
+	return result, nil
 }
 
 func (s *plumtreeStats) syncEpochLocked(now time.Time, jitter plumtreeStatsJitter) {
@@ -487,12 +494,12 @@ func (s *plumtreeStats) ensureStoreLocked() {
 }
 
 func plumtreeStatsEagerPrefixes(peers *plumtreeStatsEagerPeers) []int64 {
-	if peers.count == 0 {
+	if len(peers.peers) == 0 {
 		return nil
 	}
 
-	prefixes := make([]int64, peers.count)
-	for i := range int(peers.count) {
+	prefixes := make([]int64, len(peers.peers))
+	for i := range len(peers.peers) {
 		prefixes[i] = int64(binary.LittleEndian.Uint64(peers.peers[i][:8]))
 	}
 
@@ -507,16 +514,46 @@ func plumtreeStatsForwardRecord(
 	result := plumtreeStatsForward{
 		record: record,
 	}
-	for i := range int(eager.count) {
+	for i := range len(eager.peers) {
 		peer := eager.peers[i]
 		if peer == except {
 			continue
 		}
 
-		result.to[result.count] = peer
-		result.count++
+		result.to = append(result.to, peer)
 	}
-	result.ready = result.count != 0
+	result.ready = len(result.to) != 0
 
 	return result
+}
+
+func (s *plumtreeStats) Records() []PlumtreeStatsRecord {
+	s.mu.Lock()
+	if len(s.epoch.store) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	records := make([]PlumtreeStatsRecord, 0, len(s.epoch.store))
+	for _, record := range s.epoch.store {
+		records = append(records, record)
+	}
+	s.mu.Unlock()
+
+	// HandlePush replaces immutable records. Clone for the caller outside
+	// the lock so sorting an hourly snapshot cannot stall incoming pushes.
+	for i := range records {
+		records[i] = clonePlumtreeStatsRecord(records[i])
+	}
+	slices.SortFunc(records, func(left, right PlumtreeStatsRecord) int {
+		return bytes.Compare(left.Source, right.Source)
+	})
+
+	return records
+}
+
+func clonePlumtreeStatsRecord(record PlumtreeStatsRecord) PlumtreeStatsRecord {
+	record.Source = append([]byte(nil), record.Source...)
+	record.EagerSimple = append([]int64(nil), record.EagerSimple...)
+	record.EagerRotating = append([]int64(nil), record.EagerRotating...)
+	return record
 }

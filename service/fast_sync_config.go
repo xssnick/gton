@@ -1,9 +1,10 @@
 package service
 
 import (
+	"time"
+
 	"github.com/xssnick/gton/service/blockproof"
 	"github.com/xssnick/gton/service/p2p"
-
 	"github.com/xssnick/tonutils-go/tlb"
 )
 
@@ -11,6 +12,7 @@ const fastSyncPlumtreeMinProtocolVersion = 2
 
 type fastSyncBlockchainConfig struct {
 	roster                     p2p.FastSyncValidatorRoster
+	publicWarmupPeriod         time.Duration
 	masterchainPlumtreeVersion uint8
 	shardPlumtreeVersion       uint8
 }
@@ -36,15 +38,47 @@ func fastSyncConfigFromConfig(cfg *tlb.BlockchainConfig) fastSyncBlockchainConfi
 		consensus = tlb.NewConsensusConfigAll{}
 	}
 
+	previous := fastSyncValidators(cfg.GetPrevValidators())
+	currentSet, currentErr := cfg.GetCurrentValidators()
+	current := fastSyncValidators(currentSet, currentErr)
+	nextSet, nextErr := cfg.GetNextValidators()
+	next := fastSyncValidators(nextSet, nextErr)
+	currentUntil, nextUntil := validatorSetEnd(currentSet), validatorSetEnd(nextSet)
+	for i := range previous {
+		previous[i].AuthorityUntil = currentUntil
+	}
+	for i := range current {
+		current[i].AuthorityUntil = max(currentUntil, nextUntil)
+	}
+	for i := range next {
+		next[i].AuthorityUntil = nextUntil
+	}
+	warmup := 10 * time.Minute
+	// Older configs without election timings use the reference's maximum.
+	if timings, err := cfg.GetValidatorElectionTimings(); err == nil {
+		warmup = min(warmup, time.Duration(timings.ElectionsEndBefore)*time.Second*4/5)
+	}
 	return fastSyncBlockchainConfig{
+		publicWarmupPeriod: warmup,
 		roster: p2p.NewFastSyncValidatorRoster(
-			fastSyncValidators(cfg.GetPrevValidators()),
-			fastSyncValidators(cfg.GetCurrentValidators()),
-			fastSyncValidators(cfg.GetNextValidators()),
+			previous, current, next,
 		),
 		masterchainPlumtreeVersion: consensusPlumtreeProtocolVersion(consensus.Masterchain),
 		shardPlumtreeVersion:       consensusPlumtreeProtocolVersion(consensus.Shard),
 	}
+}
+
+func validatorSetEnd(set *tlb.ValidatorSetAny) uint32 {
+	if set == nil {
+		return 0
+	}
+	switch validators := set.Validators.(type) {
+	case tlb.ValidatorSet:
+		return validators.UTimeUntil
+	case tlb.ValidatorSetExt:
+		return validators.UTimeUntil
+	}
+	return 0
 }
 
 // consensusPlumtreeProtocolVersion mirrors the reference unpack: only

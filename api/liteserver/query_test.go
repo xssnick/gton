@@ -249,6 +249,52 @@ func TestHandleSendMessageForwardsExternalBOC(t *testing.T) {
 	if sender.count != 2 {
 		t.Fatalf("allowed duplicate send count = %d, want 2", sender.count)
 	}
+
+	srv.allowDuplicateExternals = false
+	srv.externalMessageSender = nil
+	withHashes := msg.ToBOCWithOptions(cell.BOCSerializeOptions{WithIndex: true, WithTopHash: true, WithCRC32C: true})
+	resp = srv.handleQuery(context.Background(), ton.SendMessage{Body: withHashes})
+	if status, ok := resp.(ton.SendMessageStatus); !ok || status.Status != 1 {
+		t.Fatalf("message with optional BOC hashes: %+v", resp)
+	}
+	if sender.count != 3 || !bytes.Equal(sender.body, msg.ToBOCWithFlags(false)) {
+		t.Fatalf("expected one mode-0 broadcast after size rejection, got count=%d body=%x", sender.count, sender.body)
+	}
+	resp = srv.handleQuery(context.Background(), ton.SendMessage{Body: withHashes})
+	if status, ok := resp.(ton.SendMessageStatus); !ok || status.Status != 1 || sender.count != 3 {
+		t.Fatalf("repeated indexed BOC: response=%+v broadcasts=%d", resp, sender.count)
+	}
+}
+
+func TestHandleSendMessageRetriesSerializedSizeOnlyOnce(t *testing.T) {
+	msg, err := tlb.ToCell(&tlb.ExternalMessage{
+		DstAddr: address.NewAddress(0, 0, make([]byte, 32)),
+		Body:    cell.BeginCell().EndCell(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts int
+	sender, err := admission.NewSender(admission.SenderOptions{
+		CompactOversizedBOC: true,
+		Check: func(context.Context, []byte, *cell.Cell, *tlb.ExternalMessage) (admission.CheckResult, error) {
+			attempts++
+			return admission.CheckResult{}, &tvm.ExternalMessageTooLargeError{Size: 2, Limit: 1}
+		},
+		Broadcast: func(context.Context, []byte, *address.Address, *cell.Cell, *tlb.ExternalMessage) error {
+			t.Fatal("size-rejected message reached broadcast")
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := testServer(&fakeStore{})
+	srv.externalMessageSender = sender
+	response, reason := srv.handleSendMessageWithReason(context.Background(), ton.SendMessage{Body: msg.ToBOC()})
+	if lsErr, ok := response.(ton.LSError); !ok || lsErr.Code != -790 || reason != sendMessageErrorReasonOversized || attempts != 2 {
+		t.Fatalf("response=%+v reason=%q attempts=%d", response, reason, attempts)
+	}
 }
 
 func TestHandleSendMessageWithLiveStoreCachesBlockFragments(t *testing.T) {

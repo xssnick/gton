@@ -5,11 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"math"
-	"sync"
 	"sync/atomic"
 
-	"github.com/pierrec/lz4/v4"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
@@ -21,8 +18,7 @@ const (
 		"root_hash:int256 data:bytes = validatorSession.Candidate"
 )
 
-// ValidatorSessionCompressedCandidate is the LZ4 candidate payload currently
-// carried inside consensus.block.
+// ValidatorSessionCompressedCandidate is the legacy LZ4 payload accepted in consensus.block.
 type ValidatorSessionCompressedCandidate struct {
 	Flags            int32  `tl:"int"`
 	Source           []byte `tl:"int256"`
@@ -32,9 +28,7 @@ type ValidatorSessionCompressedCandidate struct {
 	Data             []byte `tl:"bytes"`
 }
 
-// ValidatorSessionCompressedCandidateV2 is the improved BOC-compression form
-// accepted by the current reference decoder. Candidate::serialize still emits
-// the baseline form above, so this type is decode-only in consensus storage.
+// ValidatorSessionCompressedCandidateV2 carries compressed block and collated roots in consensus.block.
 type ValidatorSessionCompressedCandidateV2 struct {
 	Flags    int32  `tl:"int"`
 	Source   []byte `tl:"int256"`
@@ -257,10 +251,10 @@ func serializeBlockCandidateWire(candidate Candidate, payload *candidatePayload)
 }
 
 const (
-	// compressedCandidateHeaderBytes is validatorSession.compressedCandidate up
+	// compressedCandidateHeaderBytes is validatorSession.compressedCandidateV2 up
 	// to but not including its data:bytes header: ctor, flags:#, src:int256,
-	// round:int, root_hash:int256, decompressed_size:int.
-	compressedCandidateHeaderBytes = 4 + 4 + 32 + 4 + 32 + 4
+	// round:int, root_hash:int256.
+	compressedCandidateHeaderBytes = 4 + 4 + 32 + 4 + 32
 
 	// candidatePayloadHeadroom and candidatePayloadTailroom are the room left
 	// around a compressed payload for the frames that enclose it. Both are
@@ -272,7 +266,7 @@ const (
 	//	front  8 consensus.candidate wrapper
 	//	      +4 consensus.block ctor +4 slot +44 boxed parent
 	//	      +8 candidate:bytes header
-	//	      +compressedCandidateHeaderBytes +8 data:bytes header  = 156
+	//	      +compressedCandidateHeaderBytes +8 data:bytes header  = 152
 	//	back   3 candidate:bytes padding
 	//	      +68 signature:bytes, 1+64+3 for an ed25519 signature
 	//	      +108 consensus.delegation                             = 179
@@ -409,8 +403,8 @@ func (p *candidatePayload) wrapInPlace(wire, delegation []byte) ([]byte, bool) {
 }
 
 var (
-	idCompressedCandidate = tl.CRC(schemeValidatorSessionCompressedCandidate)
-	idConsensusBlock      = tl.CRC(schemeCandidateBlock)
+	idCompressedCandidateV2 = tl.CRC(schemeValidatorSessionCompressedCandidateV2)
+	idConsensusBlock        = tl.CRC(schemeCandidateBlock)
 )
 
 // tlBytesFraming is the header and padding width tonutils-go's encoder gives a
@@ -530,114 +524,33 @@ func serializeCandidatePayload(candidate Candidate, blockBOC, collatedData []byt
 	)
 }
 
-// compressCandidatePayload is the reference wire algorithm of
-// compress_candidate_data (payload.cpp): one mode-2 BOC over the block root
-// followed by the collated roots, raw LZ4 over it, wrapped in
-// validatorSession.compressedCandidate. roots carries that order already.
-// cellsHint presizes the serializer's dedup structures and changes no byte of
-// the output; see PayloadCellHint for where it comes from and what bounds it.
-//
-// The compressed bytes are laid into the buffer they will be broadcast from,
-// with the room the two enclosing frames need left free around them; see
-// candidatePayload for why. The LZ4 destination is a pooled scratch rather than
-// that buffer, because CompressBlockBound is a worst case the output misses by
-// about a quarter — sizing the retained buffer to the bound would keep ~220 KB
-// of slack alive per candidate at mainnet size, where the pooled scratch keeps
-// none once the wire is built.
+// The payload is framed directly in the buffer retained for the enclosing
+// consensus.block and optional delegation. Only completed compressed bytes
+// cross into that buffer.
 func compressCandidatePayload(seqNo uint32, rootHash []byte, roots []*cell.Cell, cellsHint int) (*candidatePayload, error) {
 	if len(rootHash) != 32 {
 		return nil, fmt.Errorf("simplex: candidate root hash is %d bytes", len(rootHash))
 	}
-	// The combined BOC exists only as the LZ4 input: it is compressed, its
-	// length goes into the frame header, and nothing keeps it. At mainnet size
-	// that was ~0.9 MB of fresh garbage per candidate, so it is laid into a
-	// pooled buffer under the same safety argument as the LZ4 scratch below —
-	// the bytes never leave this function.
-	combinedBuf := acquireCombinedScratch()
-	combined, err := cell.AppendBOCWithOptions((*combinedBuf)[:0], roots, cell.BOCSerializeOptions{
-		WithCRC32C:     true,
-		CellsCountHint: cellsHint,
-	})
-	defer func() {
-		if combined != nil {
-			*combinedBuf = combined[:0]
-		}
-		combinedScratch.Put(combinedBuf)
-	}()
-	if err != nil {
-		return nil, fmt.Errorf("simplex: serialize combined candidate BOC: %w", err)
-	}
-	if len(combined) > math.MaxInt32 {
-		return nil, fmt.Errorf("simplex: combined candidate BOC is too large")
-	}
 
-	bound := lz4.CompressBlockBound(len(combined))
-	scratch := acquireCompressScratch(bound)
-	defer releaseCompressScratch(scratch)
-	// Sliced to exactly the bound the un-pooled destination used to have, so the
-	// encoder sees the same destination length whatever the pool hands back. On
-	// this encoder the leftover room changes no byte and no test here holds the
-	// slice — but the recycled buffer is the only input that could ever make it
-	// matter, and the slice costs nothing.
-	compressedSize, err := lz4.CompressBlock(combined, (*scratch)[:bound], nil)
+	compressed, err := cell.CompressBOCWithCellHint(roots, cell.CompressionImprovedStructureLZ4, nil, cellsHint)
 	if err != nil {
-		return nil, fmt.Errorf("simplex: compress candidate BOC: %w", err)
+		return nil, fmt.Errorf("simplex: compress candidate roots: %w", err)
 	}
-
-	dataHeader, dataPad, err := tlBytesFraming(compressedSize)
+	dataHeader, dataPad, err := tlBytesFraming(len(compressed))
 	if err != nil {
 		return nil, fmt.Errorf("simplex: frame compressed candidate data: %w", err)
 	}
-	start := candidatePayloadHeadroom - compressedCandidateHeaderBytes - dataHeader
-	buf := make([]byte, candidatePayloadHeadroom+compressedSize+dataPad+candidatePayloadTailroom)
 
-	at := start
-	at = putUint32(buf, at, idCompressedCandidate)
-	at = putUint32(buf, at, 0) // flags:#, no bits set
-	// src:int256 is left zero, as Candidate::serialize leaves it: the reference
-	// fills the source only when re-serializing a candidate it received.
-	clear(buf[at : at+32])
-	at += 32
+	start := candidatePayloadHeadroom - compressedCandidateHeaderBytes - dataHeader
+	buf := make([]byte, candidatePayloadHeadroom+len(compressed)+dataPad+candidatePayloadTailroom)
+	at := putUint32(buf, start, idCompressedCandidateV2)
+	at = putUint32(buf, at, 0)
+	at += 32 // Candidate::serialize leaves src:int256 zero for locally serialized candidates.
 	at = putUint32(buf, at, seqNo)
 	at += copy(buf[at:], rootHash)
-	at = putUint32(buf, at, uint32(len(combined)))
-	at = putTLBytesHeader(buf, at, compressedSize)
-	at += copy(buf[at:], (*scratch)[:compressedSize])
-	clear(buf[at : at+dataPad])
-
+	at = putTLBytesHeader(buf, at, len(compressed))
+	at += copy(buf[at:], compressed)
 	return &candidatePayload{buf: buf, start: start, end: at + dataPad}, nil
-}
-
-// compressScratch hands out one LZ4 destination per collating goroutine. It is
-// safe to pool only because the buffer never leaves compressCandidatePayload:
-// the payload is copied out of it into the buffer the wire is built in, and a
-// scratch that outlived that copy would be broadcast bytes owned by a pool.
-var compressScratch sync.Pool
-
-// combinedScratch hands out the buffer the combined candidate BOC is laid
-// into. Pooling it is safe for the same reason compressScratch is: the BOC is
-// LZ4 input and a header length, both consumed before this function returns,
-// and the buffer never leaves compressCandidatePayload.
-var combinedScratch sync.Pool
-
-func acquireCombinedScratch() *[]byte {
-	if buf, _ := combinedScratch.Get().(*[]byte); buf != nil {
-		return buf
-	}
-	return new([]byte)
-}
-
-func acquireCompressScratch(size int) *[]byte {
-	if buf, _ := compressScratch.Get().(*[]byte); buf != nil && len(*buf) >= size {
-		return buf
-	}
-	buf := make([]byte, size)
-
-	return &buf
-}
-
-func releaseCompressScratch(buf *[]byte) {
-	compressScratch.Put(buf)
 }
 
 type bocEqualityWriter struct {

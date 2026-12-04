@@ -138,6 +138,7 @@ func TestVerifyShardCandidateBindsFullCollatedPredecessorProofs(t *testing.T) {
 		roots   []*cell.Cell
 		wantErr string
 	}{
+		{name: "all proofs missing with full capability", roots: roots[:1], wantErr: "block proof is absent"},
 		{name: "missing block proof", roots: []*cell.Cell{roots[0], roots[2]}, wantErr: "block proof is absent"},
 		{name: "missing state proof", roots: []*cell.Cell{roots[0], roots[1]}, wantErr: "state proof is absent"},
 	}
@@ -152,6 +153,15 @@ func TestVerifyShardCandidateBindsFullCollatedPredecessorProofs(t *testing.T) {
 				t.Fatalf("verification error = %v, want containing %q", err, test.wantErr)
 			}
 		})
+	}
+	plain := cloneVerificationCandidate(candidate)
+	rewriteVerificationCollatedData(t, plain, roots[0])
+	artifact := candidateValidationArtifact(plain)
+	if _, err := prepareValidationCandidate(t.Context(), artifact, req.CreatedBy, collatedDataPolicy{requireFull: true}, []PreviousBlock{req.Previous}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("session requiring full proofs accepted a candidate without them: %v", err)
+	}
+	if _, err := prepareValidationCandidate(t.Context(), artifact, req.CreatedBy, collatedDataPolicy{}, []PreviousBlock{req.Previous}); err != nil {
+		t.Fatalf("session without the capability rejected legacy collated data during preparation: %v", err)
 	}
 }
 

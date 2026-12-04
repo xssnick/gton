@@ -9,6 +9,7 @@ import (
 	"time"
 
 	nodeconfig "github.com/xssnick/gton/cmd/node/config"
+	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/validator"
 	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/keyring"
@@ -20,16 +21,19 @@ type validatorControlClient struct {
 }
 
 type validatorControlOptions struct {
+	voting     *registry.VotingPolicyStore
 	listenAddr string
 	serverKey  ed25519.PrivateKey
 	clients    []validatorControlClient
 }
 
 type validatorOptions struct {
-	Enabled   bool
-	Control   validatorControlOptions
-	Extension validator.Options
-	Runtime   validator.SharedRuntimeOptions
+	Collators         [][32]byte
+	RegisterCollators [][32]byte
+	Enabled           bool
+	Control           validatorControlOptions
+	Extension         validator.Options
+	Runtime           validator.SharedRuntimeOptions
 }
 
 func validateValidatorADNL(entries []keyring.KeyInfo, localID [32]byte, now time.Time) error {
@@ -66,10 +70,32 @@ func configureValidator(cfg nodeconfig.Validator, maximalVerticalSeqno uint32) (
 		return validatorOptions{}, err
 	}
 
+	opts.Collators, err = configureCollatorIDs("validator.collators", cfg.Collators)
+	if err != nil {
+		return validatorOptions{}, err
+	}
+	opts.RegisterCollators, err = configureCollatorIDs("validator.register_collators", cfg.RegisterCollators)
+	if err != nil {
+		return validatorOptions{}, err
+	}
 	opts.Control = control
 	opts.Extension.EnableGroups = true
 
 	return opts, nil
+}
+
+func configureCollatorIDs(field string, encoded [][]byte) ([][32]byte, error) {
+	if encoded == nil {
+		return nil, nil
+	}
+	ids := make([][32]byte, len(encoded))
+	for i, raw := range encoded {
+		if len(raw) != 32 {
+			return nil, fmt.Errorf("%s[%d] requires a 32-byte ADNL ID", field, i)
+		}
+		ids[i] = [32]byte(raw)
+	}
+	return ids, nil
 }
 
 func configureValidatorControl(cfg nodeconfig.ValidatorControl) (validatorControlOptions, error) {

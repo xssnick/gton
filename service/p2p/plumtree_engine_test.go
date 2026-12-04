@@ -238,7 +238,7 @@ func TestPlumtreeEngineOriginalSenderUsesOneEagerPeerAndPrunesPayloads(t *testin
 	engine.mu.Lock()
 	engine.promoteEagerLocked(&engine.slots[0], first, true, now)
 	engine.promoteEagerLocked(&engine.slots[0], second, true, now)
-	eagerCount := engine.slots[0].eagerCount
+	eagerCount := len(engine.slots[0].eager)
 	hasSecond := engine.slots[0].hasEager(second)
 	engine.mu.Unlock()
 	if eagerCount != 1 || !hasSecond {
@@ -310,7 +310,7 @@ func TestPlumtreeEngineOriginalSenderTransitionResetsPeerTopology(t *testing.T) 
 		t.Fatal("engine did not enter the original-sender role")
 	}
 	for i := range engine.slots {
-		if engine.slots[i].eagerCount != 0 || engine.slots[i].pendingCount != 0 {
+		if len(engine.slots[i].eager) != 0 || len(engine.slots[i].pending) != 0 {
 			engine.mu.Unlock()
 			t.Fatalf("slot %d retained routing state across role transition", i)
 		}
@@ -755,7 +755,7 @@ func TestPlumtreeEngineBoundedCachesAndInactivity(t *testing.T) {
 
 	slot.reservePending(peer, now.Add(-plumtreePendingFeedbackTTL))
 	slot.expirePending(now)
-	if slot.pendingCount != 0 {
+	if len(slot.pending) != 0 {
 		t.Fatal("pending feedback survived at the 5 second boundary")
 	}
 	expiredID := plumtreeEngineTestID(63)
@@ -1293,8 +1293,8 @@ func BenchmarkPlumtreeForwardPayloadActions(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		engine.slots[0] = plumtreeSlot{}
-		part.fullSentCount = 0
-		part.advertisedCount = 0
+		part.fullSentTo = part.fullSentTo[:0]
+		part.advertisedTo = part.advertisedTo[:0]
 		actions := plumtreeActions{}
 
 		verdicts := engine.slotReceiveVerdictsLocked(&engine.slots[0])
@@ -1337,7 +1337,7 @@ func BenchmarkPlumtreeForwardAllFECActions(b *testing.B) {
 		}
 		verdicts := engine.fecEagerReceiveVerdictsLocked()
 		for index := range parts {
-			parts[index].advertisedCount = 0
+			parts[index].advertisedTo = parts[index].advertisedTo[:0]
 			engine.forwardPayloadToActiveLocked(
 				now,
 				PeerID{},
@@ -1359,10 +1359,7 @@ func BenchmarkPlumtreeReceiveVerdicts(b *testing.B) {
 	engine, active := plumtreeForwardBenchmarkEngine()
 	slot := &engine.slots[0]
 	eager := active[:plumtreeRegularEagerLimit]
-	for index, peer := range eager {
-		slot.eager[index] = peer
-		slot.eagerCount++
-	}
+	slot.eager = append(slot.eager, eager...)
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 
@@ -1390,8 +1387,7 @@ func TestPlumtreeReceiveVerdictScratchGrowsAndResets(t *testing.T) {
 
 		tree := int(plumtreeFECTreeOffset) + index/plumtreeRegularEagerLimit
 		slot := &engine.slots[tree]
-		slot.eager[slot.eagerCount] = peer
-		slot.eagerCount++
+		slot.eager = append(slot.eager, peer)
 	}
 
 	engine.mu.Lock()
@@ -1408,8 +1404,7 @@ func TestPlumtreeReceiveVerdictScratchGrowsAndResets(t *testing.T) {
 	}
 
 	slot := &engine.slots[0]
-	slot.eager[0] = peers[0]
-	slot.eagerCount = 1
+	slot.eager = append(slot.eager, peers[0])
 	verdicts = engine.slotReceiveVerdictsLocked(slot)
 	if len(verdicts.peers) != 1 || !verdicts.receivesBroadcasts(peers[0]) {
 		t.Fatal("slot verdict scratch did not reset")

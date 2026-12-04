@@ -221,6 +221,9 @@ func (m *Manager) validatorOwnedSessionSpec(config validator.SessionConfig) (ses
 
 func (m *Manager) observerSessionSpec(descriptor collator.OverlaySession) (sessionSpec, error) {
 	protocolVersion := descriptor.Session.ProtocolVersion
+	if descriptor.BroadcastMode == collator.CandidateBroadcastPrivateOverlay && descriptor.ObserversInPrivateOverlay {
+		protocolVersion = max(protocolVersion, 2)
+	}
 	if protocolVersion > simplex.MaxProtocolVersion {
 		return sessionSpec{}, fmt.Errorf(
 			"validator network: protocol version %d is unsupported, maximum is %d",
@@ -370,7 +373,7 @@ func (m *Manager) observerSessionSpec(descriptor collator.OverlaySession) (sessi
 		kind:                 sessionKindObserver,
 		role:                 descriptor.Role,
 		protocolVersion:      protocolVersion,
-		useQUIC:              descriptor.Session.UseQUIC,
+		useQUIC:              protocolVersion >= 2 || descriptor.Session.UseQUIC,
 		slotsPerLeaderWindow: descriptor.Session.SlotsPerLeaderWindow,
 		openConsensus:        openConsensus,
 		workchain:            descriptor.Session.Shard.Workchain,

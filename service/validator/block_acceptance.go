@@ -364,6 +364,7 @@ func (a *BlockAccepter) Prepare(
 			Meta:                  meta,
 			StateUpdate:           parsed.StateUpdate,
 			IsLink:                isLink,
+			NotarizedOnly:         !signatures.Final(),
 			VerifiedRootHash:      true,
 			SignaturesVerifiedKey: verifiedKey,
 		},

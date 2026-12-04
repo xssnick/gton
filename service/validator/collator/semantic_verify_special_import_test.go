@@ -134,6 +134,31 @@ func TestMasterSpecialEnvelopeRejectsNonCanonicalSystemMessage(t *testing.T) {
 	}
 }
 
+func TestMasterSpecialImportRequiresBothDestinationBitCounts(t *testing.T) {
+	var destination [32]byte
+	amount := tlb.CurrencyCollection{Coins: tlb.FromNanoTONU(7)}
+	message := specialEnvelopeFixture(destination, amount)
+	root, err := message.ToCell()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hops := range [][2]uint8{{95, 96}, {96, 95}, {96, 96}} {
+		envelope, err := (tlb.MsgEnvelope{
+			CurAddr:  tlb.IntermediateAddress{Type: tlb.IntermediateAddressRegular, UseDestBits: hops[0]},
+			NextAddr: tlb.IntermediateAddress{Type: tlb.IntermediateAddressRegular, UseDestBits: hops[1]},
+			Msg:      root,
+		}).ToCell()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = verifyMasterSpecialEnvelope(envelope, amount, destination[:],
+			msgpool.ShardIdent{Workchain: address.MasterchainID, Shard: msgpool.ShardAll}, specialEnvelopeStartLT, specialEnvelopeGenTime)
+		if (err == nil) != (hops[0] == 96 && hops[1] == 96) {
+			t.Fatalf("hops %v: %v", hops, err)
+		}
+	}
+}
+
 // localImportFixture enqueues one message into queue under its canonical
 // out-queue key and returns the inbound descriptor importing it back.
 func localImportFixture(

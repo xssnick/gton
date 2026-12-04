@@ -72,7 +72,7 @@ func testOverlaySubscription(sub *overlaySubscription) *overlaySubscription {
 		sub.node = &Node{}
 	}
 	if sub.quicEnvelope == nil && len(sub.spec.ShortID) == PeerIDSize {
-		envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID, nil)
+		envelope, err := newQUICOverlayEnvelope(sub.spec.ShortID)
 		if err != nil {
 			panic(err)
 		}
@@ -84,6 +84,9 @@ func testOverlaySubscription(sub *overlaySubscription) *overlaySubscription {
 		}
 		if peer.overlay == nil {
 			peer.overlay = &overlay.ADNLOverlayWrapper{}
+		}
+		if peer.queryTransport == nil {
+			peer.queryTransport = testADNLPeerQueryTransport{peer}
 		}
 		if peer.broadcastPeer == nil {
 			peer.broadcastPeer = peer.overlay

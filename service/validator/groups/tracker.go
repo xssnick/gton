@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -43,8 +44,10 @@ type TrackerOptions struct {
 	// rotation. Startup code must derive it from that masterchain state. It is
 	// needed because a non-key rotation uses the old registry while reconciling
 	// groups and pins the registry carried by the new state only afterwards.
-	// ResolveCollatorsByValidator derives this value from the previous rotation.
 	InitialCollators []CollatorRegistryEntry
+	// InitialGlobalCollators is the ADNL membership of a role-based registry
+	// pinned at the previous rotation. Such a registry has no per-validator entries.
+	InitialGlobalCollators [][32]byte
 }
 
 // ApplyInput identifies one applied masterchain state and its observation time.
@@ -90,13 +93,14 @@ type Snapshot struct {
 	Active               []Session
 	Future               []Session
 	CollatorsByValidator []CollatorRegistryEntry
+	CollatorIDs          [][32]byte
 	PersistentOverlay    []PersistentOverlayMember
 
 	// pinnedCollators is the registry effective after this state has been
-	// processed. It differs from CollatorsByValidator only at a non-key
+	// processed. Its collators differ from the published membership only at a non-key
 	// all-shards rotation and keeps Project independent from mutable Tracker
 	// state.
-	pinnedCollators  []CollatorRegistryEntry
+	pinnedCollators  Collators
 	rotatedAllShards bool
 	// rotationID is the unsafe rotation namespace this snapshot's session ids
 	// were derived under. It is retained because it is not recoverable from the
@@ -159,7 +163,7 @@ type Tracker struct {
 	maximalVerticalSeqno uint32
 	startGroupsFromSeqno uint32
 	unsafeRotations      map[uint32]UnsafeRotationRule
-	initialCollators     []CollatorRegistryEntry
+	initialCollators     Collators
 	snapshot             atomic.Pointer[Snapshot]
 	history              map[replayBlockKey]*Snapshot
 	historyOrder         []replayBlockKey
@@ -185,11 +189,23 @@ func NewTracker(options TrackerOptions) (*Tracker, error) {
 		return nil, fmt.Errorf("initial collator registry: %w", err)
 	}
 
+	ids := AllCollatorADNLIDs(initialCollators)
+	if len(options.InitialGlobalCollators) != 0 {
+		if len(initialCollators) != 0 {
+			return nil, errors.New("initial collators must come from a single registry format")
+		}
+		ids = slices.Clone(options.InitialGlobalCollators)
+		slices.SortFunc(ids, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+		if len(slices.Compact(ids)) != len(ids) {
+			return nil, errors.New("initial global registry has duplicated collator IDs")
+		}
+	}
+
 	return &Tracker{
 		maximalVerticalSeqno: options.MaximalVerticalSeqno,
 		startGroupsFromSeqno: options.StartGroupsFromSeqno,
 		unsafeRotations:      unsafeRotations,
-		initialCollators:     initialCollators,
+		initialCollators:     Collators{ByValidator: initialCollators, IDs: ids},
 		changed:              make(chan struct{}),
 	}, nil
 }
@@ -378,7 +394,7 @@ func (t *Tracker) project(previous *Snapshot, input ApplyInput) (ApplyResult, er
 	}
 
 	collators, pinnedCollators, registryIssue := t.projectCollatorRegistry(previous, state, config)
-	overlayMembers := persistentOverlayWithCollators(config.PersistentOverlayMembers(), collators)
+	overlayMembers := persistentOverlayWithCollators(config.PersistentOverlayMembers(), collators.IDs)
 	snapshot := &Snapshot{
 		MasterchainBlock:     state.Block,
 		ConfigRootHash:       configRootHash,
@@ -389,7 +405,8 @@ func (t *Tracker) project(previous *Snapshot, input ApplyInput) (ApplyResult, er
 		Config:               config,
 		Active:               active,
 		Future:               future,
-		CollatorsByValidator: collators,
+		CollatorsByValidator: collators.ByValidator,
+		CollatorIDs:          collators.IDs,
 		PersistentOverlay:    overlayMembers,
 		pinnedCollators:      pinnedCollators,
 		rotatedAllShards:     state.RotatedAllShards,

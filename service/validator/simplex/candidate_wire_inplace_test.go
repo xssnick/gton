@@ -197,7 +197,7 @@ func (f mainnetSizedFixture) prepare(tb testing.TB) *PreparedCandidate {
 
 // referenceCandidateWire is the wire as it was built before the payload stopped
 // being copied out of the compressor: two independent tl.Serialize passes, one
-// wrapping the LZ4 output into validatorSession.compressedCandidate and one
+// wrapping the BOC-compressed roots in validatorSession.compressedCandidateV2 and one
 // wrapping that into consensus.block, plus the delegation wrapper. It shares no
 // code with the production path — that is the whole point, since the two tests
 // that looked like they guarded these bytes called the same function on both
@@ -213,21 +213,15 @@ func referenceBareWire(tb testing.TB, f mainnetSizedFixture) []byte {
 	tb.Helper()
 
 	roots := append([]*cell.Cell{f.blockRoot}, f.collatedRoots...)
-	combined, err := cell.ToBOCWithOptionsErr(roots, cell.BOCSerializeOptions{WithCRC32C: true})
+	compressed, err := cell.CompressBOC(roots, cell.CompressionImprovedStructureLZ4, nil)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	compressed := make([]byte, lz4.CompressBlockBound(len(combined)))
-	size, err := lz4.CompressBlock(combined, compressed, nil)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	payload, err := tl.Serialize(ValidatorSessionCompressedCandidate{
-		Source:           make([]byte, 32),
-		Round:            int32(f.candidate.Block.SeqNo),
-		RootHash:         f.candidate.Block.RootHash,
-		DecompressedSize: int32(len(combined)),
-		Data:             compressed[:size],
+	payload, err := tl.Serialize(ValidatorSessionCompressedCandidateV2{
+		Source:   make([]byte, 32),
+		Round:    int32(f.candidate.Block.SeqNo),
+		RootHash: f.candidate.Block.RootHash,
+		Data:     compressed,
 	}, true)
 	if err != nil {
 		tb.Fatal(err)
@@ -515,11 +509,9 @@ func TestCandidateWireHasNoSpareCapacity(t *testing.T) {
 	}
 }
 
-// The LZ4 destination is pooled, so a candidate is compressed into a buffer the
-// previous one left dirty, and — since the pool keeps whatever was largest — into
-// one that can be far longer than this candidate's own CompressBlockBound.
-// Neither may reach the wire.
-func TestPooledCompressScratchChangesNoPayloadByte(t *testing.T) {
+// Changing the size or initial graph capacity between calls must preserve
+// the canonical payload used as the resolver's content identity.
+func TestCompressionAcrossCandidateSizesPreservesWire(t *testing.T) {
 	small := cell.BeginCell().MustStoreUInt(0xdeadbeef, 32).EndCell()
 	compress := func(root *cell.Cell, roots []*cell.Cell, hint int) []byte {
 		t.Helper()
@@ -536,12 +528,12 @@ func TestPooledCompressScratchChangesNoPayloadByte(t *testing.T) {
 	f := newMainnetSizedFixture(t, false)
 	roots := append([]*cell.Cell{f.blockRoot}, f.collatedRoots...)
 	large := compress(f.blockRoot, roots, f.hint)
-	// Now on a scratch sized and dirtied by a payload two thousand times its own.
+	// Repeat the small candidate after a mainnet-sized one.
 	if after := compress(small, []*cell.Cell{small}, 0); !bytes.Equal(before, after) {
-		t.Fatalf("the recycled scratch changed a %d-byte payload", len(before))
+		t.Fatalf("repeated compression changed a %d-byte payload", len(before))
 	}
 	if again := compress(f.blockRoot, roots, f.hint); !bytes.Equal(large, again) {
-		t.Fatalf("the recycled scratch changed the %d-byte payload", len(large))
+		t.Fatalf("repeated compression changed the %d-byte payload", len(large))
 	}
 }
 
@@ -655,14 +647,14 @@ func TestTLBytesFramingMatchesEncoder(t *testing.T) {
 // strings rather than read out of the encoder's tables. A drift between the two
 // would put a wrong four bytes at the front of every candidate.
 func TestInPlaceConstructorIDsMatchTheEncoder(t *testing.T) {
-	compressed, err := tl.Serialize(ValidatorSessionCompressedCandidate{
+	compressed, err := tl.Serialize(ValidatorSessionCompressedCandidateV2{
 		Source: make([]byte, 32), RootHash: make([]byte, 32),
 	}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id := binary.LittleEndian.Uint32(compressed[:4]); id != idCompressedCandidate {
-		t.Fatalf("validatorSession.compressedCandidate id is %#x, encoder writes %#x", idCompressedCandidate, id)
+	if id := binary.LittleEndian.Uint32(compressed[:4]); id != idCompressedCandidateV2 {
+		t.Fatalf("validatorSession.compressedCandidateV2 id is %#x, encoder writes %#x", idCompressedCandidateV2, id)
 	}
 	block, err := tl.Serialize(ConsensusBlockData{Parent: parentToTL(ParentID{})}, true)
 	if err != nil {

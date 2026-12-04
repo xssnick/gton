@@ -19,6 +19,7 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
+	"github.com/xssnick/tonutils-go/tvm"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -104,6 +105,10 @@ func (s *Server) handleSendMessageWithReason(ctx context.Context, query ton.Send
 	}
 
 	if err := sender.Send(ctx, query.Body); err != nil {
+		var oversized *tvm.ExternalMessageTooLargeError
+		if errors.As(err, &oversized) {
+			return ton.LSError{Code: errCodeSerializedMessageTooLarge, Text: errorPrefix + ": " + err.Error()}, sendMessageErrorReasonOversized
+		}
 		return sendMessageLSError(sendMessageErrorReason(err), errorPrefix+": "+err.Error())
 	}
 	return ton.SendMessageStatus{Status: 1}, ""

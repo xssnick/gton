@@ -114,7 +114,7 @@ func TestDispatchPeerQueryServesStoredBlockAndProofData(t *testing.T) {
 	full := &tnstore.ServedBlockFull{
 		ID:     next,
 		Proof:  []byte{0xAA, 0xBB},
-		Block:  []byte{0xCC, 0xDD},
+		Block:  serializeCompressedBlockRoot(testPeerBlockRoot(t, -1, next.SeqNo)),
 		IsLink: false,
 	}
 	if err := storage.SaveBlockFull(full); err != nil {
@@ -134,11 +134,15 @@ func TestDispatchPeerQueryServesStoredBlockAndProofData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("downloadBlockFull: %v", err)
 	}
-	downloaded, ok := resp.(tonnodeapi.DataFull)
+	downloaded, ok := resp.(DataFullCompressedV2)
 	if !ok {
 		t.Fatalf("unexpected downloadBlockFull response %T", resp)
 	}
-	if !bytes.Equal(downloaded.Block, full.Block) || !bytes.Equal(downloaded.Proof, full.Proof) {
+	if len(downloaded.BlockCompressed) == 0 || downloaded.BlockCompressed[0] != byte(cell.CompressionImprovedStructureLZ4) {
+		t.Fatal("downloadBlockFull did not send improved structure LZ4")
+	}
+	_, decodedData, err := decompressNetworkBlock(downloaded.BlockCompressed)
+	if err != nil || !bytes.Equal(decodedData, full.Block) || !bytes.Equal(downloaded.Proof, full.Proof) {
 		t.Fatalf("unexpected full block payload")
 	}
 
@@ -146,7 +150,7 @@ func TestDispatchPeerQueryServesStoredBlockAndProofData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("downloadNextBlockFull: %v", err)
 	}
-	nextResp, ok := resp.(tonnodeapi.DataFull)
+	nextResp, ok := resp.(DataFullCompressedV2)
 	if !ok {
 		t.Fatalf("unexpected downloadNextBlockFull response %T", resp)
 	}
@@ -269,7 +273,7 @@ func TestDispatchPeerQueryServesLiveBlockBeforeCheckpoint(t *testing.T) {
 
 	prev := testStoredMasterBlockID(70)
 	next := testStoredMasterBlockID(71)
-	blockData := []byte{0x71, 0x01}
+	blockData := serializeCompressedBlockRoot(testPeerBlockRoot(t, -1, next.SeqNo))
 	proofData := []byte{0x71, 0x02}
 	if err := node.liveBlockCache.PublishLiveBlockArtifacts(tnstore.LiveBlockCacheArtifacts{
 		Block:     next,
@@ -289,11 +293,12 @@ func TestDispatchPeerQueryServesLiveBlockBeforeCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("downloadBlockFull: %v", err)
 	}
-	full, ok := resp.(tonnodeapi.DataFull)
+	full, ok := resp.(DataFullCompressedV2)
 	if !ok {
 		t.Fatalf("unexpected downloadBlockFull response %T", resp)
 	}
-	if !bytes.Equal(full.Block, blockData) || !bytes.Equal(full.Proof, proofData) {
+	_, decodedData, err := decompressNetworkBlock(full.BlockCompressed)
+	if err != nil || !bytes.Equal(decodedData, blockData) || !bytes.Equal(full.Proof, proofData) {
 		t.Fatalf("unexpected live full block payload")
 	}
 
@@ -301,7 +306,7 @@ func TestDispatchPeerQueryServesLiveBlockBeforeCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("downloadNextBlockFull: %v", err)
 	}
-	nextFull, ok := resp.(tonnodeapi.DataFull)
+	nextFull, ok := resp.(DataFullCompressedV2)
 	if !ok || !nextFull.ID.Equals(&next) {
 		t.Fatalf("unexpected live next response %T", resp)
 	}

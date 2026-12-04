@@ -35,6 +35,18 @@ type serviceCollector struct {
 	p2pQueueMaxBytes    *prometheus.Desc
 	p2pQueueDropped     *prometheus.Desc
 	p2pBroadcasts       *prometheus.Desc
+	relayEnabled        *prometheus.Desc
+	relayFanout         *prometheus.Desc
+	relayArrivals       *prometheus.Desc
+	relaySent           *prometheus.Desc
+	relayLast           *prometheus.Desc
+	relayExternal       *prometheus.Desc
+	quicFloodClosed     *prometheus.Desc
+	quicFloodEgress     *prometheus.Desc
+	quicFloodIncoming   *prometheus.Desc
+	quicFloodReassembly *prometheus.Desc
+	quicFloodInflight   *prometheus.Desc
+	quicReservedOnly    *prometheus.Desc
 	p2pBroadcastDrops   *prometheus.Desc
 	p2pRebroadcastSent  *prometheus.Desc
 	p2pRebroadcastDrop  *prometheus.Desc
@@ -155,6 +167,18 @@ func newServiceCollector(metrics *Metrics, namespace string) prometheus.Collecto
 			[]string{"queue"},
 			nil,
 		),
+		relayEnabled:        prometheus.NewDesc(prometheus.BuildFQName(namespace, "rebroadcaster", "enabled"), "Whether public rebroadcast is enabled.", nil, nil),
+		relayFanout:         prometheus.NewDesc(prometheus.BuildFQName(namespace, "rebroadcaster", "configured_fanout"), "Configured public Plumtree fanout.", nil, nil),
+		relayArrivals:       prometheus.NewDesc(prometheus.BuildFQName(namespace, "rebroadcaster", "arrivals_total"), "Accepted public relay inputs before cross-overlay deduplication.", []string{"chain", "type", "source"}, nil),
+		relaySent:           prometheus.NewDesc(prometheus.BuildFQName(namespace, "rebroadcaster", "broadcasts_total"), "Blocks originated by the public relay.", []string{"chain", "type", "source"}, nil),
+		relayLast:           prometheus.NewDesc(prometheus.BuildFQName(namespace, "rebroadcaster", "last_broadcast_timestamp_seconds"), "Unix time of the last public relay broadcast.", []string{"chain", "type"}, nil),
+		relayExternal:       prometheus.NewDesc(prometheus.BuildFQName(namespace, "rebroadcaster", "external_messages_total"), "Public external message relay outcomes.", []string{"result"}, nil),
+		quicFloodClosed:     prometheus.NewDesc(prometheus.BuildFQName(namespace, "quic_flood", "closed_total"), "Local QUIC resource guard connection closes.", []string{"network", "code"}, nil),
+		quicFloodEgress:     prometheus.NewDesc(prometheus.BuildFQName(namespace, "quic_flood", "ordinary_egress_bytes"), "Outstanding application send reservations for ordinary QUIC connections.", []string{"network"}, nil),
+		quicFloodIncoming:   prometheus.NewDesc(prometheus.BuildFQName(namespace, "quic_flood", "incoming_bytes"), "Charged incoming application payload bytes.", []string{"network", "class"}, nil),
+		quicFloodReassembly: prometheus.NewDesc(prometheus.BuildFQName(namespace, "quic_flood", "buffered_bytes"), "Pending inbound QUIC payload reassembly.", []string{"network", "class"}, nil),
+		quicFloodInflight:   prometheus.NewDesc(prometheus.BuildFQName(namespace, "quic_flood", "inflight_bytes"), "Payload bytes and processing reservations held by active inbound QUIC handlers.", []string{"network", "class"}, nil),
+		quicReservedOnly:    prometheus.NewDesc(prometheus.BuildFQName(namespace, "quic_flood", "reserved_only"), "Whether the gateway admits only reserved inbound peers.", []string{"network"}, nil),
 		p2pBroadcasts: prometheus.NewDesc(
 			prometheus.BuildFQName(namespace, "p2p", "broadcasts_total"),
 			"Total P2P broadcasts received, accepted, or successfully sent through the app-level rebroadcast queue by type and delivery mode.",
@@ -289,6 +313,18 @@ func (c *serviceCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.p2pQueueMaxItems
 	ch <- c.p2pQueueMaxBytes
 	ch <- c.p2pQueueDropped
+	ch <- c.relayEnabled
+	ch <- c.relayFanout
+	ch <- c.relayArrivals
+	ch <- c.relaySent
+	ch <- c.relayLast
+	ch <- c.relayExternal
+	ch <- c.quicFloodClosed
+	ch <- c.quicFloodEgress
+	ch <- c.quicFloodIncoming
+	ch <- c.quicFloodReassembly
+	ch <- c.quicFloodInflight
+	ch <- c.quicReservedOnly
 	ch <- c.p2pBroadcasts
 	ch <- c.p2pBroadcastDrops
 	ch <- c.p2pRebroadcastSent
@@ -379,7 +415,41 @@ func (c *serviceCollector) collectChain(ch chan<- prometheus.Metric, chain strin
 	ch <- prometheus.MustNewConstMetric(c.syncLagSeconds, prometheus.GaugeValue, float64(lag), chain, shard)
 }
 
+func boolMetricValue(value bool) float64 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
 func (c *serviceCollector) collectP2P(ch chan<- prometheus.Metric, snapshot service.StatusSnapshot) {
+	ch <- prometheus.MustNewConstMetric(c.relayEnabled, prometheus.GaugeValue, boolMetricValue(snapshot.PublicRebroadcast))
+	ch <- prometheus.MustNewConstMetric(c.relayFanout, prometheus.GaugeValue, float64(snapshot.PublicRebroadcastFanout))
+	for _, row := range snapshot.PublicRelay {
+		ch <- prometheus.MustNewConstMetric(c.relayLast, prometheus.GaugeValue, float64(row.LastTimestamp), row.Chain, row.Kind)
+		for src, name := range [...]string{"protected", "custom"} {
+			ch <- prometheus.MustNewConstMetric(c.relayArrivals, prometheus.CounterValue, float64(row.Arrivals[src]), row.Chain, row.Kind, name)
+			ch <- prometheus.MustNewConstMetric(c.relaySent, prometheus.CounterValue, float64(row.Sent[src]), row.Chain, row.Kind, name)
+		}
+	}
+	for i, label := range [...]string{"relayed", "no_protected_route", "queue_full"} {
+		ch <- prometheus.MustNewConstMetric(c.relayExternal, prometheus.CounterValue, float64(snapshot.PublicRelayExternal[i]), label)
+	}
+	for _, network := range snapshot.QUICFlood {
+		stats := network.Stats
+		ch <- prometheus.MustNewConstMetric(c.quicFloodEgress, prometheus.GaugeValue, float64(stats.OrdinaryEgressBytes), network.Network)
+		ch <- prometheus.MustNewConstMetric(c.quicFloodIncoming, prometheus.GaugeValue, float64(stats.OrdinaryIncomingBytes), network.Network, "ordinary")
+		ch <- prometheus.MustNewConstMetric(c.quicFloodIncoming, prometheus.GaugeValue, float64(stats.ReservedIncomingBytes), network.Network, "reserved")
+		ch <- prometheus.MustNewConstMetric(c.quicFloodReassembly, prometheus.GaugeValue, float64(stats.OrdinaryReassemblyBytes), network.Network, "ordinary")
+		ch <- prometheus.MustNewConstMetric(c.quicFloodReassembly, prometheus.GaugeValue, float64(stats.ReservedReassemblyBytes), network.Network, "reserved")
+		ch <- prometheus.MustNewConstMetric(c.quicFloodInflight, prometheus.GaugeValue, float64(stats.OrdinaryInflightBytes), network.Network, "ordinary")
+		ch <- prometheus.MustNewConstMetric(c.quicFloodInflight, prometheus.GaugeValue, float64(stats.ReservedInflightBytes), network.Network, "reserved")
+		ch <- prometheus.MustNewConstMetric(c.quicReservedOnly, prometheus.GaugeValue, boolMetricValue(stats.ReservedOnly), network.Network)
+		for i, count := range [...]uint64{stats.ClosedIdle, stats.ClosedForbidden, stats.ClosedChurn, stats.ClosedOverloaded} {
+			code := [...]string{"ok", "forbidden", "too_many_requests", "service_unavailable"}[i]
+			ch <- prometheus.MustNewConstMetric(c.quicFloodClosed, prometheus.CounterValue, float64(count), network.Network, code)
+		}
+	}
 	for _, overlay := range snapshot.Overlays {
 		ch <- prometheus.MustNewConstMetric(c.p2pOverlayPeers, prometheus.GaugeValue, float64(overlay.KnownPeers), overlay.Name, "known")
 		ch <- prometheus.MustNewConstMetric(c.p2pOverlayPeers, prometheus.GaugeValue, float64(overlay.AliveKnownPeers), overlay.Name, "alive")

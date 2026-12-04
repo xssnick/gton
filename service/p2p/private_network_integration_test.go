@@ -42,6 +42,20 @@ func TestPrivateNetworkLoopbackKeepsLocalIdentitiesSeparate(t *testing.T) {
 		t.Fatalf("private ADNL ID = %s, want configured key ID %s", privateID, wantPrivateID)
 	}
 
+	// Opening a private overlay starts peer discovery immediately. Publish
+	// each test listener before opening the overlay so simultaneous warmup
+	// and the test's explicit attachments see the same loopback routes.
+	networks := []*Node{node, node.privateNetwork, remote}
+	for _, destination := range networks {
+		addr := netip.MustParseAddrPort(destination.listenAddr)
+		quic := netip.AddrPortFrom(addr.Addr(), addr.Port()+1000).String()
+		for _, source := range networks {
+			if source != destination {
+				source.peerRoutes.Get(destination.localID).SetQUICAddress(quic)
+			}
+		}
+	}
+
 	for _, protocol := range []string{"adnl", "rldp", "quic"} {
 		t.Run(protocol, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -132,7 +146,7 @@ func TestPrivateNetworkTwoStepBroadcastUsesDedicatedIdentity(t *testing.T) {
 		authorized[network.LocalID()] = 1 << 20
 	}
 
-	for _, protocol := range []string{"rldp", "quic"} {
+	for _, protocol := range []string{"default", "quic"} {
 		t.Run(protocol, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -187,14 +201,12 @@ func TestPrivateNetworkTwoStepBroadcastUsesDedicatedIdentity(t *testing.T) {
 						continue
 					}
 					connectPrivateNetworkLoopbackPeer(t, handle, network)
-					if cfg.UseQUIC {
-						peer, peerErr := handle.peer(network.LocalID())
-						if peerErr != nil {
-							t.Fatalf("find candidate QUIC peer: %v", peerErr)
-						}
-						if _, err = peer.dialQUIC(ctx); err != nil {
-							t.Fatalf("connect candidate QUIC peer: %v", err)
-						}
+					peer, peerErr := handle.peer(network.LocalID())
+					if peerErr != nil {
+						t.Fatalf("find candidate QUIC peer: %v", peerErr)
+					}
+					if _, err = peer.dialQUIC(ctx); err != nil {
+						t.Fatalf("connect candidate QUIC peer: %v", err)
 					}
 				}
 			}

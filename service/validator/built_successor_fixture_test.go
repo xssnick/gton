@@ -132,7 +132,7 @@ func newBuiltSuccessorFixture(t *testing.T) builtSuccessorFixture {
 func successorShardRequest(t *testing.T) collator.ShardRequest {
 	t.Helper()
 
-	boc, err := os.ReadFile("../../../tonutils-go/tlb/testdata/blockchain_config_mainnet.boc")
+	boc, err := os.ReadFile("../testdata/blockchain_config_mainnet.boc")
 	if err != nil {
 		t.Fatal(err)
 	}

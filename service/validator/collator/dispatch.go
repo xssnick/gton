@@ -688,7 +688,7 @@ func (c *collation) deferGenerated(message *newMessage, sourceID [32]byte) error
 	if err != nil {
 		return err
 	}
-	if err = c.insert(c.outMessages.AugmentedDictionary, &c.outDescr, message.root, out); err != nil {
+	if err = c.insert(&c.outDescr, message.root, out); err != nil {
 		return err
 	}
 

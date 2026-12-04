@@ -1,6 +1,9 @@
 package validatorcontrol
 
-import "github.com/xssnick/tonutils-go/tl"
+import (
+	"github.com/xssnick/gton/service/registry"
+	"github.com/xssnick/tonutils-go/tl"
+)
 
 const (
 	schemeControlQuery = "engine.validator.controlQuery data:bytes = Object"
@@ -90,7 +93,15 @@ type GetStats struct{}
 
 type GetConfig struct{}
 
+type SetRegistryVotingConfig struct {
+	Config registry.VotingConfig `tl:"struct"`
+}
+
+type ShowRegistryVotingConfig struct{}
+
 func init() {
+	tl.Register(SetRegistryVotingConfig{}, "engine.validator.setRegistryVotingConfig config:engine.validator.registryVotingConfig = engine.validator.Success")
+	tl.Register(ShowRegistryVotingConfig{}, "engine.validator.showRegistryVotingConfig = engine.validator.RegistryVotingConfig")
 	tl.Register(ControlQuery{}, schemeControlQuery)
 
 	tl.Register(KeyHash{}, schemeKeyHash)

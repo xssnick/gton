@@ -484,7 +484,7 @@ func (c *collation) retireInternal(plan *internalPlan) error {
 	}
 	// Both descriptor dictionaries key this message by the same hash, so the
 	// key cell is built once for the pair.
-	messageKey := descriptorKey(msg.Root)
+	messageKey := msg.Root.HashKey()
 	if c.shard.ContainsPrefix(plan.cur) {
 		// The message originates from our own out-queue: dequeue it with a
 		// msg_export_deq_imm$100 record referencing the import.
@@ -492,14 +492,14 @@ func (c *collation) retireInternal(plan *internalPlan) error {
 		if err != nil {
 			return err
 		}
-		if err = c.insertKeyed(c.outMessages.AugmentedDictionary, &c.outDescr, messageKey, out); err != nil {
+		if err = c.insertKeyed(&c.outDescr, messageKey, out); err != nil {
 			return err
 		}
 		if err = c.dequeueOwn(msg); err != nil {
 			return err
 		}
 	}
-	if err = c.insertKeyed(c.inMessages.AugmentedDictionary, &c.inDescr, messageKey, in); err != nil {
+	if err = c.insertKeyed(&c.inDescr, messageKey, in); err != nil {
 		return err
 	}
 
@@ -596,10 +596,10 @@ func (c *collation) relayInternal(
 	if err != nil {
 		return err
 	}
-	if err = c.insert(c.outMessages.AugmentedDictionary, &c.outDescr, msg.Root, out); err != nil {
+	if err = c.insert(&c.outDescr, msg.Root, out); err != nil {
 		return err
 	}
-	if err = c.insert(c.inMessages.AugmentedDictionary, &c.inDescr, msg.Root, in); err != nil {
+	if err = c.insert(&c.inDescr, msg.Root, in); err != nil {
 		return err
 	}
 

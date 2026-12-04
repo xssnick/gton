@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	tnstore "github.com/xssnick/gton/service/storage"
+	tonnodeapi "github.com/xssnick/tonutils-go/adnl/node"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton"
 )
@@ -52,9 +53,9 @@ func TestNextBlocksFullTLValuesRoundTrip(t *testing.T) {
 	}
 
 	response := NextBlocksFull{Blocks: []any{
-		DataFullCompressed{
-			ID:         testStoredMasterBlockID(11),
-			Compressed: []byte{0x01, 0x02, 0x03},
+		DataFullCompressedV2{
+			ID:              testStoredMasterBlockID(11),
+			BlockCompressed: []byte{0x01, 0x02, 0x03},
 		},
 	}}
 	encoded, err = tl.Serialize(response, true)
@@ -77,8 +78,11 @@ func TestNextBlocksFullTLValuesRoundTrip(t *testing.T) {
 	if len(gotResponse.Blocks) != 1 {
 		t.Fatalf("response block count = %d, want 1", len(gotResponse.Blocks))
 	}
-	if _, ok = gotResponse.Blocks[0].(DataFullCompressed); !ok {
-		t.Fatalf("response block type = %T, want DataFullCompressed value", gotResponse.Blocks[0])
+	if _, ok = gotResponse.Blocks[0].(DataFullCompressedV2); !ok {
+		t.Fatalf("response block type = %T, want DataFullCompressedV2 value", gotResponse.Blocks[0])
+	}
+	if _, ok = gotResponse.Blocks[0].(tonnodeapi.DataFullCompressedV2); !ok {
+		t.Fatalf("node library and p2p disagree on the boxed type: %T", gotResponse.Blocks[0])
 	}
 }
 
@@ -87,18 +91,18 @@ func TestNextBlocksFullBuilderMatchesCppAggregateLimit(t *testing.T) {
 
 	t.Run("later block stops before limit", func(t *testing.T) {
 		builder := newNextBlocksFullBuilder(2)
-		first := DataFullCompressed{
-			ID:         blockID,
-			Compressed: make([]byte, nextBlocksFullMaxAggregateBytes-256),
+		first := DataFullCompressedV2{
+			ID:              blockID,
+			BlockCompressed: make([]byte, nextBlocksFullMaxAggregateBytes-256),
 		}
 		if err := builder.add(first); err != nil {
 			t.Fatalf("add first block: %v", err)
 		}
 		sizeAfterFirst := builder.totalSize
 
-		second := DataFullCompressed{
-			ID:         testStoredMasterBlockID(2),
-			Compressed: make([]byte, 512),
+		second := DataFullCompressedV2{
+			ID:              testStoredMasterBlockID(2),
+			BlockCompressed: make([]byte, 512),
 		}
 		if err := builder.add(second); !errors.Is(err, errNextBlocksFullSizeLimit) {
 			t.Fatalf("add second block error = %v, want size limit", err)
@@ -113,9 +117,9 @@ func TestNextBlocksFullBuilderMatchesCppAggregateLimit(t *testing.T) {
 
 	t.Run("oversized first block is retained", func(t *testing.T) {
 		builder := newNextBlocksFullBuilder(1)
-		first := DataFullCompressed{
-			ID:         blockID,
-			Compressed: make([]byte, nextBlocksFullMaxAggregateBytes+1),
+		first := DataFullCompressedV2{
+			ID:              blockID,
+			BlockCompressed: make([]byte, nextBlocksFullMaxAggregateBytes+1),
 		}
 		if err := builder.add(first); err != nil {
 			t.Fatalf("add oversized first block: %v", err)
@@ -129,23 +133,26 @@ func TestNextBlocksFullBuilderMatchesCppAggregateLimit(t *testing.T) {
 	})
 }
 
-func TestDataFullCompressedWireSize(t *testing.T) {
+func TestDataFullCompressedV2WireSize(t *testing.T) {
 	for _, compressedSize := range []int{0, 1, 0xfd, 0xfe, 0xff, 256, 1024} {
-		block := DataFullCompressed{
-			ID:         testStoredMasterBlockID(1),
-			Compressed: make([]byte, compressedSize),
-		}
-		serialized, err := tl.Serialize(block, true)
-		if err != nil {
-			t.Fatalf("serialize %d-byte block: %v", compressedSize, err)
-		}
-		if got := dataFullCompressedWireSize(block); got != len(serialized) {
-			t.Fatalf(
-				"%d-byte block wire size = %d, want %d",
-				compressedSize,
-				got,
-				len(serialized),
-			)
+		for _, proofSize := range []int{0, 1, 253, 254, 255} {
+			block := DataFullCompressedV2{
+				ID:              testStoredMasterBlockID(1),
+				Proof:           make([]byte, proofSize),
+				BlockCompressed: make([]byte, compressedSize),
+			}
+			serialized, err := tl.Serialize(block, true)
+			if err != nil {
+				t.Fatalf("serialize %d-byte block: %v", compressedSize, err)
+			}
+			if got := dataFullCompressedV2WireSize(block); got != len(serialized) {
+				t.Fatalf(
+					"%d-byte block wire size = %d, want %d",
+					compressedSize,
+					got,
+					len(serialized),
+				)
+			}
 		}
 	}
 }
@@ -204,14 +211,14 @@ func TestServeNextBlocksFullCapsCountAndStorageIO(t *testing.T) {
 			}
 
 			for i, item := range batch.Blocks {
-				block, ok := item.(DataFullCompressed)
+				block, ok := item.(DataFullCompressedV2)
 				if !ok {
-					t.Fatalf("block %d type = %T, want DataFullCompressed value", i, item)
+					t.Fatalf("block %d type = %T, want DataFullCompressedV2 value", i, item)
 				}
 				if !block.ID.Equals(&ids[i]) {
 					t.Fatalf("block %d id = %v, want %v", i, block.ID, ids[i])
 				}
-				decoded, err := decodeCompressedBlock(block)
+				decoded, err := sub.node.decodeDownloadedBlock(block)
 				if err != nil {
 					t.Fatalf("decode block %d: %v", i, err)
 				}

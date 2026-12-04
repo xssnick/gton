@@ -5,12 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 )
 
 const (
-	IDSize          = 32
-	memberSlotCount = 5
+	IDSize = 32
 
 	validatorPublicKeyConstructor = uint32(0x4813b4c6)
 )
@@ -27,7 +25,7 @@ type ID32 interface {
 	~[IDSize]byte
 }
 
-// ID is a FastSync peer or certificate-issuer identifier. Keeping mutable
+// ID is a FastSync peer identifier. Keeping mutable
 // hot-path owners concrete lets the compiler inline their methods without a
 // generic dictionary lookup.
 type ID [IDSize]byte
@@ -40,22 +38,4 @@ func ValidatorID[Target ID32](publicKey [ed25519.PublicKeySize]byte) Target {
 	binary.LittleEndian.PutUint32(boxed[0:4], validatorPublicKeyConstructor)
 	copy(boxed[4:], publicKey[:])
 	return Target(sha256.Sum256(boxed[:]))
-}
-
-func idFromBytes(raw []byte) (ID, error) {
-	var id ID
-	if len(raw) != len(id) {
-		return id, fmt.Errorf(
-			"fast sync identifier must be %d bytes, got %d",
-			len(id),
-			len(raw),
-		)
-	}
-
-	copy(id[:], raw)
-	return id, nil
-}
-
-func idIsZero(id ID) bool {
-	return id == ID{}
 }

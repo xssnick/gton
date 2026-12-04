@@ -1080,7 +1080,7 @@ func (o *ConsensusObserver) prepareRuntime(
 	session *observerSession,
 ) (observerSessionRuntime, error) {
 	config := session.config
-	if config.Protocol.ProtocolVersion == 1 &&
+	if session.descriptor.Overlay.BroadcastMode == collator.CandidateBroadcastBlockSyncOverlay &&
 		session.descriptor.Overlay.Role == collator.OverlayRoleObserver {
 		runtime, err := PrepareBlockSyncObserverRuntime(ctx, config, session.network, session.limits)
 		if err != nil {
@@ -1168,24 +1168,17 @@ func (o *ConsensusObserver) runtimeInput(
 			)
 		}
 	}
-	if session.ProtocolVersion == 0 {
-		return observerRuntimeInput{}, errors.New(
-			"validator consensus observer: protocol version 0 has no non-validator identity",
-		)
-	}
-	expectedBroadcastMode := collator.CandidateBroadcastPrivateOverlay
-	if session.ProtocolVersion == 1 {
-		expectedBroadcastMode = collator.CandidateBroadcastBlockSyncOverlay
-	}
-	if overlay.BroadcastMode != expectedBroadcastMode {
-		return observerRuntimeInput{}, errors.New(
-			"validator consensus observer: candidate broadcast mode differs from protocol",
-		)
-	}
-	if overlay.ObserversInPrivateOverlay != (session.ProtocolVersion >= 2) {
-		return observerRuntimeInput{}, errors.New(
-			"validator consensus observer: private-overlay observer policy differs from protocol",
-		)
+	switch overlay.BroadcastMode {
+	case collator.CandidateBroadcastPrivateOverlay:
+		if !overlay.ObserversInPrivateOverlay {
+			return observerRuntimeInput{}, errors.New("validator consensus observer: private overlay must include observers")
+		}
+	case collator.CandidateBroadcastBlockSyncOverlay:
+		if session.ProtocolVersion != 1 || overlay.ObserversInPrivateOverlay {
+			return observerRuntimeInput{}, errors.New("validator consensus observer: invalid legacy block-sync overlay")
+		}
+	default:
+		return observerRuntimeInput{}, errors.New("validator consensus observer: unsupported candidate broadcast mode")
 	}
 	if len(session.Validators) == 0 || len(overlay.AllOverlayNodes) == 0 {
 		return observerRuntimeInput{}, errors.New("validator consensus observer: empty validator or overlay roster")

@@ -18,6 +18,7 @@ import (
 	"github.com/xssnick/tonutils-go/tvm"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 
+	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/msgpool"
 	"github.com/xssnick/gton/service/validator/simplex"
 )
@@ -30,14 +31,14 @@ const (
 	capStoreOutMsgQueueSize = uint64(1 << 6)
 	capMsgMetadata          = uint64(1 << 7)
 	capDeferMessages        = uint64(1 << 8)
-	capFullCollatedData     = uint64(1 << 9)
+	capFullCollatedData     = groups.CapFullCollatedData
 	logicalTimeAlignment    = uint64(1_000_000)
 	maxOutMsgQueueSize      = uint64(1<<48 - 1)
 	candidateBOCHeadroom    = uint64(32)
 	consensusExtraDataTag   = uint64(0x638eb292)
 )
 
-const supportedSoftwareVersion = uint32(17)
+const supportedSoftwareVersion = uint32(18)
 
 // SupportedSoftware reports the block software version and capabilities this
 // builder emits. The list is part of the protocol contract: a capability

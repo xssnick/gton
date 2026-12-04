@@ -32,6 +32,7 @@ func newProbeTestPeer(t *testing.T) (*overlaySubscription, *overlayPeer, *testOv
 		release:     func() {},
 		attachedAt:  time.Now().Add(-time.Hour),
 	}
+	peer.queryTransport = testADNLPeerQueryTransport{peer: peer}
 	sub.peers[peer.id] = peer
 	return sub, peer, base
 }

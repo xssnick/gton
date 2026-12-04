@@ -611,6 +611,19 @@ func TestTransientRandomResponsePreventsUnreachableCache(t *testing.T) {
 	}
 }
 
+type archiveScoutTestTransport struct {
+	query testADNLPeerQueryTransport
+	raw   rldpPeerQueryTransport
+}
+
+func (t archiveScoutTestTransport) Query(ctx context.Context, maxAnswer uint64, req, result tl.Serializable) error {
+	return t.query.Query(ctx, maxAnswer, req, result)
+}
+
+func (t archiveScoutTestTransport) QueryRaw(ctx context.Context, maxAnswer uint64, req tl.Serializable) ([]byte, error) {
+	return t.raw.QueryRaw(ctx, maxAnswer, req)
+}
+
 func TestTransientArchiveScoutWaitsForRandomPeersBeforeAdmission(t *testing.T) {
 	node := newTestNode(t)
 	sub := testOverlaySubscription(&overlaySubscription{
@@ -641,10 +654,7 @@ func TestTransientArchiveScoutWaitsForRandomPeersBeforeAdmission(t *testing.T) {
 	peer := testArchiveCandidate("transient-admission")
 	peer.overlay = wrapper
 	peer.rldpOverlay = overlay.CreateExtendedRLDP(archiveRLDP).CreateOverlay([]byte{1})
-	peer.queryTransport = rldpPeerQueryTransport{
-		overlay:   peer.rldpOverlay,
-		overlayID: []byte{1},
-	}
+	peer.queryTransport = archiveScoutTestTransport{query: testADNLPeerQueryTransport{peer}, raw: rldpPeerQueryTransport{overlay: peer.rldpOverlay, overlayID: []byte{1}}}
 
 	randomStarted := make(chan struct{})
 	releaseRandom := make(chan struct{}, 1)

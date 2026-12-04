@@ -14,8 +14,8 @@ import (
 const (
 	FastSyncMemberSlotCount = 5
 
-	// tonNode.fastSyncOverlayId zero_state_file_hash:int256
-	// shard:tonNode.shardId = tonNode.FastSyncOverlayId
+	// tonNode.protectedOverlayId#1af10554 zero_state_file_hash:int256
+	// shard:tonNode.shardId = tonNode.ProtectedOverlayId
 	fastSyncOverlayIDConstructor = uint32(0x1af10554)
 
 	// pub.overlay name:bytes = PublicKey
@@ -85,11 +85,13 @@ func fastSyncOverlayShortID(
 }
 
 type FastSyncValidator struct {
-	PublicKey FastSyncValidatorPublicKey
-	ADNLID    PeerID
+	PublicKey      FastSyncValidatorPublicKey
+	ADNLID         PeerID
+	AuthorityUntil uint32
 }
 
 type FastSyncValidatorRoster struct {
+	authorityUntil   map[PeerID]uint32
 	rootPublicKeyIDs []PeerID
 	adnlIDs          []PeerID
 	fingerprint      [sha256.Size]byte
@@ -104,21 +106,25 @@ func NewFastSyncValidatorRoster(
 	rootPublicKeyIDs := make([]PeerID, 0, total)
 	adnlIDs := make([]PeerID, 0, total)
 
+	authorityUntil := make(map[PeerID]uint32, total*2)
 	for _, validators := range [3][]FastSyncValidator{previous, current, next} {
 		for _, validator := range validators {
 			validatorID := fastsync.ValidatorID[PeerID](
 				validator.PublicKey,
 			)
 			rootPublicKeyIDs = append(rootPublicKeyIDs, validatorID)
+			authorityUntil[validatorID] = max(authorityUntil[validatorID], validator.AuthorityUntil)
 			if validator.ADNLID.IsZero() {
 				adnlIDs = append(adnlIDs, validatorID)
 			} else {
 				adnlIDs = append(adnlIDs, validator.ADNLID)
+				authorityUntil[validator.ADNLID] = max(authorityUntil[validator.ADNLID], validator.AuthorityUntil)
 			}
 		}
 	}
 
 	roster := FastSyncValidatorRoster{
+		authorityUntil:   authorityUntil,
 		rootPublicKeyIDs: sortUniqueFastSyncPeerIDs(rootPublicKeyIDs),
 		adnlIDs:          sortUniqueFastSyncPeerIDs(adnlIDs),
 	}
@@ -172,9 +178,6 @@ func (r FastSyncValidatorRoster) ADNLIDs() []PeerID {
 // the peer-attach path, validatorPingTargets on the ping sweep, and the overlay
 // spec build. They stay unexported so a roster handed out of this package can
 // still only be read through the cloning accessors.
-func (r FastSyncValidatorRoster) rootCount() int {
-	return len(r.rootPublicKeyIDs)
-}
 
 // rootPublicKeyIDsRef returns the immutable backing slice for state owners that
 // copy every ID into their own maps during construction.

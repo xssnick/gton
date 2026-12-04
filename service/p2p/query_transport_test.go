@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -78,203 +77,9 @@ func TestNewOverlayPeerBindsQueryTransport(t *testing.T) {
 	}
 }
 
-func TestQUICOverlayEnvelopeUsesCertificateForQueryAndMessage(t *testing.T) {
-	certificate := overlay.MemberCertificate{
-		IssuedBy: newFastSyncMembershipTestIssuer(t, 0x41).public,
-		Flags:    7,
-		Slot:     2,
-		ExpireAt: int32(time.Now().Add(time.Hour).Unix()),
-	}
-	overlayID := testPeerID("member-query-envelope-overlay").Bytes()
-	envelope, err := newQUICOverlayEnvelope(overlayID, &certificate)
-	if err != nil {
-		t.Fatalf("create member envelope: %v", err)
-	}
-	payload, err := envelope.Query(overlay.Ping{})
-	if err != nil {
-		t.Fatalf("serialize member query: %v", err)
-	}
-
-	header, body, err := parseQUICQueryEnvelope(payload)
-	if err != nil {
-		t.Fatalf("parse member query envelope: %v", err)
-	}
-	if header.certificateKind != quicMembershipCertificateMember {
-		t.Fatalf(
-			"certificate kind = %d, want member",
-			header.certificateKind,
-		)
-	}
-	if header.certificate.Slot != certificate.Slot ||
-		header.certificate.Flags != certificate.Flags ||
-		header.certificate.ExpireAt != certificate.ExpireAt {
-		t.Fatalf(
-			"decoded certificate = %+v, want %+v",
-			header.certificate,
-			certificate,
-		)
-	}
-	if _, err = parseOneQUICOverlayObject(body); err != nil {
-		t.Fatalf("parse member query body: %v", err)
-	}
-
-	payload, err = envelope.Message(ForgetPeer{})
-	if err != nil {
-		t.Fatalf("serialize member message: %v", err)
-	}
-	header, body, err = parseQUICMessageEnvelope(payload)
-	if err != nil {
-		t.Fatalf("parse member message envelope: %v", err)
-	}
-	if header.certificateKind != quicMembershipCertificateMember ||
-		header.certificate.Slot != certificate.Slot ||
-		header.certificate.Flags != certificate.Flags ||
-		header.certificate.ExpireAt != certificate.ExpireAt {
-		t.Fatalf(
-			"decoded message certificate = %+v, want %+v",
-			header.certificate,
-			certificate,
-		)
-	}
-	if _, err = parseOneQUICOverlayObject(body); err != nil {
-		t.Fatalf("parse member message body: %v", err)
-	}
-}
-
-func TestQUICOverlayEnvelopeMessageReuseBoundary(t *testing.T) {
-	overlayID := testPeerID("message-reuse-envelope").Bytes()
-	plain, err := newQUICOverlayEnvelope(overlayID, nil)
-	if err != nil {
-		t.Fatalf("create plain envelope: %v", err)
-	}
-	if !plain.CanReuseMessage(quicOverlayHeader{
-		certificateKind: quicMembershipCertificateOmitted,
-	}) {
-		t.Fatal("plain local envelope did not reuse a plain inbound message")
-	}
-	if plain.CanReuseMessage(quicOverlayHeader{
-		certificateKind: quicMembershipCertificateMember,
-	}) {
-		t.Fatal("plain local envelope reused a certified inbound message")
-	}
-
-	certificate := overlay.MemberCertificate{
-		IssuedBy: newFastSyncMembershipTestIssuer(t, 0x43).public,
-		Slot:     1,
-		ExpireAt: int32(time.Now().Add(time.Hour).Unix()),
-	}
-	certified, err := newQUICOverlayEnvelope(overlayID, &certificate)
-	if err != nil {
-		t.Fatalf("create certified envelope: %v", err)
-	}
-	if certified.CanReuseMessage(quicOverlayHeader{
-		certificateKind: quicMembershipCertificateOmitted,
-	}) {
-		t.Fatal("certified local envelope reused a remote sender envelope")
-	}
-}
-
-func TestQUICOverlayEnvelopeConcurrentRotationPublishesWholePrefixes(
-	t *testing.T,
-) {
-	overlayID := testPeerID("concurrent-envelope-rotation").Bytes()
-	issuer := newFastSyncMembershipTestIssuer(t, 0x44)
-	certificates := [2]overlay.MemberCertificate{
-		{
-			IssuedBy: issuer.public,
-			Slot:     1,
-			ExpireAt: int32(time.Now().Add(time.Hour).Unix()),
-		},
-		{
-			IssuedBy: issuer.public,
-			Slot:     2,
-			ExpireAt: int32(time.Now().Add(2 * time.Hour).Unix()),
-		},
-	}
-	envelope, err := newQUICOverlayEnvelope(
-		overlayID,
-		&certificates[0],
-	)
-	if err != nil {
-		t.Fatalf("create envelope: %v", err)
-	}
-
-	start := make(chan struct{})
-	failures := make(chan error, 4)
-	var readers sync.WaitGroup
-	for reader := range 4 {
-		readQuery := reader%2 == 0
-		readers.Go(func() {
-			<-start
-			for range 500 {
-				var header quicOverlayHeader
-				if readQuery {
-					payload, serializeErr := envelope.Query(overlay.Ping{})
-					if serializeErr != nil {
-						failures <- serializeErr
-						return
-					}
-					var parseErr error
-					header, _, parseErr = parseQUICQueryEnvelope(payload)
-					if parseErr != nil {
-						failures <- parseErr
-						return
-					}
-				} else {
-					payload, serializeErr := envelope.Message(ForgetPeer{})
-					if serializeErr != nil {
-						failures <- serializeErr
-						return
-					}
-					var parseErr error
-					header, _, parseErr = parseQUICMessageEnvelope(payload)
-					if parseErr != nil {
-						failures <- parseErr
-						return
-					}
-				}
-				if header.certificateKind !=
-					quicMembershipCertificateMember ||
-					header.certificate.Slot < 1 ||
-					header.certificate.Slot > 2 ||
-					header.certificate.ExpireAt !=
-						certificates[header.certificate.Slot-1].ExpireAt {
-					failures <- fmt.Errorf(
-						"partial envelope state: %+v",
-						header,
-					)
-					return
-				}
-			}
-		})
-	}
-
-	close(start)
-	var rotateErr error
-	for i := range 500 {
-		var state *quicOverlayEnvelopeState
-		state, rotateErr = envelope.prepareCertificate(
-			&certificates[i%len(certificates)],
-		)
-		if rotateErr != nil {
-			break
-		}
-		envelope.state.Store(state)
-	}
-	readers.Wait()
-	close(failures)
-
-	if rotateErr != nil {
-		t.Fatalf("rotate envelope: %v", rotateErr)
-	}
-	for failure := range failures {
-		t.Error(failure)
-	}
-}
-
 func BenchmarkQUICOverlayEnvelopeWrapMessageBody(b *testing.B) {
 	overlayID := testPeerID("message-body-envelope-benchmark").Bytes()
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		b.Fatalf("create envelope: %v", err)
 	}
@@ -288,7 +93,7 @@ func BenchmarkQUICOverlayEnvelopeWrapMessageBody(b *testing.B) {
 
 func BenchmarkQUICOverlayEnvelopeMessage(b *testing.B) {
 	overlayID := testPeerID("message-envelope-benchmark").Bytes()
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		b.Fatalf("create envelope: %v", err)
 	}
@@ -316,57 +121,45 @@ func appendQUICOverlayBodyDefaultCapacity(
 }
 
 func TestQUICOverlayEnvelopeRawBodyMatchesDefaultCapacityJoin(t *testing.T) {
-	certificate := overlay.MemberCertificate{
-		IssuedBy: newFastSyncMembershipTestIssuer(t, 0x42).public,
-		Flags:    1,
-		Slot:     3,
-		ExpireAt: int32(time.Now().Add(time.Hour).Unix()),
+	envelope, err := newQUICOverlayEnvelope(testPeerID("raw-body-envelope-equivalence").Bytes())
+	if err != nil {
+		t.Fatal(err)
 	}
-	overlayID := testPeerID("raw-body-envelope-equivalence").Bytes()
-
-	for _, member := range []*overlay.MemberCertificate{nil, &certificate} {
-		envelope, err := newQUICOverlayEnvelope(overlayID, member)
-		if err != nil {
-			t.Fatalf("create envelope: %v", err)
+	for _, size := range []int{0, 1, 256, 1024, 1536, 40 << 10} {
+		body := make(tl.Raw, size)
+		for i := range body {
+			body[i] = byte(i * 131)
 		}
-		state := envelope.state.Load()
 
-		for _, size := range []int{0, 1, 256, 1024, 1536, 40 << 10} {
-			body := make(tl.Raw, size)
-			for i := range body {
-				body[i] = byte(i * 131)
-			}
+		query, err := envelope.Query(body)
+		if err != nil {
+			t.Fatalf("wrap %d-byte query: %v", size, err)
+		}
+		want, err := appendQUICOverlayBodyDefaultCapacity(envelope.queryPrefix, body)
+		if err != nil {
+			t.Fatalf("join %d-byte query: %v", size, err)
+		}
+		if !bytes.Equal(query, want) {
+			t.Fatalf("%d-byte query wire = %x, want %x", size, query, want)
+		}
 
-			query, err := envelope.Query(body)
-			if err != nil {
-				t.Fatalf("wrap %d-byte query: %v", size, err)
-			}
-			want, err := appendQUICOverlayBodyDefaultCapacity(state.queryPrefix, body)
-			if err != nil {
-				t.Fatalf("join %d-byte query: %v", size, err)
-			}
-			if !bytes.Equal(query, want) {
-				t.Fatalf("%d-byte query wire = %x, want %x", size, query, want)
-			}
-
-			message, err := envelope.Message(body)
-			if err != nil {
-				t.Fatalf("wrap %d-byte message: %v", size, err)
-			}
-			want, err = appendQUICOverlayBodyDefaultCapacity(state.messagePrefix, body)
-			if err != nil {
-				t.Fatalf("join %d-byte message: %v", size, err)
-			}
-			if !bytes.Equal(message, want) {
-				t.Fatalf("%d-byte message wire = %x, want %x", size, message, want)
-			}
+		message, err := envelope.Message(body)
+		if err != nil {
+			t.Fatalf("wrap %d-byte message: %v", size, err)
+		}
+		want, err = appendQUICOverlayBodyDefaultCapacity(envelope.messagePrefix, body)
+		if err != nil {
+			t.Fatalf("join %d-byte message: %v", size, err)
+		}
+		if !bytes.Equal(message, want) {
+			t.Fatalf("%d-byte message wire = %x, want %x", size, message, want)
 		}
 	}
 }
 
 func BenchmarkQUICOverlayEnvelopeQueryRaw(b *testing.B) {
 	overlayID := testPeerID("raw-query-envelope-benchmark").Bytes()
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		b.Fatalf("create envelope: %v", err)
 	}
@@ -428,7 +221,7 @@ func TestRLDPPeerQueryTransportTypedRawAndStrictParsing(t *testing.T) {
 
 func TestQUICQueryTransportDoesNotFallbackWithoutRoute(t *testing.T) {
 	overlayID := testPeerID("query-transport-missing-route")
-	envelope, err := newQUICOverlayEnvelope(overlayID[:], nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID[:])
 	if err != nil {
 		t.Fatalf("create envelope: %v", err)
 	}
@@ -513,9 +306,8 @@ func TestCustomQuerySelectionReadinessCooldownAndScope(t *testing.T) {
 	}
 }
 
-// Archive, zero state and persistent state must not be served from a FastSync
-// overlay: its pool holds a single validator, which disables hedging, ranking by
-// throughput and rotation - everything the archive pool exists for.
+// Bulk downloads use the public peer pool while it is active, and switch to
+// protected validators during a validator/collator authority window.
 func TestHistoricalQuerySelectionSkipsFastSync(t *testing.T) {
 	node := newTestNode(t)
 	node.zeroStateFileHash = make([]byte, PeerIDSize)
@@ -564,6 +356,15 @@ func TestHistoricalQuerySelectionSkipsFastSync(t *testing.T) {
 	archiveSub, err := node.querySubscriptionForArchive(archive.ShardID{Workchain: 0, Shard: shard})
 	if err != nil || archiveSub == fastSync || archiveSub.spec.Shard != topShard {
 		t.Fatalf("archive overlay = %p, error = %v, want public root", archiveSub, err)
+	}
+	node.publicPaused.Store(true)
+	selected, err = node.querySubscriptionForHistoricalBlock(ton.BlockIDExt{Workchain: 0, Shard: shard})
+	if err != nil || selected != fastSync {
+		t.Fatalf("historical overlay = %p, error = %v, want protected", selected, err)
+	}
+	archiveSub, err = node.querySubscriptionForArchive(archive.ShardID{Workchain: 0, Shard: shard})
+	if err != nil || archiveSub != fastSync {
+		t.Fatalf("archive overlay = %p, error = %v, want protected", archiveSub, err)
 	}
 }
 

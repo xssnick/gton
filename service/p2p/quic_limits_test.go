@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"testing"
+	"time"
 
 	adnlquic "github.com/xssnick/tonutils-go/adnl/quic"
 )
@@ -30,6 +31,9 @@ func limitsValidate(limits adnlquic.Limits) error {
 // rather than a formality.
 func TestNodeQUICLimitsAreSaneForThisNode(t *testing.T) {
 	limits := nodeQUICLimits()
+	if !limits.ExternalDialBackoff || peerRouteRetryPolicy.MinDelay != time.Second || peerRouteRetryPolicy.MaxDelay != time.Minute {
+		t.Fatal("the node must own the single 1s to 60s dial backoff")
+	}
 
 	if err := limitsValidate(limits); err != nil {
 		t.Fatalf("node limits rejected by the library: %v", err)

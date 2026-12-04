@@ -11,8 +11,6 @@ import (
 
 var errConfigAddressAbsent = errors.New("config address is absent")
 
-const validatorRegistryConfigConstructor = uint64(0x3601163e)
-
 var hardMandatoryConfigParameters = [...]int32{
 	18, 20, 21, 22, 23, 24, 25, 28, 34,
 }

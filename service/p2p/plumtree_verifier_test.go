@@ -16,6 +16,10 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 )
 
+type fixedPlumtreePolicySource struct{ policy PlumtreePolicy }
+
+func (s *fixedPlumtreePolicySource) current() *PlumtreePolicy { return &s.policy }
+
 func TestPeerIDFromED25519PublicKeyMatchesTLHash(t *testing.T) {
 	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

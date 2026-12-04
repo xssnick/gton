@@ -2085,6 +2085,14 @@ func TestRuntimeProbeAndCommitValidation(t *testing.T) {
 		t.Fatal("tampered delegation was accepted")
 	}
 	request = fixture.request(t, session, 2)
+	if err = fixture.service.CommitDelegation(context.Background(), request); err == nil {
+		t.Fatal("delegation for a banned window was accepted")
+	}
+	probe.StartSlot = 2
+	if err = fixture.service.Probe(context.Background(), probe); err == nil {
+		t.Fatal("prepare for a banned window was accepted")
+	}
+	request = fixture.request(t, session, 0)
 	if err = fixture.service.CommitDelegation(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
@@ -2097,7 +2105,7 @@ func TestRuntimeProbeAndCommitValidation(t *testing.T) {
 	if err = fixture.service.CommitDelegation(context.Background(), conflict); err != nil {
 		t.Fatalf("duplicate committed window error = %v", err)
 	}
-	probe.StartSlot = 2
+	probe.StartSlot = 0
 	if err = fixture.service.Probe(context.Background(), probe); err != nil {
 		t.Fatalf("probe after final delegation error = %v", err)
 	}

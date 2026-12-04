@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -73,6 +74,18 @@ type Node struct {
 	externalBroadcastPacer        *externalBroadcastPacer
 	allowDuplicateExternals       bool
 	disablePublicExternalMessages bool
+	publicRebroadcast             bool
+	publicRebroadcastFanout       int
+	plumtreeStatsFile             string
+	plumtreeStatsDumps            chan plumtreeStatsDump
+	publicRebroadcastCertificates map[PeerID]overlay.CheckableCert
+	publicRelayCounts             [2][2]publicRelayCounters
+	publicRelayExternal           [3]atomic.Uint64
+	validatorOrCollator           bool
+	protectedUntil                atomic.Int64
+	publicDisabledUntil           atomic.Int64
+	publicPaused                  atomic.Bool
+	publicModeWake                chan struct{}
 	localExternalFanout           int
 	// relayEgress meters the FEC parts this node forwards on public overlays;
 	// nil disables the metering. See relay_budget.go.
@@ -119,18 +132,18 @@ type Node struct {
 	inboundStopping bool
 	inboundWG       sync.WaitGroup
 
-	runCtx                          context.Context
-	runCancel                       context.CancelFunc
-	zeroStateFileHash               []byte
-	zeroStateBlock                  ton.BlockIDExt
-	initBlock                       ton.BlockIDExt
-	hardforks                       []ton.BlockIDExt
-	hardforkSet                     map[blockIDFullKey]struct{}
-	externalPort                    uint16
-	dhtListenAddr                   string
-	stateArtifacts                  StateArtifactStorage
-	peerCache                       storage2.OverlayPeerCache
-	fastSyncCertificateStorage      storage2.FastSyncCertificateStorage
+	runCtx            context.Context
+	runCancel         context.CancelFunc
+	zeroStateFileHash []byte
+	zeroStateBlock    ton.BlockIDExt
+	initBlock         ton.BlockIDExt
+	hardforks         []ton.BlockIDExt
+	hardforkSet       map[blockIDFullKey]struct{}
+	externalPort      uint16
+	dhtListenAddr     string
+	stateArtifacts    StateArtifactStorage
+	peerCache         storage2.OverlayPeerCache
+
 	peerStorage                     PeerStorage
 	liveBlockCache                  *storage2.LiveBlockCache
 	compressedState                 CompressedBlockStateProvider
@@ -214,19 +227,19 @@ type Node struct {
 	stateSplitPartDecodeSlot  chan struct{}
 	customOverlays            []CustomOverlayConfig
 
-	// Certificates load from storage and are replaced by the ones validators
-	// push. The slice is copy-on-write: readers take it under the mutex and
-	// then use it without one.
-	fastSyncCertificatesMx sync.Mutex
-	fastSyncCertificates   []overlay.MemberCertificate
-
-	// Last applied FastSync state, kept so an imported certificate can
-	// reconcile overlays without waiting for the next masterchain block.
+	// Serialize protected membership updates and subscription reconciliation.
 	fastSyncStateMx sync.Mutex
-	fastSyncState   *FastSyncState
+
+	protectedRegistry atomic.Pointer[ProtectedOverlayRegistry]
 }
 
 func New(opts Options) (*Node, error) {
+	if opts.PublicRebroadcastFanout < 0 || uint64(opts.PublicRebroadcastFanout) > math.MaxUint32 {
+		return nil, fmt.Errorf("public rebroadcast fanout must fit uint32")
+	}
+	if opts.PublicRebroadcastFanout == 0 {
+		opts.PublicRebroadcastFanout = 50
+	}
 	logger := logutil.WithComponent(opts.Logger, "p2p")
 	if opts.PrivateNetwork != nil {
 		if err := validatePrivateNetworkOptions(opts); err != nil {
@@ -356,6 +369,11 @@ func New(opts Options) (*Node, error) {
 		externalBroadcastPacer:        externalBroadcastPacer,
 		allowDuplicateExternals:       opts.AllowDuplicateExternals,
 		disablePublicExternalMessages: opts.DisablePublicExternalMessages,
+		publicRebroadcast:             opts.PublicRebroadcast,
+		publicRebroadcastFanout:       opts.PublicRebroadcastFanout,
+		plumtreeStatsFile:             opts.PlumtreeStatsFile,
+		validatorOrCollator:           opts.ValidatorOrCollator,
+		publicModeWake:                make(chan struct{}, 1),
 		localExternalFanout:           localExternalFanout,
 		relayEgress:                   newRelayEgressBudget(relayEgressBits, time.Now()),
 		runCtx:                        context.Background(),
@@ -372,7 +390,7 @@ func New(opts Options) (*Node, error) {
 		rawMasterchainNotify:          make(chan struct{}),
 		stateArtifacts:                opts.StateArtifactStorage,
 		peerCache:                     opts.PeerCache,
-		fastSyncCertificateStorage:    opts.FastSyncCertificateStorage,
+
 		peerStorage:                   opts.PeerStorage,
 		liveBlockCache:                liveBlockCache,
 		shardBroadcastCache:           newShardBroadcastBlockCache(shardBroadcastBlockCacheTTL, shardBroadcastBlockCacheMaxBytes, shardBroadcastBlockCacheMaxItems),
@@ -395,12 +413,14 @@ func New(opts Options) (*Node, error) {
 	}
 	node.SetPlumtreePolicy(PlumtreePolicy{})
 	node.privateOverlays = newPrivateOverlayRegistry(node)
+	if err := node.loadPublicRelayCertificates(opts.PublicRebroadcastCertificates); err != nil {
+		return nil, err
+	}
 	node.blockBroadcasts = newBlockBroadcasts(node)
 	node.peerRoutes = peerroute.NewTable[PeerID](peerRouteRetryPolicy)
 	node.pool = newPeerPool(
 		gateway,
 		node.resolvePublicBroadcastReceiver,
-		node.handlePeerCustomMessage,
 		node.peerRoutes,
 	)
 	node.pool.detachedQuery = &detachedQueryHandlers{
@@ -414,18 +434,8 @@ func New(opts Options) (*Node, error) {
 		}
 		node.privateNetwork.primaryNetwork = node
 	}
-	certificateNode := node
-	if node.privateNetwork != nil {
-		certificateNode = node.privateNetwork
-		node.fastSyncCertificateStorage = nil
-		certificateNode.fastSyncCertificateStorage = opts.FastSyncCertificateStorage
-	}
-	certificateNode.fastSyncCertificates, err = loadFastSyncCertificates(
-		context.Background(), certificateNode.fastSyncCertificateStorage,
-		certificateNode.localID, time.Now(),
-	)
-	if err != nil {
-		return nil, err
+	if opts.PlumtreeStatsFile != "" {
+		node.plumtreeStatsDumps = make(chan plumtreeStatsDump, 64)
 	}
 	return node, nil
 }

@@ -152,7 +152,7 @@ type managedCollatorSession struct {
 	admissionReady        bool
 	admissionFutureWindow uint32
 	admissionMaxSyncDelay time.Duration
-	preparedDelegations   map[WindowID]struct{}
+	preparedDelegations   map[WindowID]bool // true once a checked delegation signature fails
 	// sessionWritePending records that the pipeline accepted managed.record,
 	// but storage has not confirmed that exact revision yet. The in-memory
 	// record is authoritative from that point: callers advance their mirror.
@@ -2053,6 +2053,7 @@ func (s *Service) CommitDelegation(ctx context.Context, request WindowRequest) e
 		ed25519.PublicKey(managed.record.Session.Validators[leader].PublicKey[:]),
 		request.SessionID, id.StartSlot, s.opts.CollatorKeyID, request.PleaseCollate.Signature,
 	) {
+		managed.preparedDelegations[id] = true
 		return errors.New("collator runtime: delegation signature is invalid")
 	}
 	window := delegatedAuthorization{
@@ -2092,7 +2093,10 @@ func (s *Service) prepareDelegationLocked(m *managedCollatorSession, source [32]
 		return 0, err
 	}
 	id := WindowID{SessionID: m.record.Session.ID, StartSlot: start}
-	if _, exists := m.preparedDelegations[id]; exists {
+	if banned, exists := m.preparedDelegations[id]; exists {
+		if banned {
+			return 0, errors.New("collator runtime: delegation window is banned")
+		}
 		return leader, nil
 	}
 	if !m.admissionReady {
@@ -2115,7 +2119,7 @@ func (s *Service) prepareDelegationLocked(m *managedCollatorSession, source [32]
 	if lag > m.admissionMaxSyncDelay {
 		return 0, fmt.Errorf("%w: sync lag %s exceeds %s", ErrAcquisitionNotReady, lag, m.admissionMaxSyncDelay)
 	}
-	m.preparedDelegations[id] = struct{}{}
+	m.preparedDelegations[id] = false
 	return leader, nil
 }
 
@@ -2627,7 +2631,7 @@ func newManagedCollatorSession(record SessionRecord, ready bool) *managedCollato
 		ready:               ready,
 		pipelineReady:       ready,
 		authorizations:      make(map[WindowID]delegatedAuthorization),
-		preparedDelegations: make(map[WindowID]struct{}),
+		preparedDelegations: make(map[WindowID]bool),
 		selfWindows:         make(map[WindowID]SelfWindowRequest),
 		productions:         make(map[WindowID]*productionJob),
 		sessionWriteWake:    make(chan struct{}, 1),

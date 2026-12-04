@@ -281,7 +281,7 @@ func (r *stateResolver) reconcileAppliedRecovery(ctx context.Context) error {
 		request := ChainStateRequest{
 			Shard:          r.shard,
 			Blocks:         []ton.BlockIDExt{block},
-			MinMasterchain: r.genesis.minMasterchain,
+			MinMasterchain: r.startAt.MinMasterchain,
 		}
 		data, loadErr := r.backend.LoadChainState(ctx, request)
 		if loadErr == nil {
@@ -913,10 +913,10 @@ func (r *stateResolver) resolveCandidateState(
 
 	r.mu.Lock()
 	isFinalized := r.finalized[id] != nil && r.finalized[id].isDone
-	genesis := r.genesis
+	start := r.startAt
 	r.mu.Unlock()
 	if isFinalized {
-		if genesis == nil {
+		if start == nil {
 			return ResolvedState{}, errors.New("validator runtime: state resolver is not started")
 		}
 		// The state this session may already hold for this exact block, before any
@@ -945,7 +945,7 @@ func (r *stateResolver) resolveCandidateState(
 		request := ChainStateRequest{
 			Shard:          r.shard,
 			Blocks:         []ton.BlockIDExt{artifact.Candidate.Block},
-			MinMasterchain: genesis.minMasterchain,
+			MinMasterchain: start.MinMasterchain,
 		}
 		data, loadErr := r.loadFinalizedChainState(ctx, request)
 		if loadErr != nil {
@@ -1406,7 +1406,7 @@ func (r *stateResolver) finalizeInner(
 		request := ChainStateRequest{
 			Shard:          r.shard,
 			Blocks:         []ton.BlockIDExt{artifact.Candidate.Block},
-			MinMasterchain: r.genesis.minMasterchain,
+			MinMasterchain: r.startAt.MinMasterchain,
 		}
 		data, loadErr := r.backend.LoadChainState(r.ctx, request)
 		if loadErr == nil {
@@ -1517,16 +1517,16 @@ func (r *stateResolver) finalizeInner(
 // from the same consensus journal.
 func (r *stateResolver) waitReplayApplied(block ton.BlockIDExt) error {
 	r.mu.Lock()
-	genesis := r.genesis
+	start := r.startAt
 	r.mu.Unlock()
-	if genesis == nil {
+	if start == nil {
 		return errors.New("validator runtime: state resolver is not started")
 	}
 
 	request := ChainStateRequest{
 		Shard:          r.shard,
 		Blocks:         []ton.BlockIDExt{block},
-		MinMasterchain: genesis.minMasterchain,
+		MinMasterchain: start.MinMasterchain,
 	}
 	data, err := r.loadFinalizedChainState(r.ctx, request)
 	if err != nil {

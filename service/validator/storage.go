@@ -175,6 +175,10 @@ type CandidateRecord struct {
 	ID          simplex.CandidateID
 	Wire        []byte
 	ContentHash [32]byte
+	// LegacyWire is set on reads of the previous pack index format. The
+	// resolver validates and rewrites that candidate in its current encoding
+	// before using its wire hash or answering a peer.
+	LegacyWire bool
 }
 
 // LeaderWindowRecord is durable telemetry for one locally observed leader

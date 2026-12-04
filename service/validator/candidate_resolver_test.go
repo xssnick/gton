@@ -1538,3 +1538,44 @@ func TestCandidateResolverStoreAsyncSkipsDurableCandidate(t *testing.T) {
 		t.Fatalf("candidate save calls = %d, want none", storage.saveCount())
 	}
 }
+
+func TestCertifiedRelayRequiresMatchingCandidateAndCertificate(t *testing.T) {
+	for _, certificateFirst := range []bool{false, true} {
+		r := &candidateResolver{entries: make(map[simplex.CandidateID]*candidateEntry), params: simplex.DefaultParams()}
+		r.session.Protocol.SlotsPerLeaderWindow = 4
+		id := simplex.CandidateID{Slot: 7, Hash: [32]byte{1}}
+		other := simplex.CandidateID{Slot: id.Slot, Hash: [32]byte{2}}
+		body := &CandidateArtifact{Candidate: simplex.Candidate{ID: id}}
+		r.certifiedRelay(other, true)
+		if certificateFirst && r.certifiedRelay(id, true) != nil {
+			t.Fatal("published without body")
+		}
+		r.entry(id).candidate = body
+		ready := r.certifiedRelay(id, false)
+		if !certificateFirst {
+			if ready != nil {
+				t.Fatal("certificate for a conflicting candidate authorized relay")
+			}
+			ready = r.certifiedRelay(id, true)
+		}
+		if ready != body || r.certifiedRelay(id, true) != nil {
+			t.Fatal("matching candidate must relay exactly once")
+		}
+	}
+
+	r := &candidateResolver{lastFinalizedSlot: 12, entries: make(map[simplex.CandidateID]*candidateEntry), params: simplex.DefaultParams()}
+	r.session.Protocol.SlotsPerLeaderWindow = 4
+	old := simplex.CandidateID{Slot: 7}
+	if r.certifiedRelay(old, true) != nil || r.entries[old] != nil {
+		t.Fatal("created a relay entry outside the finalized-slot window")
+	}
+	future := simplex.CandidateID{Slot: (r.params.MaxLeaderWindowDesync + 1) * r.session.Protocol.SlotsPerLeaderWindow}
+	if r.certifiedRelay(future, true) != nil || r.entries[future] != nil {
+		t.Fatal("created a relay entry beyond the current leader window horizon")
+	}
+	r.observeRelayWindow(r.session.Protocol.SlotsPerLeaderWindow)
+	r.certifiedRelay(future, true)
+	if r.entries[future] == nil {
+		t.Fatal("candidate did not become eligible when the leader window advanced")
+	}
+}

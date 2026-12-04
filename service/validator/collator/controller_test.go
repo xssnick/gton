@@ -573,6 +573,7 @@ func controllerTestSnapshot(local [32]byte) *groups.Snapshot {
 			Genesis:          []ton.BlockIDExt{runtimeTestBlockID(0, -1<<63, 19)},
 			MinMasterchain:   master,
 		}},
+		CollatorIDs: [][32]byte{local},
 		CollatorsByValidator: []groups.CollatorRegistryEntry{{
 			ValidatorKeyID:  validator.PublicKeyHash,
 			CollatorADNLIDs: [][32]byte{local},
@@ -622,6 +623,7 @@ func TestProjectCollatorSessionsUsesChainRegistryRoles(t *testing.T) {
 
 	withoutRegistration := *snapshot
 	withoutRegistration.CollatorsByValidator = nil
+	withoutRegistration.CollatorIDs = nil
 	projected, err := projectCollatorSessions(&withoutRegistration, policy)
 	if err != nil {
 		t.Fatal(err)
@@ -662,6 +664,7 @@ func TestProjectCollatorSessionsUsesChainRegistryRoles(t *testing.T) {
 func TestProjectCollatorSessionsGivesGroupValidatorADNLPrecedence(t *testing.T) {
 	snapshot := controllerTestSnapshot([32]byte{0x31})
 	validatorADNL := snapshot.Active[0].Validators[0].ADNL
+	snapshot.CollatorIDs = [][32]byte{validatorADNL}
 	snapshot.CollatorsByValidator = []groups.CollatorRegistryEntry{{
 		ValidatorKeyID:  snapshot.Active[0].Validators[0].PublicKeyHash,
 		CollatorADNLIDs: [][32]byte{validatorADNL},
@@ -685,13 +688,7 @@ func TestProjectCollatorSessionsSkipsUnavailableObserverIdentity(t *testing.T) {
 		name      string
 		consensus *groups.SimplexConfig
 	}{
-		{name: "absent"},
 		{name: "legacy", consensus: legacy},
-		{name: "protocol zero", consensus: &groups.SimplexConfig{
-			Version:              2,
-			ProtocolVersion:      0,
-			SlotsPerLeaderWindow: 2,
-		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			local := [32]byte{0x31}
@@ -729,7 +726,6 @@ func TestProjectCollatorSessionsRejectsUnsupportedDelegatedGroup(t *testing.T) {
 		name      string
 		consensus *groups.SimplexConfig
 	}{
-		{name: "absent"},
 		{name: "legacy", consensus: &groups.SimplexConfig{
 			Version:              1,
 			ProtocolVersion:      3,
@@ -765,16 +761,16 @@ func TestProjectCollatorSessionsProtocolRoleMatrix(t *testing.T) {
 		wantBroadcast    CandidateBroadcastMode
 		wantPrivatePeers bool
 	}{
-		{name: "protocol zero collator omitted", protocolVersion: 0},
-		{name: "protocol one collator block sync", protocolVersion: 1, wantProjected: true,
-			wantRole: OverlayRoleCollator, wantBroadcast: CandidateBroadcastBlockSyncOverlay},
+		{name: "protocol zero collator private", protocolVersion: 0, wantProjected: true, wantRole: OverlayRoleCollator, wantBroadcast: CandidateBroadcastPrivateOverlay, wantPrivatePeers: true},
+		{name: "protocol one collator private", protocolVersion: 1, wantProjected: true,
+			wantRole: OverlayRoleCollator, wantBroadcast: CandidateBroadcastPrivateOverlay, wantPrivatePeers: true},
 		{name: "protocol two collator private", protocolVersion: 2, wantProjected: true,
 			wantRole: OverlayRoleCollator, wantBroadcast: CandidateBroadcastPrivateOverlay, wantPrivatePeers: true},
 		{name: "protocol three collator private", protocolVersion: 3, wantProjected: true,
 			wantRole: OverlayRoleCollator, wantBroadcast: CandidateBroadcastPrivateOverlay, wantPrivatePeers: true},
-		{name: "protocol zero observer omitted", protocolVersion: 0, masterchain: true},
-		{name: "protocol one block sync observer", protocolVersion: 1, masterchain: true, wantProjected: true,
-			wantRole: OverlayRoleObserver, wantBroadcast: CandidateBroadcastBlockSyncOverlay},
+		{name: "protocol zero observer private", protocolVersion: 0, masterchain: true, wantProjected: true, wantRole: OverlayRoleObserver, wantBroadcast: CandidateBroadcastPrivateOverlay, wantPrivatePeers: true},
+		{name: "protocol one private observer", protocolVersion: 1, masterchain: true, wantProjected: true,
+			wantRole: OverlayRoleObserver, wantBroadcast: CandidateBroadcastPrivateOverlay, wantPrivatePeers: true},
 		{name: "protocol two private observer", protocolVersion: 2, masterchain: true, wantProjected: true,
 			wantRole: OverlayRoleObserver, wantBroadcast: CandidateBroadcastPrivateOverlay, wantPrivatePeers: true},
 		{name: "protocol three private observer", protocolVersion: 3, masterchain: true, wantProjected: true,
@@ -1979,6 +1975,7 @@ func TestControllerRetiresRecoveredSessionMissingFromSnapshot(t *testing.T) {
 
 	withoutRegistration := *snapshot
 	withoutRegistration.CollatorsByValidator = nil
+	withoutRegistration.CollatorIDs = nil
 	if err = controller.reconcileSnapshot(context.Background(), &withoutRegistration); err != nil {
 		t.Fatal(err)
 	}

@@ -255,20 +255,8 @@ func (v *configParameterValidator) parameter(s *cell.Slice, id uint32) error {
 			return err
 		}
 		return v.hashmapE(s, 256, func(value *cell.Slice) error { return tlb.LoadFromCell(new(tlb.PrecompiledSmc), value) })
-	case 46:
-		if err := configTag(s, validatorRegistryConfigConstructor, 32); err != nil {
-			return err
-		}
-		if err := s.SkipBits(256 + 32); err != nil {
-			return err
-		}
-		present, err := s.LoadBoolBit()
-		if err != nil {
-			return err
-		}
-		if present {
-			return s.SkipBits(256)
-		}
+	case tlb.ConfigParamValidatorRegistry:
+		return v.validatorRegistryConfig(s)
 	case 71, 72, 73:
 		if err := s.SkipBits(512); err != nil {
 			return err
@@ -283,6 +271,32 @@ func (v *configParameterValidator) parameter(s *cell.Slice, id uint32) error {
 		return fmt.Errorf("unsupported positive parameter")
 	}
 	return nil
+}
+
+func (v *configParameterValidator) validatorRegistryConfig(s *cell.Slice) error {
+	var wire tlb.ValidatorRegistryConfig
+	if err := tlb.LoadFromCell(&wire, s); err != nil {
+		return err
+	}
+	current, ok := wire.Config.(tlb.ValidatorRegistryConfigV2)
+	if !ok {
+		return nil
+	}
+	if current.NodeUpdatePeriod < 2 {
+		return fmt.Errorf("validator registry node_update_period %d is below 2", current.NodeUpdatePeriod)
+	}
+	if current.Roles.IsEmpty() {
+		return nil
+	}
+
+	var root cell.Slice
+	return v.hashmapRef(current.Roles.AsCell(), &root, 5, func(s *cell.Slice) error {
+		var role tlb.ValidatorRegistryRoleConfig
+		if err := tlb.LoadFromCell(&role, s); err != nil {
+			return err
+		}
+		return role.Validate()
+	})
 }
 
 func configTag(s *cell.Slice, want uint64, size uint) error {

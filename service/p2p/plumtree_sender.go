@@ -63,12 +63,14 @@ type plumtreeOutboundQueue struct {
 	peers     map[PeerID]plumtreePeerOutbound
 	ready     []PeerID
 	readyHead int
+	limit     int
 	size      int
 }
 
 func newPlumtreeOutboundQueue() plumtreeOutboundQueue {
 	return plumtreeOutboundQueue{
 		peers: make(map[PeerID]plumtreePeerOutbound),
+		limit: plumtreeOutboundQueueLimit,
 	}
 }
 
@@ -76,7 +78,7 @@ func (q *plumtreeOutboundQueue) add(batch plumtreeWireBatch) int {
 	dropped := 0
 	for _, send := range batch.sends {
 		state := q.peers[send.to]
-		if q.size >= plumtreeOutboundQueueLimit ||
+		if q.size >= q.limit ||
 			len(state.pending)+state.activeSize >=
 				plumtreeOutboundPerPeerLimit {
 			dropped++

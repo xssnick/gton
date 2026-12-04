@@ -45,7 +45,7 @@ func projectCollatorSessions(
 	if snapshot.Config == nil {
 		return nil, errors.New("collator controller: validator config is absent")
 	}
-	allCollators := groups.AllCollatorADNLIDs(snapshot.CollatorsByValidator)
+	allCollators := snapshot.CollatorIDs
 	if !slices.Contains(allCollators, policy.localADNLID) {
 		return map[[32]byte]projectedCollatorSession{}, nil
 	}
@@ -66,17 +66,7 @@ func projectCollatorSessions(
 		}
 
 		role, registry := projectedCollatorRole(snapshot, group)
-		consensus := snapshot.Config.NewConsensus.Shard
-		if group.Shard.IsMasterchain() {
-			consensus = snapshot.Config.NewConsensus.Masterchain
-		}
-		if consensus == nil {
-			if role == OverlayRoleObserver {
-				return nil
-			}
-
-			return fmt.Errorf("collator controller: session %x has no simplex config", group.ID)
-		}
+		consensus := snapshot.Config.NewConsensus.ForWorkchain(group.Shard.Workchain)
 		if !consensus.SupportedProtocol() {
 			if role == OverlayRoleObserver {
 				return nil
@@ -89,18 +79,12 @@ func projectCollatorSessions(
 				consensus.ProtocolVersion,
 			)
 		}
-		// Protocol 0 omits every pure non-validator identity. Delegation itself
-		// is not version-gated; the topology simply instantiates no local role.
-		if consensus.ProtocolVersion == 0 {
-			return nil
-		}
-
 		session := projectCollatorSession(
 			snapshot,
 			group,
 			allOverlayNodes,
 			allCollators,
-			*consensus,
+			consensus,
 			role,
 			registry,
 			active,
@@ -191,10 +175,6 @@ func projectCollatorSession(
 		update.FinalizedBlock = cloneBlockID(*group.FinalizedBlock)
 	}
 
-	broadcastMode := CandidateBroadcastPrivateOverlay
-	if consensus.EnableBlockSync() {
-		broadcastMode = CandidateBroadcastBlockSyncOverlay
-	}
 	overlay := OverlaySession{
 		Session:                   session,
 		Role:                      role,
@@ -204,8 +184,8 @@ func projectCollatorSession(
 		AllOverlayNodes:           allOverlayNodes,
 		MaxBlockSize:              snapshot.Config.MaxBlockSize,
 		MaxCollatedDataSize:       snapshot.Config.MaxCollatedDataSize,
-		BroadcastMode:             broadcastMode,
-		ObserversInPrivateOverlay: consensus.ObserversInPrivateOverlay(),
+		BroadcastMode:             CandidateBroadcastPrivateOverlay,
+		ObserversInPrivateOverlay: true,
 	}
 
 	return projectedCollatorSession{
@@ -223,6 +203,11 @@ func projectedCollatorRole(
 ) (OverlayRole, []groups.CollatorRegistryEntry) {
 	if group.Shard.IsMasterchain() {
 		return OverlayRoleObserver, nil
+	}
+
+	if len(snapshot.CollatorsByValidator) == 0 {
+		// The role-based registry has no validator-specific delegations.
+		return OverlayRoleCollator, nil
 	}
 
 	rosterKeys := make(map[[32]byte]struct{}, len(group.Validators))

@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	errCodeUnspecified     int32 = 0
-	errCodeProtoViolation  int32 = -400
-	errCodeTonProtoError   int32 = 621
-	errCodeNotReady        int32 = 651
-	errCodeInternal        int32 = -400
-	errCodeTooManyRequests int32 = 429
+	errCodeUnspecified               int32 = 0
+	errCodeProtoViolation            int32 = -400
+	errCodeTonProtoError             int32 = 621
+	errCodeNotReady                  int32 = 651
+	errCodeInternal                  int32 = -400
+	errCodeTooManyRequests           int32 = 429
+	errCodeSerializedMessageTooLarge int32 = -790
 
 	masterchainID    int32 = -1
 	masterchainShard int64 = -1 << 63

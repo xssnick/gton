@@ -55,12 +55,13 @@ type TransitionAnnouncer func(stateUpdate *cell.PreparedMerkleUpdate)
 // ordered predecessor states resolved by Simplex. Inputs are borrowed and
 // immutable for the duration of ValidateCandidate.
 type ValidationRequest struct {
-	Session      ActivatedSession
-	Update       SessionUpdate
-	Previous     []PreviousBlock
-	Candidate    simplex.Candidate
-	BlockBOC     []byte
-	CollatedData []byte
+	RequireFullCollatedData bool
+	Session                 ActivatedSession
+	Update                  SessionUpdate
+	Previous                []PreviousBlock
+	Candidate               simplex.Candidate
+	BlockBOC                []byte
+	CollatedData            []byte
 	// BlockRoot and CollatedRoots are the network decoder's one-shot parsed
 	// payload. They are either both absent or both present, and are borrowed only
 	// for this validation. Digested must be true: it is the provenance that binds
@@ -248,7 +249,7 @@ func (a *LocalAcquisition) ValidateCandidate(
 		ctx,
 		artifact,
 		request.Session.Validators[request.Candidate.Leader].PublicKey,
-		request.Session.Shard.IsMasterchain(),
+		collatedDataPolicy{masterchain: request.Session.Shard.IsMasterchain(), requireFull: request.RequireFullCollatedData},
 		request.Previous,
 	)
 	a.observeValidationWork(chain, ValidationCoreStageRestoreState, started, waited, inputWait.duration)

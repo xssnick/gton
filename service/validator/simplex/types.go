@@ -481,6 +481,8 @@ type Config struct {
 	SessionID [32]byte
 	// ProtocolVersion is the config-30 consensus protocol version.
 	ProtocolVersion uint8
+	// RequireFullCollatedData is fixed from config 8 when the group starts.
+	RequireFullCollatedData bool
 	// Validators is the session validator set in canonical order; indexes
 	// into this slice are the wire validator indexes.
 	Validators []Validator
@@ -494,8 +496,7 @@ type Config struct {
 	// egress budget.
 	ShardPrefixLen uint32
 	// Workchain, Shard and CCSeqno identify the shard and the validator set
-	// rotation of the session. They carry no consensus meaning and are only
-	// reported in the consensus.stats.id trace event.
+	// rotation of the session. Workchain also selects shard validation policy.
 	Workchain int32
 	Shard     uint64
 	CCSeqno   uint32

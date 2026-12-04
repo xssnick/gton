@@ -93,6 +93,10 @@ Supported flags:
 | `--skip-cfg-check` | Continue startup after creating missing config file without manually reviewing it first. |
 | `--archive-checkpoint-period <duration>` | Maximum current-state checkpoint interval during archive catch-up. Defaults to `2m`. |
 | `--archive-prefetch-windows <n>` | Archive import window prefetch depth. Defaults to `2`. |
+| `--public-rebroadcast` | Relay accepted candidates and finality from protected and custom overlays to the public shard overlay. Forward validated public external messages to their protected shard. Disabled by default. |
+| `--public-rebroadcast-fanout <n>` | Number of live public Plumtree peers selected for each part or IHAVE advertisement. Defaults to `50`. |
+| `--public-rebroadcast-certificate <overlay_hex>=<cert_base64>` | Supply a shard overlay broadcast certificate for the node's ADNL identity. Use the hex overlay short ID and the base64 boxed TL certificate. Repeat for other shards. A local signer authorized by the current shard policy can also issue the certificate. |
+| `--collect-plumtree-stats <path>` | Append public and protected Plumtree topology records to a JSONL file. Rotates at 128 MiB and keeps the previous file as `.1`. Also accepts `--plumtree-stats-file`. |
 
 To export one entry for the global config's `liteservers` array:
 
@@ -166,6 +170,24 @@ it contains no node identity or private key. Alternatively, start one seeded
 node first and let the other nodes download the declared zerostates through the
 normal protocol. `genesis.lock.json` records the exact block hashes, validator
 key IDs, and bounceable testnet addresses for operator verification.
+
+To generate the initial data cell for a role-based validator registry, supply a
+`registryState.state` JSON file. The input format uses a base64-encoded 32-byte
+ADNL ID and a signed 32-bit role mask for each node. Bit 0 grants the collator
+role and bit 1 grants access to the protected overlay.
+
+```json
+{"nodes":[{"adnl_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","roles":3}]}
+```
+
+```bash
+./gton-genesis make-registry-state -i nodes.json -o registry.boc
+./gton-genesis dump-validator-registry -i registry.boc
+```
+
+The dump command also reads account data exported from the network. Pass
+`--config-boc config46.boc` to display the matching masterchain configuration,
+including the thresholds for each role.
 
 ## Using Custom Overlays and Non-Final Blocks
 
@@ -426,8 +448,8 @@ Collisions with the ordinary ADNL, QUIC and DHT listeners or advertised
 endpoints are rejected.
 
 Public/custom overlays continue through the ordinary network. FastSync block
-synchronization, publication and membership certificates use the dedicated
-identity, matching the validator/collator registration. Both transports share
+synchronization and publication use the dedicated identity when it is in the
+validator roster or has the protected-overlay role in the on-chain registry. Both transports share
 the process DHT, blockchain state and broadcast processing; no second
 synchronizer is started. Full-node queries on the dedicated listener require
 FastSync membership. Changes take effect on restart.
@@ -531,6 +553,8 @@ carry-back compares tip states by pointer, and two caches cannot both supply one
 | Field | Description |
 | --- | --- |
 | `enabled` | Starts the validator workflow and the authenticated validator-control endpoint. |
+| `register_collators` | Legacy registry only. Publishes the listed base64 ADNL IDs for your validator keys. Omitting the field preserves existing registrations. An explicit empty array clears them. |
+| `collators` | Ordered list of base64-encoded collator ADNL IDs. Shard sessions delegate to the first ID authorized by the rotation. If none qualifies they collate locally. |
 | `control.listen_addr` | TCP listen address. The generated default is loopback-only: `127.0.0.1:3030`. |
 | `control.key` | Base64-encoded Ed25519 seed for the control server transport identity. |
 | `control.clients[].id` | Base64-encoded 32-byte TON short ID of a trusted validator-console/MTC client key. |
@@ -541,6 +565,13 @@ The control server implements the MTC election path: `getStats`, `getConfig`,
 `exportPublicKey`, `addValidatorAdnlAddress`, and `sign`. Generated validator
 keys and their election metadata are persisted under `storage.dir/validator`;
 the trusted-client allowlist and authenticated connections remain in memory.
+
+With a role-based validator registry, use the validator-console commands
+`set-registry-voting-config <filename>` and `show-registry-voting-config` to manage the nodes
+and role changes your validator may approve. Each rule supplies a base64
+`adnl_id` and the bitmasks `roles_add` and `roles_remove`. Bit 0 denotes a
+collator and bit 1 grants protected-overlay access. The control server saves
+the configuration in `storage.dir/validator/registry-voting-config.json`.
 
 ### `custom_overlays`
 
@@ -554,6 +585,7 @@ List of private overlay definitions. Empty by default. Each overlay has:
 | `nodes` | Fixed overlay members. The local ADNL id must be present here to join the overlay. |
 | `sender_shards` | Optional shard filter for block and external-message sending. Empty means all shards. |
 | `skip_public_msg_send` | When `true`, skips public-overlay external message broadcasting after the message is sent through this custom overlay. |
+| `send_queries` | Enables outgoing queries to members that advertise `accept_queries`. Overlay traffic uses QUIC. |
 
 Each `nodes` entry has:
 
@@ -563,6 +595,7 @@ Each `nodes` entry has:
 | `msg_sender` | Allows this node to send external-message broadcasts. |
 | `msg_sender_priority` | Message sender priority preserved from the overlay config. |
 | `block_sender` | Allows this node to send block broadcasts. |
+| `accept_queries` | Allows this member to serve block and archive queries on this custom overlay. |
 
 ### `disable_state_serialization`
 

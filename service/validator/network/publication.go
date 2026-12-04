@@ -6,13 +6,14 @@ import (
 	"github.com/xssnick/gton/service/p2p"
 	"github.com/xssnick/gton/service/validator"
 	"github.com/xssnick/gton/service/validator/collator"
+	"github.com/xssnick/tonutils-go/adnl/overlay"
 )
 
 type blockBroadcastPublisher interface {
 	TryPublishAccepted(p2p.AcceptedBlockPublication) bool
 	TryRelayCandidate(p2p.BlockCandidatePublication) bool
 	TryCacheCandidate(p2p.TrustedBlockCandidate) bool
-	RegisterPlumtreeProducer() io.Closer
+	RegisterPlumtreeSigner(overlay.BroadcastSigner) io.Closer
 }
 
 // PublishAcceptedBlock transfers an immutable accepted block to the node-owned
@@ -27,56 +28,21 @@ func (m *Manager) PublishAcceptedBlock(publication validator.AcceptedBlockPublic
 			Msg("dropping block publication without an active validator session")
 		return
 	}
-	current := session.currentSpec()
-	if current.kind == sessionKindObserver || current.role == collator.OverlayRoleObserver {
-		// Observer-only sessions validate and accept finalized blocks so the
-		// standalone collator can follow consensus, and a persistent observer
-		// accepts them inside a validator-owned session the same way; neither
-		// has a validator signer. Public acceptance publication is therefore not
-		// a degraded path for these roles; the validators which signed the block
-		// own that publication.
-		m.log.Debug().
-			Hex("session_id", publication.SessionID[:]).
-			Str("publication", "accepted").
-			Msg("skipping block publication for an observer session")
+	spec := session.currentSpec()
+	if spec.role == collator.OverlayRoleObserver || (spec.kind == sessionKindObserver && spec.role != collator.OverlayRoleCollator) {
 		return
 	}
-	spec, err := session.contribution(sessionKindValidator)
-	if err != nil || spec.signer == nil {
-		m.log.Warn().
-			Err(err).
-			Hex("session_id", publication.SessionID[:]).
-			Str("publication", "accepted").
-			Msg("dropping block publication without a signed validator contribution")
-		return
-	}
-
-	blockMode := p2p.BlockBroadcastModeCustom
-	var finalityMode p2p.BlockBroadcastMode
-	plumtree := spec.protocolVersion >= 2
-	if publication.Public {
-		blockMode |= p2p.BlockBroadcastModePublic
-		if !plumtree {
-			blockMode |= p2p.BlockBroadcastModeFastSync
-		}
-	}
-	if plumtree {
-		finalityMode = p2p.BlockBroadcastModePublic |
-			p2p.BlockBroadcastModeFastSync |
-			p2p.BlockBroadcastModeCustom
-	}
-	var certificateSigner = spec.signer
-	if !plumtree {
-		certificateSigner = nil
+	mode := p2p.BlockBroadcastModeCustom
+	if spec.kind == sessionKindValidator && spec.signer != nil {
+		mode |= p2p.BlockBroadcastModeFastSync
 	}
 
 	if m.broadcasts.TryPublishAccepted(p2p.AcceptedBlockPublication{
 		Block:             publication.Block,
 		Signatures:        publication.Signatures,
-		BlockMode:         blockMode,
-		FinalityMode:      finalityMode,
-		Plumtree:          plumtree,
-		CertificateSigner: certificateSigner,
+		FinalityMode:      mode,
+		Plumtree:          true,
+		CertificateSigner: spec.signer,
 	}) {
 		return
 	}
@@ -84,25 +50,15 @@ func (m *Manager) PublishAcceptedBlock(publication validator.AcceptedBlockPublic
 	m.log.Warn().Str("publication", "accepted").Msg("dropping block publication because the queue is unavailable")
 }
 
-func (m *Manager) publishCandidate(spec sessionSpec, artifact validator.CandidateArtifact) {
-	if artifact.Candidate.Empty {
+func (e *sessionEndpoint) RelayCertifiedCandidate(artifact validator.CandidateArtifact) {
+	if !e.active() || artifact.Candidate.Empty {
 		return
 	}
-	if spec.workchain == -1 && spec.protocolVersion < 2 {
-		return
-	}
-
+	spec := e.hub.currentSpec()
+	m := e.hub.manager
 	mode := p2p.BlockBroadcastModeCustom
-	plumtree := spec.protocolVersion >= 2
-	if plumtree && spec.signer != nil {
-		mode |= p2p.BlockBroadcastModePublic | p2p.BlockBroadcastModeFastSync
-	}
-	if !plumtree {
+	if spec.kind == sessionKindValidator && spec.signer != nil {
 		mode |= p2p.BlockBroadcastModeFastSync
-	}
-	var certificateSigner = spec.signer
-	if !plumtree {
-		certificateSigner = nil
 	}
 	if m.broadcasts.TryRelayCandidate(p2p.BlockCandidatePublication{
 		Block:             artifact.Candidate.Block,
@@ -110,8 +66,8 @@ func (m *Manager) publishCandidate(spec sessionSpec, artifact validator.Candidat
 		CatchainSeqno:     spec.catchainSeqno,
 		ValidatorSetHash:  spec.validatorSetHash,
 		Mode:              mode,
-		Plumtree:          plumtree,
-		CertificateSigner: certificateSigner,
+		Plumtree:          true,
+		CertificateSigner: spec.signer,
 	}) {
 		return
 	}
@@ -132,10 +88,7 @@ func (m *Manager) cacheCandidate(spec sessionSpec, artifact validator.CandidateA
 	if prepared != nil {
 		trusted, err = p2p.NewTrustedBlockCandidate(prepared)
 	} else {
-		// Custom SessionReceiver implementations cannot manufacture the private
-		// codec capsule. Preserve their Protocol-1 route with the old fully
-		// verified worker path; only the built-in decoder takes the prepared fast
-		// path.
+		// Candidates without a prepared block still receive full validation in the cache worker.
 		trusted, err = p2p.NewTrustedRawBlockCandidate(
 			artifact.Candidate.Block,
 			artifact.BlockBOC,

@@ -69,8 +69,8 @@ func newFastSyncTestMembership(
 	permanentFlags uint32,
 ) *fastsync.Membership {
 	return fastsync.NewMembership(
-		roster.rootPublicKeyIDsRef(),
 		roster.adnlIDsRef(),
+		nil,
 		permanentFlags,
 	)
 }
@@ -125,9 +125,7 @@ func peerRuntimeTestRootRuntime(
 		issuerKey,
 		overlayID,
 		0,
-		overlay.EmptyMemberCertificate{},
 		membership,
-		now,
 	)
 	if err != nil {
 		t.Fatalf("create root runtime: %v", err)

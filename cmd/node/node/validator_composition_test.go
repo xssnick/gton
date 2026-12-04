@@ -251,7 +251,7 @@ func TestSelectSessionProduction(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			selection := selectSessionProduction(test.config)
+			selection := selectSessionProduction(test.config, nil)
 			if selection.mode != test.expected || selection.collatorID != test.collatorID {
 				t.Fatalf(
 					"selection = mode %d collator %x, want mode %d collator %x",
@@ -286,6 +286,7 @@ func TestPrepareSessionProductionStartsSelectedRemoteWithoutSelfFallback(t *test
 
 			return core.NewRemoteCollator(remoteTransport)
 		},
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -334,6 +335,7 @@ func TestPrepareSessionProductionKeepsSelfWhenRegistryHasNoLocalCollator(t *test
 
 			return nil, errors.New("unexpected remote factory call")
 		},
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -365,6 +367,7 @@ func TestPrepareSessionProductionDoesNotFallbackAfterRemoteFailure(t *testing.T)
 		func([32]byte) (core.Collator, error) {
 			return nil, expectedErr
 		},
+		nil,
 	)
 	if !errors.Is(err, expectedErr) {
 		t.Fatalf("prepare error = %v, want %v", err, expectedErr)
@@ -614,4 +617,20 @@ func compositionValidatorKeys(t *testing.T, fill byte) *keyring.Keyring {
 	}
 
 	return keys
+}
+
+func TestOperatorSelectsOnlyRegisteredGlobalCollators(t *testing.T) {
+	first, second := [32]byte{10}, [32]byte{11}
+	config := validator.SessionConfig{Shard: groups.ShardID{Workchain: 0, Shard: -1 << 63}, AllCollators: [][32]byte{second}}
+	config.Identity.Validator = &validator.ValidatorIdentity{}
+	if got := selectSessionProduction(config, nil); got.mode != core.ProductionModeSelf {
+		t.Fatalf("unsolicited delegation: %+v", got)
+	}
+	if got := selectSessionProduction(config, [][32]byte{first, second}); got.mode != core.ProductionModeDelegated || got.collatorID != second {
+		t.Fatalf("global collator selection: %+v", got)
+	}
+	config.Shard.Workchain = -1
+	if got := selectSessionProduction(config, [][32]byte{second}); got.mode != core.ProductionModeSelf {
+		t.Fatalf("masterchain delegation: %+v", got)
+	}
 }

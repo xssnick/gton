@@ -13,7 +13,7 @@ var (
 )
 
 // plumtreeMemoryBudget bounds retained Plumtree state across every overlay
-// owned by one node. Project-owned state and wire bytes are exact; RaptorQ
+// owned by one node. Wire bytes are exact. Wide fanout routing tables and RaptorQ
 // storage uses a conservative working-set estimate because the library does
 // not expose its private slice capacities, caches, or pooled solver arenas.
 type plumtreeMemoryBudget struct {
@@ -38,6 +38,13 @@ const (
 		plumtreeActiveStateBudgetFactor
 	plumtreeMaxActiveBytes = uint64(overlay.DefaultFECBroadcastMaxActiveBytes)
 )
+
+// At high fanout the two retained peer lists can exceed the FEC payload itself.
+// Reserve room for both, including the slack from append growth, before
+// admitting the part. Regular overlays keep their small fixed fanout.
+func (e *plumtreeEngine) retainedPartBytes(wire []byte) uint64 {
+	return uint64(len(wire)) + uint64(e.rebroadcastFanout)*(4*PeerIDSize)
+}
 
 func (b *plumtreeMemoryBudget) reserve(states uint64, bytes uint64) bool {
 	b.mu.Lock()

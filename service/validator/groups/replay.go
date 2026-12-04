@@ -146,9 +146,9 @@ func (t *Tracker) replay(
 		return nil, err
 	}
 
-	var initialCollators []CollatorRegistryEntry
+	var initialCollators Collators
 	if previousRotation != nil {
-		initialCollators, err = ResolveCollatorsByValidator(previousRotation.Input)
+		initialCollators, err = ResolveCollators(previousRotation.Input)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"resolve collator registry at previous rotation %s: %w",
@@ -158,10 +158,7 @@ func (t *Tracker) replay(
 		}
 	}
 
-	temporary, err := t.newReplayTracker(effectiveHead.SeqNo, initialCollators)
-	if err != nil {
-		return nil, err
-	}
+	temporary := t.newReplayTracker(effectiveHead.SeqNo, initialCollators)
 
 	var final ApplyResult
 	for index := rotationIndex; index >= 0; index-- {
@@ -190,20 +187,15 @@ func (t *Tracker) replay(
 
 func (t *Tracker) newReplayTracker(
 	headSeqno uint32,
-	initialCollators []CollatorRegistryEntry,
-) (*Tracker, error) {
-	initial, err := normalizeCollatorRegistry(initialCollators)
-	if err != nil {
-		return nil, fmt.Errorf("initial collator registry: %w", err)
-	}
-
+	initialCollators Collators,
+) *Tracker {
 	return &Tracker{
 		maximalVerticalSeqno: t.maximalVerticalSeqno,
 		startGroupsFromSeqno: max(t.startGroupsFromSeqno, headSeqno),
 		unsafeRotations:      t.unsafeRotations,
-		initialCollators:     initial,
+		initialCollators:     initialCollators,
 		changed:              make(chan struct{}),
-	}, nil
+	}
 }
 
 func collectReplayRecords(

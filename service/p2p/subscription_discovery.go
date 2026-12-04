@@ -362,8 +362,9 @@ func (s *overlaySubscription) seedFromFixedNodes(ctx context.Context) {
 		return
 	}
 
-	candidates := make([]PeerID, 0, len(s.spec.FixedNodes))
-	for _, id := range s.spec.FixedNodes {
+	nodes := s.fixedNodeIDs()
+	candidates := make([]PeerID, 0, len(nodes))
+	for _, id := range nodes {
 		if id == s.node.localID {
 			continue
 		}
@@ -442,7 +443,7 @@ func (s *overlaySubscription) hasMissingFixedQUICRoute() bool {
 	s.mx.Lock()
 	defer s.mx.Unlock()
 
-	for _, id := range s.spec.FixedNodes {
+	for _, id := range s.fixedNodeIDs() {
 		peer := s.peers[id]
 		if peer != nil && peer.route.QUICAddress() == "" {
 			return true

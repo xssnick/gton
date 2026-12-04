@@ -170,14 +170,11 @@ func decodeBlockCandidateBroadcast(msg any) (*DownloadedBlock, error) {
 		}
 		return downloaded, err
 	case tonnodeapi.NewBlockCandidateBroadcastCompressedV2:
-		roots, blockBOC, err := cell.DecompressBOCSerialized(data.Compressed, maxDecompressedBlockSize, nil, compressedBlockRootSerializeOptions)
+		root, blockBOC, err := decompressNetworkBlock(data.Compressed)
 		if err != nil {
 			return nil, fmt.Errorf("decompress tonNode.newBlockCandidateBroadcastCompressedV2: %w", err)
 		}
-		if len(roots) != 1 {
-			return nil, fmt.Errorf("expected 1 root in tonNode.newBlockCandidateBroadcastCompressedV2, got %d", len(roots))
-		}
-		return newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressedV2", data.ID, blockBOC, roots[0])
+		return newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressedV2", data.ID, blockBOC, root)
 	default:
 		return nil, fmt.Errorf("unexpected block candidate broadcast %T", msg)
 	}
@@ -191,9 +188,14 @@ func decodeRawBlockCandidateBroadcast(kind string, id ton.BlockIDExt, data []byt
 	return newVerifiedBlockCandidateBroadcast(kind, id, data, root)
 }
 
+const maxBroadcastBlockBytes = 4 << 20 // FullNode::max_block_size
+
 func newVerifiedBlockCandidateBroadcast(kind string, id ton.BlockIDExt, data []byte, root *cell.Cell) (*DownloadedBlock, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("%s block is empty", kind)
+	}
+	if len(data) > maxBroadcastBlockBytes {
+		return nil, fmt.Errorf("%s block exceeds %d bytes", kind, maxBroadcastBlockBytes)
 	}
 
 	effectiveRoot, err := effectiveDownloadedBlockRoot(id, false, root)

@@ -45,14 +45,11 @@ func TestFastSyncSubscriptionForBlockRejectsZeroMasterchainShard(t *testing.T) {
 	}
 }
 
-func TestFastSyncFanoutTargetRejectsZeroShard(t *testing.T) {
+func TestFastSyncSubscriptionForBlockRejectsZeroShard(t *testing.T) {
 	node := &Node{fastSyncSubscriptions: map[FastSyncShard]*overlaySubscription{}}
 	block := ton.BlockIDExt{Workchain: 0}
 
-	_, err := node.fastSyncFanoutTarget(acceptedBroadcast{
-		block:       &block,
-		rebroadcast: &rebroadcastRequest{kind: "tonNode.newBlockBroadcast"},
-	})
+	_, err := node.fastSyncSubscriptionForBlock(block)
 	if !errors.Is(err, shard.ErrInvalidID) {
 		t.Fatalf("error = %v, want ErrInvalidID", err)
 	}
@@ -73,19 +70,15 @@ func BenchmarkReadyFastSyncQuerySubscription(b *testing.B) {
 	}
 }
 
-func BenchmarkFastSyncFanoutTarget(b *testing.B) {
+func BenchmarkFastSyncSubscriptionForBlock(b *testing.B) {
 	node := &Node{fastSyncSubscriptions: map[FastSyncShard]*overlaySubscription{}}
 	block := ton.BlockIDExt{Workchain: 0, Shard: topShard}
-	accepted := acceptedBroadcast{
-		block:       &block,
-		rebroadcast: &rebroadcastRequest{kind: "tonNode.newBlockBroadcast"},
-	}
 
 	var selected *overlaySubscription
 	var err error
 	b.ReportAllocs()
 	for b.Loop() {
-		selected, err = node.fastSyncFanoutTarget(accepted)
+		selected, err = node.fastSyncSubscriptionForBlock(block)
 	}
 	if err != nil || selected != nil {
 		b.Fatalf("selected = %p, error = %v, want empty result", selected, err)

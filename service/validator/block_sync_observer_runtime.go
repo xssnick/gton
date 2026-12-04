@@ -321,6 +321,12 @@ func (r *blockSyncObserverRuntime) Retire() error {
 
 func (*blockSyncObserverRuntime) ReceiveConsensusMessage(simplex.PeerID, int, []byte) {}
 
+func (r *blockSyncObserverRuntime) BadSignatureBanDuration() time.Duration {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	return r.params.BadSignatureBanDuration
+}
+
 func (r *blockSyncObserverRuntime) PrecheckCandidateBroadcast(
 	slot uint32,
 	broadcastID [32]byte,

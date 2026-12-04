@@ -137,7 +137,10 @@ func (n *Node) start(ctx context.Context) (bool, error) {
 	}
 
 	n.gateway.SetConnectionHandler(n.handleInboundPeer)
+	n.quicGateway.SetReceiveClassifier(n.quicReceiveClass)
+	n.quicGateway.SetPeerMTU(n.peerQUICMTU)
 	n.quicGateway.SetConnectionHandler(n.handleInboundQUICPeer)
+	n.quicGateway.SetInboundHandshakeHandler(n.handleInboundQUICHandshake)
 	if err = n.startGateway(); err != nil {
 		if n.quicServeDone != nil {
 			_ = n.closeQUICGateway()
@@ -178,6 +181,16 @@ func (n *Node) start(ctx context.Context) (bool, error) {
 	n.runAsync(func() {
 		n.runQUICIdleSweepLoop(runCtx)
 	})
+	if n.primaryNetwork == nil {
+		n.runAsync(func() {
+			n.runPlumtreeStatsExchange(runCtx)
+		})
+	}
+	if n.plumtreeStatsDumps != nil {
+		n.runAsync(func() {
+			n.runPlumtreeStatsWriter(runCtx)
+		})
+	}
 	n.startQUICMonitor(runCtx)
 	if n.isPublicServer() {
 		n.runAsync(func() {

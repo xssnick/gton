@@ -33,6 +33,9 @@ func (s *overlaySubscription) connectOverlayNode(ctx context.Context, node overl
 	if !s.isActive() {
 		return false, errors.New("shard is inactive")
 	}
+	if s.spec.isPublicShard() {
+		node.Certificate = overlay.EmptyMemberCertificate{}
+	}
 	identity, err := s.overlayNodeIdentity(node)
 	if err != nil {
 		return false, err
@@ -123,14 +126,7 @@ func (s *overlaySubscription) resolvePeerEndpoint(ctx context.Context, id PeerID
 		return peerEndpoint{}, fmt.Errorf("overlay node has no addresses")
 	}
 
-	endpoint, err := peerEndpointFromAddresses(addrList.Addresses)
-	if err != nil {
-		return peerEndpoint{}, err
-	}
-	if quicAddr, quicErr := peerQUICRouteFromAddresses(addrList.Addresses); quicErr == nil {
-		endpoint.quicAddr = quicAddr
-	}
-	return endpoint, nil
+	return peerEndpointFromAddresses(addrList.Addresses)
 }
 
 func (s *overlaySubscription) connectFixedNode(ctx context.Context, nodeID PeerID) (bool, error) {
@@ -154,19 +150,16 @@ func (s *overlaySubscription) connectFixedNode(ctx context.Context, nodeID PeerI
 	if err != nil {
 		return false, err
 	}
-	quicAddr, quicErr := peerQUICRouteFromAddresses(addrList.Addresses)
-	if quicErr != nil {
-		if s.spec.UseQUIC {
-			return false, quicErr
-		}
-	} else {
-		endpoint.quicAddr = quicAddr
+	if s.spec.UseQUIC && endpoint.quicAddr == "" {
+		return false, errQUICRouteMissing
 	}
 	pooled, releaseEndpoint, err := s.node.acquirePeerEndpoint(nodeID, endpoint, pub)
 	if err != nil {
 		return false, fmt.Errorf("connect fixed node endpoint: %w", err)
 	}
-	reinitFreshFixedTransport(pooled)
+	if !s.spec.UseQUIC {
+		reinitFreshFixedTransport(pooled)
+	}
 	attached := s.attachPooledPeer(pooled, nil)
 	s.node.attachPrivateOverlayPeer(pooled)
 	releaseEndpoint()
@@ -209,12 +202,12 @@ func firstADNLEndpoint(addresses []adnladdr.Address) (string, error) {
 }
 
 func peerEndpointFromAddresses(addresses []adnladdr.Address) (peerEndpoint, error) {
-	adnlAddr, err := firstADNLEndpoint(addresses)
-	if err != nil {
-		return peerEndpoint{}, err
+	udp, udpErr := firstADNLEndpoint(addresses)
+	quic, quicErr := peerQUICRouteFromAddresses(addresses)
+	if udpErr != nil && quicErr != nil {
+		return peerEndpoint{}, errors.Join(udpErr, quicErr)
 	}
-
-	return peerEndpoint{adnlAddr: adnlAddr}, nil
+	return peerEndpoint{adnlAddr: udp, quicAddr: quic}, nil
 }
 
 func peerQUICRouteFromAddresses(addresses []adnladdr.Address) (string, error) {
@@ -270,6 +263,12 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 		return false
 	}
 
+	if s.spec.isPublicShard() && announced != nil {
+		node := *announced
+		node.Certificate = overlay.EmptyMemberCertificate{}
+		announced = &node
+	}
+
 	s.mx.Lock()
 	if s.removed {
 		s.mx.Unlock()
@@ -315,7 +314,7 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 		// detached query path.
 		s.markDirectoryLiveLocked(evictID, false)
 	}
-	if s.spec.peersStartPending() {
+	if s.spec.peersStartPending() || (s.fastSync != nil && !fixedMember) {
 		state.markPending()
 	}
 	state.initRebroadcastQueues()
@@ -350,10 +349,14 @@ func (s *overlaySubscription) newOverlayPeer(pooled *pooledPeer, announced *over
 		return nil, err
 	}
 
+	addr := pooled.addr
+	if addr == "" {
+		addr = pooled.route.QUICAddress()
+	}
 	peer := &overlayPeer{
 		node:         s.node,
 		id:           pooled.id,
-		addr:         pooled.addr,
+		addr:         addr,
 		route:        pooled.route,
 		pub:          pooled.pub,
 		overlayID:    s.spec.ShortID,

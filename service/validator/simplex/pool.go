@@ -260,12 +260,15 @@ func (e *Engine) conflictingCandidateAndCert(c *Candidate, cert *Certificate) *M
 	return m
 }
 
-func (e *Engine) registerParentWait(c *Candidate) {
+func (e *Engine) registerParentWait(c *Candidate, slot *voterSlot) {
 	if done, out := e.evaluateParentWait(c); done {
 		e.enqueue(func() { e.onParentWaitDone(c, out) })
 		return
 	}
 	e.parentWaits = append(e.parentWaits, c)
+	if e.voter.validateAfterLocalParent {
+		e.tryEarlyValidation(c, slot)
+	}
 }
 
 func (e *Engine) resolveParentWaits() {

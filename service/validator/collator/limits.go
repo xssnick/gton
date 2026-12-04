@@ -489,6 +489,7 @@ func merkleUpdateSourceShape(update *cell.Cell) (proofSeenHashSet, error) {
 	}
 	stack := []*cell.Cell{root}
 	var shape proofSeenHashSet
+	var shifted proofSeenHashSet
 	for len(stack) > 0 {
 		last := len(stack) - 1
 		current := stack[last]
@@ -496,8 +497,17 @@ func merkleUpdateSourceShape(update *cell.Cell) (proofSeenHashSet, error) {
 		if current.GetType() == cell.PrunedCellType || current.RefsNum() == 0 {
 			continue
 		}
-		if shape.observe(current.HashKeyAt(0), proofSeenLoaded, 0) != 0 {
-			continue
+		if current.Level() == 0 {
+			if shape.observe(current.HashKeyAt(0), proofSeenLoaded, 0)&proofSeenLoaded != 0 {
+				continue
+			}
+		} else {
+			// Two proofs of the same predecessor cell can reveal different children.
+			// Select the predecessor hash, but walk each distinct proof body once.
+			if shifted.observe(current.HashKey(), proofSeenLoaded, 0) != 0 {
+				continue
+			}
+			shape.observe(current.HashKeyAt(0), proofSeenSelected, 0)
 		}
 		for i := 0; i < int(current.RefsNum()); i++ {
 			ref, refErr := current.PeekRef(i)
@@ -1014,12 +1024,13 @@ type blockLimitStatus struct {
 	// the block already counts as full for every admission class under hard.
 	// It is the one axis the reference does not have, and it exists for the
 	// first slot of a leader window: see firstSlotTransactions.
-	maxTransactions   uint64
-	extraOutMsgs      uint64
-	publicLibraryDiff uint64
-	gas               uint64
-	endLT             uint64
-	collatedData      uint64
+	pendingDescriptors uint64
+	maxTransactions    uint64
+	extraOutMsgs       uint64
+	publicLibraryDiff  uint64
+	gas                uint64
+	endLT              uint64
+	collatedData       uint64
 
 	// admissionEstimate is estimatedBytes() as it stood when admission ended,
 	// before the finished-state proof widened it. A rebuild narrows the same
@@ -1059,7 +1070,7 @@ func (s *blockLimitStatus) estimatedBytes() uint64 {
 	stat := s.storage.TotalStat()
 	return uint64(2000) + stat.Bits/8 + stat.Cells*12 + stat.InternalRefs*3 +
 		stat.ExternalRefs*40 + s.accountPathBytes + s.transactions*200 +
-		s.extraOutMsgs*300 + s.publicLibraryDiff*700
+		s.extraOutMsgs*300 + s.publicLibraryDiff*700 + s.pendingDescriptors*160
 }
 
 // rebuildEstimate is the estimate a size-limit rebuild must do its arithmetic

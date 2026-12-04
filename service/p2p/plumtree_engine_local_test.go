@@ -397,7 +397,7 @@ func TestPlumtreeLocalOriginRejectsInvalidBoundaries(t *testing.T) {
 		[]byte{0x13},
 		ed25519.SeedSize,
 	))
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		t.Fatalf("create local envelope: %v", err)
 	}
@@ -413,7 +413,7 @@ func TestPlumtreeLocalOriginRejectsInvalidBoundaries(t *testing.T) {
 	if _, err := newPlumtreeLocalOrigin(inconsistent, envelope); err == nil {
 		t.Fatal("inconsistent local private key was accepted")
 	}
-	if _, err := newQUICOverlayEnvelope(overlayID[:31], nil); err == nil {
+	if _, err := newQUICOverlayEnvelope(overlayID[:31]); err == nil {
 		t.Fatal("short local overlay id was accepted")
 	}
 
@@ -484,7 +484,7 @@ func plumtreeLocalTestOrigin(
 		[]byte{seed},
 		ed25519.SeedSize,
 	))
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		t.Fatalf("create local Plumtree envelope: %v", err)
 	}
@@ -507,7 +507,7 @@ func plumtreeLocalTestSimpleMessage(
 		t.Fatalf("parse local simple envelope: %v", err)
 	}
 	if !bytes.Equal(header.overlay, overlayID) ||
-		header.certificateKind != quicMembershipCertificateOmitted {
+		header.withExtra {
 		t.Fatalf("unexpected local simple envelope: %+v", header)
 	}
 	var message BroadcastPlumtreeSimple
@@ -529,7 +529,7 @@ func plumtreeLocalTestFECMessage(
 		t.Fatalf("parse local FEC envelope: %v", err)
 	}
 	if !bytes.Equal(header.overlay, overlayID) ||
-		header.certificateKind != quicMembershipCertificateOmitted {
+		header.withExtra {
 		t.Fatalf("unexpected local FEC envelope: %+v", header)
 	}
 	var message BroadcastPlumtreeFEC

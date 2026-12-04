@@ -541,7 +541,8 @@ func (p *archivePeerPool) scoutExistingArchivePeer(peer *overlayPeer) {
 
 func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 	endpoint := offer.endpoint
-	if endpoint == "" {
+	routes := peerEndpoint{adnlAddr: endpoint}
+	if endpoint == "" || p.sub.spec.UseQUIC {
 		addressCtx, cancel := context.WithTimeout(p.ctx, archiveDHTAddressTimeout)
 		addrList, _, err := p.sub.node.resolvePeerAddresses(addressCtx, offer.identity.peerID)
 		cancel()
@@ -560,14 +561,18 @@ func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 
 		// A PeerID has one canonical endpoint. Do not spend discovery time trying
 		// alternate addresses for the same transport identity.
-		endpoint, err = firstADNLEndpoint(addrList.Addresses)
-		if err != nil {
+		routes, err = peerEndpointFromAddresses(addrList.Addresses)
+		if err != nil || (p.sub.spec.UseQUIC && routes.quicAddr == "") {
 			p.scout.rememberPeer(offer.identity.peerID)
 			p.scoutStats.transportFailure.Add(1)
 			return
 		}
 	}
 
+	endpoint = routes.adnlAddr
+	if endpoint == "" {
+		endpoint = routes.quicAddr
+	}
 	probes := p.probeSnapshots(4)
 	if p.scout.retry.endpointBlocked(endpoint, time.Now()) {
 		p.scout.rememberPeer(offer.identity.peerID)
@@ -575,7 +580,7 @@ func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 		return
 	}
 
-	pooled, releaseEndpoint, err := p.sub.node.acquireArchivePeerEndpoint(offer.identity.peerID, endpoint, offer.identity.pub)
+	pooled, releaseEndpoint, err := p.sub.node.acquireArchivePeerEndpoint(offer.identity.peerID, routes, offer.identity.pub)
 	if err != nil {
 		if errors.Is(err, errPeerEndpointBusy) {
 			p.scoutStats.busy.Add(1)
@@ -586,7 +591,6 @@ func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 		p.scoutStats.transportFailure.Add(1)
 		return
 	}
-	endpoint = pooled.addr
 	var announced *overlay.NodeV2
 	if offer.hasNode && !offer.valuable {
 		announced = &offer.node
@@ -600,7 +604,6 @@ func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 		releaseEndpoint()
 		return
 	}
-	peer.addr = endpoint
 	admitted := p.scoutConnectedTransientArchivePeer(peer, probes, offer.valuable)
 	if !admitted {
 		closeArchiveOnlyPeer(peer)
@@ -609,6 +612,15 @@ func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 }
 
 func (p *archivePeerPool) scoutConnectedTransientArchivePeer(peer *overlayPeer, probes []archivePeerProbe, forceProbe bool) bool {
+	if p.sub.spec.QueryCapabilities {
+		capabilities, err := peer.probeCapabilities(p.ctx, true)
+		if err != nil || !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, 3, 3) {
+			p.scout.rememberPeer(peer.id)
+			return false
+		}
+		peer.applyCapabilities(capabilities)
+		p.sub.recordDirectoryCompatibility(peer.id, true)
+	}
 	var randomPeers sync.WaitGroup
 	var randomReachable bool
 	randomPeers.Go(func() {
@@ -712,7 +724,7 @@ func (p *archivePeerPool) exchangeTransientRandomPeers(ctx context.Context, peer
 
 	p.scoutStats.transientRandomQueries.Add(1)
 	var res overlay.NodesList
-	if err = peer.overlay.Query(queryCtx, overlay.GetRandomPeers{List: advertised}, &res); err != nil {
+	if err = peer.queryTransport.Query(queryCtx, overlayPeerExchangeMaxAnswer, overlay.GetRandomPeers{List: advertised}, &res); err != nil {
 		p.log.Debug().
 			Err(err).
 			Str("peer", peer.addr).

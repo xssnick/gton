@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -192,13 +191,13 @@ func TestPlumtreeStatsSnapshotBucketsAndForwarding(t *testing.T) {
 	if !send.forward.ready {
 		t.Fatal("local snapshot was not forwarded at send deadline")
 	}
-	if send.forward.count != 2 ||
+	if len(send.forward.to) != 2 ||
 		send.forward.to[0] != simpleFirst ||
 		send.forward.to[1] != simpleSecond {
 		t.Fatalf(
 			"forward targets = %v/%d",
 			send.forward.to,
-			send.forward.count,
+			len(send.forward.to),
 		)
 	}
 	if !bytes.Equal(send.forward.record.Source, localID[:]) {
@@ -358,13 +357,13 @@ func TestPlumtreeStatsHandlePushAndTreeZeroForwarding(t *testing.T) {
 	if !result.accepted || !result.forward.ready {
 		t.Fatalf("valid push result = %+v", result)
 	}
-	if result.forward.count != 2 ||
+	if len(result.forward.to) != 2 ||
 		result.forward.to[0] != next ||
 		result.forward.to[1] != last {
 		t.Fatalf(
 			"tree-zero targets = %v/%d",
 			result.forward.to,
-			result.forward.count,
+			len(result.forward.to),
 		)
 	}
 	if !reflect.DeepEqual(result.forward.record, push.Record) {
@@ -1025,34 +1024,8 @@ func newPlumtreeStatsEagerPeers(peers []PeerID) (plumtreeStatsEagerPeers, error)
 	}
 
 	var result plumtreeStatsEagerPeers
-	result.count = uint8(copy(result.peers[:], peers))
+	result.peers = peers
 	return result, nil
-}
-
-func (s *plumtreeStats) Records() []PlumtreeStatsRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if len(s.epoch.store) == 0 {
-		return nil
-	}
-
-	records := make([]PlumtreeStatsRecord, 0, len(s.epoch.store))
-	for _, record := range s.epoch.store {
-		records = append(records, clonePlumtreeStatsRecord(record))
-	}
-	slices.SortFunc(records, func(left, right PlumtreeStatsRecord) int {
-		return bytes.Compare(left.Source, right.Source)
-	})
-
-	return records
-}
-
-func clonePlumtreeStatsRecord(record PlumtreeStatsRecord) PlumtreeStatsRecord {
-	record.Source = append([]byte(nil), record.Source...)
-	record.EagerSimple = append([]int64(nil), record.EagerSimple...)
-	record.EagerRotating = append([]int64(nil), record.EagerRotating...)
-	return record
 }
 
 func newPlumtreeStatsEagerSnapshot(

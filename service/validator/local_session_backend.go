@@ -150,10 +150,11 @@ type LocalSessionBackend struct {
 	// can wait out, and the property that needs a test — that the alarm is NOT
 	// restarted by an unrelated publication — is invisible without driving the
 	// loop across several wake-ups.
-	waitBackstop     time.Duration
-	validator        *ValidatorIdentity
-	validation       atomic.Pointer[localValidationView]
-	collatorDeferred atomic.Bool
+	waitBackstop         time.Duration
+	validator            *ValidatorIdentity
+	validation           atomic.Pointer[localValidationView]
+	collatorDeferred     atomic.Bool
+	masterFinalizedSeqno atomic.Uint32
 
 	controlMu         sync.Mutex
 	deliveries        map[uint32]*delegationDelivery
@@ -278,6 +279,9 @@ func PrepareLocalSessionBackend(
 		collatorReady:     make(chan struct{}),
 		state:             initial,
 		update:            update,
+	}
+	if initial.FinalizedBlock != nil {
+		backend.masterFinalizedSeqno.Store(initial.FinalizedBlock.SeqNo)
 	}
 	if backend.validator == nil {
 		backend.signalCollatorReady()
@@ -561,6 +565,10 @@ func (b *LocalSessionBackend) UpdateSession(ctx context.Context, state SessionSt
 	if err := mergeLocalSessionFinalized(b.config.Shard, &next, b.update); err != nil {
 		return fmt.Errorf("validator local backend: merge finalized progress: %w", err)
 	}
+	if state.FinalizedBlock != nil {
+		// Only blocks registered in masterchain count toward the broadcast cutoff.
+		b.masterFinalizedSeqno.Store(max(b.masterFinalizedSeqno.Load(), state.FinalizedBlock.SeqNo))
+	}
 	if next.HasFinalizedBlock {
 		finalized := *next.FinalizedBlock.Copy()
 		state.FinalizedBlock = &finalized
@@ -804,16 +812,17 @@ func (b *LocalSessionBackend) ValidateCandidate(
 		collatedRoots = artifact.validationRoots.collated
 	}
 	result, err := b.acquisition.ValidateCandidate(ctx, collator.ValidationRequest{
-		Session:            view.session,
-		Update:             view.update,
-		Previous:           previous,
-		Candidate:          artifact.Candidate,
-		BlockBOC:           artifact.BlockBOC,
-		CollatedData:       artifact.CollatedData,
-		Digested:           artifact.digested,
-		BlockRoot:          blockRoot,
-		CollatedRoots:      collatedRoots,
-		AnnounceTransition: pending.announce,
+		RequireFullCollatedData: b.config.RequireFullCollatedData,
+		Session:                 view.session,
+		Update:                  view.update,
+		Previous:                previous,
+		Candidate:               artifact.Candidate,
+		BlockBOC:                artifact.BlockBOC,
+		CollatedData:            artifact.CollatedData,
+		Digested:                artifact.digested,
+		BlockRoot:               blockRoot,
+		CollatedRoots:           collatedRoots,
+		AnnounceTransition:      pending.announce,
 	})
 	if err != nil {
 		return CandidateValidation{}, classifyLocalCandidateError(err)
@@ -1044,6 +1053,9 @@ func (p *localBlockAcceptance) Submit(ctx context.Context) error {
 	}
 	observeFinalized := b.finalized != nil && !b.collatorDeferred.Load() && !b.collatorUnavailable.Load()
 
+	if uint64(p.prepared.link.block.SeqNo)+8 <= uint64(b.masterFinalizedSeqno.Load()) {
+		p.prepared.published = true
+	}
 	if err := p.prepared.Submit(ctx); err != nil {
 		return err
 	}

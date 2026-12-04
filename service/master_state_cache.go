@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/xssnick/gton/service/p2p"
+	"github.com/xssnick/gton/service/registry"
 	state2 "github.com/xssnick/gton/service/state"
 	"github.com/xssnick/gton/service/storage"
-
+	"github.com/xssnick/tonutils-go/adnl/keys"
+	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
@@ -341,7 +343,29 @@ func (s *SyncCoordinator) reconcileP2PShardOverlays(ctx context.Context, state *
 			Shard:     shards[i].Shard,
 		}
 	}
+	var parsedRegistry *registry.State
+	var masterchainTime uint32
+	if state.Parsed != nil {
+		masterchainTime = state.Parsed.GenUTime
+		parsedRegistry, err = registry.Read(state.Parsed)
+		if err != nil && !errors.Is(err, registry.ErrNotFound) {
+			s.log.Warn().Err(err).Msg("failed to read masterchain validator registry")
+			parsedRegistry = nil
+		}
+	}
+	if err = s.updateProtectedRegistry(parsedRegistry); err != nil {
+		s.log.Warn().Err(err).Msg("failed to load protected overlay membership")
+		s.protectedRegistry = nil
+		s.protectedRegistryHash = cell.Hash{}
+		parsedRegistry = nil
+	}
+	if s.registryWatcher != nil && state.Parsed != nil {
+		s.registryWatcher.Observe(state.Parsed, parsedRegistry)
+	}
 	err = s.node.SetFastSyncOverlays(p2p.FastSyncState{
+		Registry:                   s.protectedRegistry,
+		MasterchainUnixTime:        masterchainTime,
+		PublicWarmupPeriod:         config.fastSync.publicWarmupPeriod,
 		Roster:                     config.fastSync.roster,
 		Shards:                     fastSyncShards,
 		MasterchainPlumtreeEnabled: config.fastSync.plumtreeEnabled(-1),
@@ -353,6 +377,48 @@ func (s *SyncCoordinator) reconcileP2PShardOverlays(ctx context.Context, state *
 			Str("masterchain", storage.FormatBlockRef(state.Block)).
 			Msg("failed to update FastSync overlays")
 	}
+}
+
+// Called under shardOverlayReconcileMu. Votes and address timers can change
+// independently of the node dictionary, so they do not require rebuilding
+// transport state.
+func (s *SyncCoordinator) updateProtectedRegistry(state *registry.State) error {
+	if state == nil || state.Nodes == nil || state.Nodes.IsEmpty() {
+		s.protectedRegistry = nil
+		s.protectedRegistryHash = cell.Hash{}
+		return nil
+	}
+	hash := state.Nodes.AsCell().HashKey()
+	if s.protectedRegistry != nil && hash == s.protectedRegistryHash {
+		return nil
+	}
+
+	view := &p2p.ProtectedOverlayRegistry{
+		Authorized: make(map[p2p.PeerID]struct{}),
+		Addresses:  make(map[p2p.PeerID]p2p.RegistryNode),
+	}
+	err := state.ForEachNode(func(id [32]byte, node tlb.ValidatorRegistryNode) error {
+		if node.Roles&registry.RoleProtectedOverlay != 0 {
+			view.Authorized[id] = struct{}{}
+		}
+		if node.ADNLNode == nil {
+			return nil
+		}
+		peer, err := registry.DecodeADNLNode(id, node.ADNLNode)
+		if err != nil {
+			// An invalid optional address does not revoke the on-chain role.
+			s.log.Warn().Err(err).Hex("adnl_id", id[:]).Msg("skipping invalid registry address")
+			return nil
+		}
+		view.Addresses[id] = p2p.RegistryNode{PublicKey: peer.ID.(keys.PublicKeyED25519).Key, Addresses: peer.AddrList}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.protectedRegistryHash = hash
+	s.protectedRegistry = view
+	return nil
 }
 
 type masterShardOverlayUpdate struct {

@@ -126,7 +126,8 @@ func TestSweepKeepsDialedPathTheRemoteIsSendingOver(t *testing.T) {
 
 	node := newTestNode(t)
 	node.quicGateway.SetConnectionHandler(node.handleInboundQUICPeer)
-	startQUICOutboundTestGateway(t, node.quicGateway)
+	node.quicGateway.SetInboundHandshakeHandler(node.handleInboundQUICHandshake)
+	localAddr := startQUICOutboundTestGateway(t, node.quicGateway)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -160,7 +161,7 @@ func TestSweepKeepsDialedPathTheRemoteIsSendingOver(t *testing.T) {
 		t.Fatal("remote did not register the dialed path")
 	}
 	overlayID := testPeerID("remote-feeds-dialed-path")
-	envelope, err := newQUICOverlayEnvelope(overlayID[:], nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID[:])
 	if err != nil {
 		t.Fatalf("create envelope: %v", err)
 	}
@@ -168,7 +169,12 @@ func TestSweepKeepsDialedPathTheRemoteIsSendingOver(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build the remote's message: %v", err)
 	}
-	if err = remotePath.SendMessage(ctx, payload); err != nil {
+	// A C++ 3.4 dialer grants zero peer-initiated streams. The authenticated
+	// identity records both halves, with each sender opening its own path.
+	if _, err = remote.Dial(ctx, remote.PublicKey(), node.quicGateway.PublicKey(), localAddr); err != nil {
+		t.Fatal(err)
+	}
+	if err = remotePath.SendOutboundMessage(ctx, payload); err != nil {
 		t.Fatalf("remote sends over the path we dialed: %v", err)
 	}
 

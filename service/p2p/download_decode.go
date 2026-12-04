@@ -17,7 +17,7 @@ import (
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
-func (n *Node) decodeDownloadedBlock(ctx context.Context, resp tl.Serializable) (*DownloadedBlock, error) {
+func (n *Node) decodeDownloadedBlock(resp tl.Serializable) (*DownloadedBlock, error) {
 	switch data := resp.(type) {
 	case tonnodeapi.DataFull:
 		downloaded, err := decodeRawDownloadedBlock("tonNode.dataFull", data.ID, data.Proof, data.Block, data.IsLink)
@@ -32,22 +32,9 @@ func (n *Node) decodeDownloadedBlock(ctx context.Context, resp tl.Serializable) 
 		}
 		return decodeCompressedHardforkBlock(data, err)
 	case DataFullCompressedV2:
-		return n.decodeDataFullCompressedV2(ctx, data)
-	default:
-		return decodeDownloadedBlock(resp)
-	}
-}
-
-func decodeDownloadedBlock(resp tl.Serializable) (*DownloadedBlock, error) {
-	switch data := resp.(type) {
-	case tonnodeapi.DataFull:
-		return decodeRawDownloadedBlock("tonNode.dataFull", data.ID, data.Proof, data.Block, data.IsLink)
+		return decodeCompressedBlockV2(data, n.IsHardfork(data.ID))
 	case tonnodeapi.DataFullEmpty:
 		return nil, ErrBlockNotAvailable
-	case DataFullCompressed:
-		return decodeCompressedBlock(data)
-	case DataFullCompressedV2:
-		return nil, fmt.Errorf("tonNode.dataFullCompressedV2 requires state-aware decode")
 	default:
 		return nil, fmt.Errorf("unexpected download response %T", resp)
 	}
@@ -98,94 +85,56 @@ func decodeCompressedHardforkBlock(data DataFullCompressed, cause error) (*Downl
 	return newVerifiedDownloadedHardforkBlock("tonNode.dataFullCompressed", data.ID, proof, block, data.IsLink, roots[0], roots[1], cause)
 }
 
-func (n *Node) decodeDataFullCompressedV2(ctx context.Context, data DataFullCompressedV2) (*DownloadedBlock, error) {
-	proofRoot, err := parseDownloadedBlockProof(data.Proof)
+func decodeCompressedBlockV2(data DataFullCompressedV2, hardfork bool) (*DownloadedBlock, error) {
+	const kind = "tonNode.dataFullCompressedV2"
+	proof, err := parseDownloadedBlockProof(data.Proof)
 	if err != nil {
-		return nil, fmt.Errorf("parse tonNode.dataFullCompressedV2 proof: %w", err)
+		return nil, fmt.Errorf("parse %s proof: %w", kind, err)
+	}
+	root, block, err := decompressNetworkBlock(data.BlockCompressed)
+	if err != nil {
+		return nil, fmt.Errorf("decompress %s: %w", kind, err)
 	}
 
-	needState, err := cell.NeedStateForDecompression(data.BlockCompressed)
-	if err != nil {
-		return nil, fmt.Errorf("check tonNode.dataFullCompressedV2 compression: %w", err)
-	}
-	if !needState {
-		downloaded, err := decodeCompressedBlockV2WithProofRoot(data, nil, proofRoot)
-		if err == nil || !n.IsHardfork(data.ID) {
-			return downloaded, err
-		}
-		return decodeCompressedBlockV2WithProofRootForHardfork(data, nil, proofRoot, err)
-	}
-
-	state, err := n.stateForCompressedBlockDecompression(ctx, data.ID, proofRoot)
-	if err != nil {
-		if errors.Is(err, tnstore.ErrNotFound) {
-			return nil, fmt.Errorf("%w: %v", ErrCompressedBlockStateNotReady, err)
-		}
-		return nil, err
-	}
-	downloaded, err := decodeCompressedBlockV2WithProofRoot(data, state, proofRoot)
-	if err == nil || !n.IsHardfork(data.ID) {
+	downloaded, err := newVerifiedDownloadedBlockWithProofShape(kind, data.ID, data.Proof, block, data.IsLink, proof, root, false)
+	if err == nil || !hardfork {
 		return downloaded, err
 	}
-	return decodeCompressedBlockV2WithProofRootForHardfork(data, state, proofRoot, err)
+	return newVerifiedDownloadedHardforkBlock(kind, data.ID, data.Proof, block, data.IsLink, proof, root, err)
 }
 
-func decodeCompressedBlockV2WithProofRoot(data DataFullCompressedV2, state *cell.Cell, proofRoot *cell.Cell) (*DownloadedBlock, error) {
-	needState, err := cell.NeedStateForDecompression(data.BlockCompressed)
-	if err != nil {
-		return nil, fmt.Errorf("check tonNode.dataFullCompressedV2 compression: %w", err)
-	}
-	if needState && state == nil {
-		return nil, ErrCompressedBlockStateNotReady
+func decompressNetworkBlock(data []byte) (*cell.Cell, []byte, error) {
+	if len(data) > 0 && cell.CompressionAlgorithm(data[0]) == cell.CompressionImprovedStructureLZ4WithState {
+		return nil, nil, errors.New("state-backed compression is unsupported for network blocks")
 	}
 
-	roots, block, err := cell.DecompressBOCSerialized(data.BlockCompressed, maxDecompressedBlockSize, state, compressedBlockRootSerializeOptions)
+	roots, boc, err := cell.DecompressBOCSerialized(data, maxDecompressedBlockSize, nil, compressedBlockRootSerializeOptions)
 	if err != nil {
-		return nil, fmt.Errorf("decompress tonNode.dataFullCompressedV2: %w", err)
+		return nil, nil, err
 	}
 	if len(roots) != 1 {
-		return nil, fmt.Errorf("expected 1 root in tonNode.dataFullCompressedV2, got %d", len(roots))
+		return nil, nil, fmt.Errorf("expected one block root, got %d", len(roots))
 	}
-
-	return newVerifiedDownloadedBlockWithProofShape(
-		"tonNode.dataFullCompressedV2",
-		data.ID,
-		data.Proof,
-		block,
-		data.IsLink,
-		proofRoot,
-		roots[0],
-		false,
-	)
+	return roots[0], boc, nil
 }
 
-func decodeCompressedBlockV2WithProofRootForHardfork(data DataFullCompressedV2, state *cell.Cell, proofRoot *cell.Cell, cause error) (*DownloadedBlock, error) {
-	needState, err := cell.NeedStateForDecompression(data.BlockCompressed)
-	if err != nil {
-		return nil, cause
+func validateDownloadedNextLink(previous *tnstore.BlockMeta, id ton.BlockIDExt, parents []ton.BlockIDExt) error {
+	if !containsBlockID(parents, previous.ID) {
+		return errors.New("next block has a different predecessor")
 	}
-	if needState && state == nil {
-		return nil, cause
+	if len(previous.NextRefs) > 0 && !containsBlockID(previous.NextRefs, id) {
+		return errors.New("next block differs from the recorded successor")
 	}
-
-	roots, block, err := cell.DecompressBOCSerialized(data.BlockCompressed, maxDecompressedBlockSize, state, compressedBlockRootSerializeOptions)
-	if err != nil || len(roots) != 1 {
-		return nil, cause
-	}
-
-	return newVerifiedDownloadedHardforkBlock("tonNode.dataFullCompressedV2", data.ID, data.Proof, block, data.IsLink, proofRoot, roots[0], cause)
+	return nil
 }
 
-func (n *Node) stateForCompressedBlockDecompression(ctx context.Context, block ton.BlockIDExt, proofRoot *cell.Cell) (*cell.Cell, error) {
-	if n.stateArtifacts == nil {
-		return nil, fmt.Errorf("state storage is not configured")
+func containsBlockID(ids []ton.BlockIDExt, want ton.BlockIDExt) bool {
+	for i := range ids {
+		if ids[i].Equals(&want) {
+			return true
+		}
 	}
-
-	prev, err := compressedBlockPreviousState(block, proofRoot)
-	if err != nil {
-		return nil, err
-	}
-	return n.stateForCompressedBlockDecompressionPrev(ctx, prev)
+	return false
 }
 
 func compressedBlockPreviousState(block ton.BlockIDExt, proofRoot *cell.Cell) (ton.BlockIDExt, error) {

@@ -14,6 +14,7 @@ import (
 	"github.com/rs/zerolog"
 	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
+	adnlquic "github.com/xssnick/tonutils-go/adnl/quic"
 )
 
 type failingPlumtreeRouteDHT struct {
@@ -24,12 +25,14 @@ type failingPlumtreeRouteDHT struct {
 
 var plumtreeWireBatchBenchmarkSink plumtreeWireBatch
 
+var errPlumtreeRouteUnavailable = errors.New("route unavailable")
+
 func (d *failingPlumtreeRouteDHT) FindAddresses(
 	context.Context,
 	[]byte,
 ) (*adnladdr.List, ed25519.PublicKey, error) {
 	d.calls.Add(1)
-	return nil, nil, errors.New("route unavailable")
+	return nil, nil, errPlumtreeRouteUnavailable
 }
 
 func TestPlumtreeOutboundQueuePreservesPerPeerOrder(t *testing.T) {
@@ -240,7 +243,7 @@ func BenchmarkPlumtreeOutboundQueueRoundTrip(b *testing.B) {
 	}
 }
 
-func TestPlumtreeOutboundSendDefersFailedRosterRoute(t *testing.T) {
+func TestPlumtreeOutboundSendUsesCachedDiscoveryFailure(t *testing.T) {
 	dht := &failingPlumtreeRouteDHT{}
 	node := newTestNode(t)
 	node.dht = dht
@@ -279,24 +282,18 @@ func TestPlumtreeOutboundSendDefersFailedRosterRoute(t *testing.T) {
 	if got := dht.calls.Load(); got != 1 {
 		t.Fatalf("DHT lookups during retry delay = %d, want 1", got)
 	}
-	if route.QUICReady(time.Now()) {
-		t.Fatal("failed QUIC route remained eligible for Plumtree fanout")
+	if !route.QUICReady(time.Now()) || route.QUICDialFailing() {
+		t.Fatal("a DHT failure armed the handshake gate")
 	}
-
-	deadline := time.Now().Add(time.Second)
-	for !route.QUICDialPermitted(time.Now()) {
-		if time.Now().After(deadline) {
-			t.Fatal("QUIC retry delay did not expire")
-		}
-		time.Sleep(time.Millisecond)
+	if err := firstPeer.quicPath().cachedDiscoveryError(time.Now()); !errors.Is(err, errPlumtreeRouteUnavailable) {
+		t.Fatalf("cached discovery error = %v", err)
 	}
-	secondRuntime.sendOutboundBatch(context.Background(), peerID, wires)
-	if got := dht.calls.Load(); got != 1 {
-		t.Fatalf("DHT lookups after retry delay = %d, want cached failure", got)
+	if err := firstPeer.quicPath().cachedDiscoveryError(time.Now().Add(peerAddressErrorCacheTTL)); err != nil {
+		t.Fatalf("expired discovery error = %v", err)
 	}
 }
 
-func TestPlumtreeFailedAuthenticatedPathSharesCooldown(t *testing.T) {
+func TestPlumtreeAuthenticatedPathSharesDiscoveryError(t *testing.T) {
 	dht := &failingPlumtreeRouteDHT{}
 	node := newTestNode(t)
 	node.dht = dht
@@ -336,16 +333,35 @@ func TestPlumtreeFailedAuthenticatedPathSharesCooldown(t *testing.T) {
 	ready.Wait()
 	close(start)
 	for range attempts {
-		if err = <-results; err == nil {
-			t.Fatal("authenticated QUIC dial unexpectedly succeeded")
+		if err = <-results; !errors.Is(err, errPlumtreeRouteUnavailable) {
+			t.Fatalf("authenticated QUIC discovery error = %v", err)
 		}
 	}
 
-	if _, err = path.dialGated(context.Background()); !errors.Is(err, errQUICDialDeferred) {
-		t.Fatalf("authenticated QUIC retry error = %v, want deferred", err)
+	if _, err = path.dialGated(context.Background()); !errors.Is(err, errPlumtreeRouteUnavailable) || errors.Is(err, errQUICDialDeferred) || route.QUICDialFailing() {
+		t.Fatalf("shared discovery error armed a handshake cooldown: %v", err)
 	}
 	if got := dht.calls.Load(); got != 1 {
 		t.Fatalf("DHT lookups during authenticated cooldown = %d, want 1", got)
+	}
+}
+
+func TestPlumtreeFailedAuthenticatedPathSharesHandshakeCooldown(t *testing.T) {
+	node := newTestNode(t)
+	endpoint := startLocalSendTestGateway(t)
+	// A reachable server with a different authenticated identity rejects this path.
+	key := quicOutboundTestKey(t).Public().(ed25519.PublicKey)
+	id := peerIDForQUICOutboundTest(t, key)
+	route := node.peerRoutes.Get(id)
+	route.RefreshQUICAddress(endpoint.addr)
+	path := quicPeerPath{node: node, id: id, publicKey: key, route: route}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if _, err := path.dialGated(ctx); !errors.Is(err, adnlquic.ErrHandshakeFailed) {
+		t.Fatalf("wire handshake failure = %v", err)
+	}
+	if _, err := path.dialGated(ctx); !errors.Is(err, errQUICDialDeferred) || !errors.Is(err, adnlquic.ErrHandshakeFailed) {
+		t.Fatalf("deferred QUIC error failed to preserve wire cause: %v", err)
 	}
 }
 
@@ -395,7 +411,7 @@ func TestPlumtreeRepairSkipsCooledQUICPath(t *testing.T) {
 func TestPlumtreeOutboundBatchReusesIdenticalControlWire(t *testing.T) {
 	logger := zerolog.Nop()
 	overlayID := bytes.Repeat([]byte{0x41}, PeerIDSize)
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		t.Fatalf("create envelope: %v", err)
 	}
@@ -448,7 +464,7 @@ func TestPlumtreeOutboundBatchReusesIdenticalControlWire(t *testing.T) {
 
 func TestPlumtreeOutboundIHaveUsesRetainedPartMetadata(t *testing.T) {
 	overlayID := bytes.Repeat([]byte{0x41}, PeerIDSize)
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		t.Fatalf("create envelope: %v", err)
 	}
@@ -523,7 +539,7 @@ func TestPlumtreeOutboundIHaveUsesRetainedPartMetadata(t *testing.T) {
 func BenchmarkPlumtreePrepareOutboundIHave(b *testing.B) {
 	logger := zerolog.Nop()
 	overlayID := bytes.Repeat([]byte{0x41}, PeerIDSize)
-	envelope, err := newQUICOverlayEnvelope(overlayID, nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID)
 	if err != nil {
 		b.Fatalf("create envelope: %v", err)
 	}

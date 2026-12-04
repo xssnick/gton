@@ -82,6 +82,16 @@ func TestBuildAndVerifyMasterFullCollatedNeighbors(t *testing.T) {
 		!strings.Contains(err.Error(), "state proof is absent") {
 		t.Fatalf("missing shard state proof error = %v", err)
 	}
+
+	top, err := buildMasterTopBlockDescrSet(fixture.request.ShardTops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewriteVerificationCollatedData(t, tampered, top, consensusExtraRoot(fixture.request.Header.GenUtimeMS))
+	if err = verifyMasterCandidateForTest(t.Context(), verification); !errors.Is(err, ErrInvalidInput) ||
+		!strings.Contains(err.Error(), "proof") {
+		t.Fatalf("missing all shard proofs under full capability: %v", err)
+	}
 }
 
 func TestBuildMasterRejectsFullProofProviderWithoutCapability(t *testing.T) {

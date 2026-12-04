@@ -159,6 +159,17 @@ func lazyRefState(tb testing.TB, state *cell.Cell) *cell.Cell {
 func lazyStub(tb testing.TB, target *cell.Cell) *cell.Cell {
 	tb.Helper()
 
+	return lazyStubWithLoader(tb, target, func(hash cell.Hash) (*cell.Cell, error) {
+		if hash != target.HashKey() {
+			return nil, fmt.Errorf("unexpected lazy load %x", hash)
+		}
+		return target, nil
+	})
+}
+
+func lazyStubWithLoader(tb testing.TB, target *cell.Cell, loader cell.LazyCellLoader) *cell.Cell {
+	tb.Helper()
+
 	carrier := cell.BeginCell().MustStoreRef(target).EndCell()
 	lazy, err := cell.CreateWithLazyRefsUnsafe(
 		0x0100,
@@ -170,12 +181,7 @@ func lazyStub(tb testing.TB, target *cell.Cell) *cell.Cell {
 			Hashes:    target.Hash(),
 			Depths:    []uint16{target.Depth()},
 		}},
-		func(hash cell.Hash) (*cell.Cell, error) {
-			if hash != target.HashKey() {
-				return nil, fmt.Errorf("unexpected lazy load %x", hash)
-			}
-			return target, nil
-		},
+		loader,
 	)
 	if err != nil {
 		tb.Fatal(err)

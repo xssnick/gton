@@ -604,3 +604,30 @@ func testShardBroadcastDownloadedBlock(t *testing.T, seqno uint32, _ uint64) Dow
 
 	return *downloaded
 }
+
+func TestShardBroadcastCachePreservesNotarizationThenFinality(t *testing.T) {
+	now := time.Now()
+	cache := newShardBroadcastBlockCache(time.Minute, 1<<20, 10)
+	block := testShardBroadcastDownloadedBlock(t, 114, 0x114)
+	block.NotarizedOnly = true
+	if err := cache.storeAt(block, now); err != nil {
+		t.Fatal(err)
+	}
+	cold := now.Add(broadcastBlockCacheHotTTL + time.Millisecond)
+	got, err := cache.blockAt(tnstore.BlockKey(block.ID), cold)
+	if err != nil || !got.NotarizedOnly {
+		t.Fatalf("cold cache promoted notarization: %v", err)
+	}
+	block.NotarizedOnly = false
+	if err = cache.storeAt(block, cold); err != nil {
+		t.Fatal(err)
+	}
+	block.NotarizedOnly = true
+	if err = cache.storeAt(block, cold); err != nil {
+		t.Fatal(err)
+	}
+	got, err = cache.blockAt(tnstore.BlockKey(block.ID), cold)
+	if err != nil || got.NotarizedOnly {
+		t.Fatalf("late notarization replaced verified finality: %v", err)
+	}
+}

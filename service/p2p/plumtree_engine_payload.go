@@ -312,7 +312,7 @@ func (e *plumtreeEngine) handleSimple(
 		return actions, err
 	}
 
-	wireBytes := uint64(len(prepared.wire.Message))
+	wireBytes := e.retainedPartBytes(prepared.wire.Message)
 	if !e.budget.reserve(1, wireBytes) {
 		return plumtreeActions{}, errPlumtreeMemoryCapacity
 	}
@@ -676,7 +676,7 @@ func (e *plumtreeEngine) recheckFECLocked(
 				fmt.Errorf("duplicate Plumtree part")
 		}
 
-		wireBytes := uint64(len(prepared.wire.Message))
+		wireBytes := e.retainedPartBytes(prepared.wire.Message)
 		if !e.budget.reserve(0, wireBytes) {
 			return nil, plumtreeActions{}, errPlumtreeMemoryCapacity
 		}
@@ -684,7 +684,7 @@ func (e *plumtreeEngine) recheckFECLocked(
 		return state, plumtreeActions{}, nil
 	}
 
-	wireBytes := uint64(len(prepared.wire.Message))
+	wireBytes := e.retainedPartBytes(prepared.wire.Message)
 	decoderEstimatedBytes := plumtreeFECDecoderBufferEstimate(
 		prepared.message.FullDataSize,
 		int32(len(prepared.message.Data)),
@@ -754,11 +754,7 @@ func (e *plumtreeEngine) forwardPayloadLocked(
 }
 
 func (e *plumtreeEngine) activePlumtreePeers() []PeerID {
-	active := e.peers.PlumtreeActivePeers(plumtreeActiveNeighbourLimit)
-	if len(active) > plumtreeActiveNeighbourLimit {
-		active = active[:plumtreeActiveNeighbourLimit]
-	}
-	return active
+	return e.peers.PlumtreeActivePeers(math.MaxInt)
 }
 
 func (e *plumtreeEngine) forwardPayloadToActiveLocked(
@@ -773,24 +769,18 @@ func (e *plumtreeEngine) forwardPayloadToActiveLocked(
 	slot := &e.slots[part.treeIndex]
 	e.removeInactiveEagerLocked(slot, now, verdicts)
 
-	var lazyPeers [plumtreeActiveNeighbourLimit]PeerID
-	lazyCount := 0
-	for _, peer := range active {
-		if peer == e.localID || peer == from || slot.hasEager(peer) {
-			continue
-		}
-		lazyPeers[lazyCount] = peer
-		lazyCount++
-	}
-
 	controlCount := 0
 	if !from.IsZero() {
 		controlCount = 1
 	}
-	iHaveCapacity := max(0, plumtreeIHaveFanout-int(part.advertisedCount))
+	fanout := e.rebroadcastFanout
+	if fanout == 0 {
+		fanout = plumtreeIHaveFanout
+	}
+	sampleSize := min(fanout, len(active))
 	actions.Outbounds = slices.Grow(
 		actions.Outbounds,
-		controlCount+int(slot.eagerCount)+min(lazyCount, iHaveCapacity),
+		controlCount+len(slot.eager)+sampleSize,
 	)
 	if !from.IsZero() {
 		actions.Outbounds = append(
@@ -800,7 +790,7 @@ func (e *plumtreeEngine) forwardPayloadToActiveLocked(
 	}
 	iHaveControl := plumtreeIHaveControl(now, broadcastID, part)
 
-	for i := range int(slot.eagerCount) {
+	for i := range len(slot.eager) {
 		peer := slot.eager[i]
 		if peer == from {
 			continue
@@ -808,22 +798,36 @@ func (e *plumtreeEngine) forwardPayloadToActiveLocked(
 		e.sendPayloadLocked(now, peer, slot, part, verdicts, actions)
 	}
 
-	randomize := lazyCount > iHaveCapacity
-	for i := 0; i < lazyCount &&
-		int(part.advertisedCount) < plumtreeIHaveFanout; i++ {
-		if randomize {
-			j := i + rand.IntN(lazyCount-i)
-			lazyPeers[i], lazyPeers[j] = lazyPeers[j], lazyPeers[i]
+	// Floyd's sample without replacement visits only the requested fanout and
+	// leaves the shared roster snapshot immutable. Each FEC part draws anew.
+	e.sampleScratch = e.sampleScratch[:0]
+	if sampleSize > 16 {
+		if e.sampleSet == nil {
+			e.sampleSet = make(map[int]struct{}, sampleSize)
+		} else {
+			clear(e.sampleSet)
 		}
-		e.sendIHaveLocked(
-			now,
-			lazyPeers[i],
-			slot,
-			part,
-			iHaveControl,
-			actions,
-		)
 	}
+	for i := len(active) - sampleSize; i < len(active); i++ {
+		index := i
+		if sampleSize != len(active) {
+			index = rand.IntN(i + 1)
+			if sampleSize > 16 {
+				if _, exists := e.sampleSet[index]; exists {
+					index = i
+				}
+				e.sampleSet[index] = struct{}{}
+			} else if slices.Contains(e.sampleScratch, index) {
+				index = i
+			}
+			e.sampleScratch = append(e.sampleScratch, index)
+		}
+		peer := active[index]
+		if peer != from && !slot.hasEager(peer) {
+			e.sendIHaveLocked(now, peer, slot, part, iHaveControl, actions)
+		}
+	}
+
 }
 
 // Needs a roster verdict: eager peers are promoted from inbound senders and may
@@ -839,7 +843,7 @@ func (e *plumtreeEngine) sendPayloadLocked(
 	if peer.IsZero() || peer == e.localID {
 		return false
 	}
-	if int(part.fullSentCount) >= e.localEagerLimit || part.wasSentTo(peer) {
+	if len(part.fullSentTo) >= e.localEagerLimit || part.wasSentTo(peer) {
 		return false
 	}
 	if !e.canReserveFeedbackLocked(slot, peer, now) {
@@ -874,7 +878,7 @@ func (e *plumtreeEngine) sendIHaveLocked(
 	if !e.canReserveFeedbackLocked(slot, peer, now) {
 		return
 	}
-	if int(part.fullSentCount) >= e.localEagerLimit || part.dataSize == 0 {
+	if len(part.fullSentTo) >= e.localEagerLimit || part.dataSize == 0 {
 		return
 	}
 

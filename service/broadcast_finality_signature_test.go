@@ -99,6 +99,9 @@ func TestCheckBlockFinalitySignaturesStillVerifiesEverySignature(t *testing.T) {
 	if err != nil {
 		t.Fatalf("genuine finality broadcast rejected: %v", err)
 	}
+	if result.SignaturesCell == nil {
+		t.Fatal("finalized shard block has no signatures for a top descriptor")
+	}
 	if len(result.SignaturesVerifiedKey) == 0 {
 		t.Fatal("accepted finality broadcast carries no verification key")
 	}

@@ -247,8 +247,10 @@ func (p *overlayPeer) downloadSuccess(bytes int64, elapsed time.Duration, slowTh
 }
 
 func (p *overlayPeer) noteSuccessLocked(now time.Time) bool {
-	promoted := p.pending
-	p.pending = false
+	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, 3, 3)
+	if promoted {
+		p.pending = false
+	}
 	p.missedPings = 0
 	p.alive = true
 	p.lastReceiveAt = now
@@ -271,8 +273,10 @@ func (p *overlayPeer) noteReceive() bool {
 	p.statsMx.Lock()
 	defer p.statsMx.Unlock()
 
-	promoted := p.pending
-	p.pending = false
+	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, 3, 3)
+	if promoted {
+		p.pending = false
+	}
 	p.missedPings = 0
 	p.alive = true
 	p.lastReceiveAt = time.Now()
@@ -690,43 +694,27 @@ func (s *overlaySubscription) buildBroadcastTargetsSnapshot() *broadcastTargetsS
 	all := make([]*overlayPeer, 0, capacity)
 	alive := make([]*overlayPeer, 0, capacity)
 	seen := make(map[PeerID]struct{}, capacity)
-	// Neighbours are iterated first and dedup keeps the first occurrence, so
-	// they form a prefix of both lists; these are the prefix lengths.
-	allNeighbours, aliveNeighbours := 0, 0
-	for listIdx, list := range [2][]*overlayPeer{neighbours, known} {
+	for _, list := range [2][]*overlayPeer{neighbours, known} {
 		for _, peer := range list {
 			if _, ok := seen[peer.id]; ok {
 				continue
 			}
 			seen[peer.id] = struct{}{}
 			all = append(all, peer)
-			isNeighbour := listIdx == 0
-			if isNeighbour {
-				allNeighbours++
-			}
 			if peer.statsSnapshot().alive {
 				alive = append(alive, peer)
-				if isNeighbour {
-					aliveNeighbours++
-				}
 			}
 		}
 	}
-
-	peers, neighbourPrefix := all, allNeighbours
+	peers := all
 	if len(alive) > 0 && !s.spec.floodsWholeRoster() {
-		peers, neighbourPrefix = alive, aliveNeighbours
+		peers = alive
 	}
-
 	receivers := make([]*overlayPeer, 0, len(peers))
 	broadcast := make([]overlay.BroadcastPeer, 0, len(peers))
 	plumtree := make([]PeerID, 0, len(peers))
 	// Ordinary gossip includes peers which decline only Plumtree delivery.
-	neighbourTargets := 0
-	for i, peer := range peers {
-		if i < neighbourPrefix {
-			neighbourTargets++
-		}
+	for _, peer := range peers {
 		receivers = append(receivers, peer)
 		broadcast = append(broadcast, peer.broadcastPeer)
 		var receivesPlumtree bool
@@ -735,11 +723,11 @@ func (s *overlaySubscription) buildBroadcastTargetsSnapshot() *broadcastTargetsS
 		} else {
 			receivesPlumtree = peer.receivesPlumtreeBroadcasts()
 		}
-		if receivesPlumtree && peer.route.QUICReady(now) {
+		if receivesPlumtree && peer.statsSnapshot().alive && peer.route.QUICReady(now) {
 			plumtree = append(plumtree, peer.id)
 		}
 	}
-	relay := sampleBroadcastRelayTargets(broadcast, neighbourTargets)
+	relay := s.broadcastRelaySample(alive)
 	return &broadcastTargetsSnapshot{
 		builtAt:     now,
 		peers:       receivers,
@@ -750,32 +738,23 @@ func (s *overlaySubscription) buildBroadcastTargetsSnapshot() *broadcastTargetsS
 	}
 }
 
-// sampleBroadcastRelayTargets picks the bounded relay set: a random sample of
-// the neighbour prefix, topped up from the rest of the roster when there are
-// not enough neighbours. Runs at most once per broadcastTargetsTTL, never per
-// broadcast part.
-func sampleBroadcastRelayTargets(broadcast []overlay.BroadcastPeer, neighbourTargets int) []overlay.BroadcastPeer {
-	if len(broadcast) <= broadcastFECRelayFanout {
-		return broadcast
+// Sample the live roster once per snapshot. Simple-tree eager neighbours
+// are additional destinations for both conventional simple and FEC broadcasts.
+func (s *overlaySubscription) broadcastRelaySample(alive []*overlayPeer) []overlay.BroadcastPeer {
+	size := min(len(alive), broadcastFECRelayFanout)
+	relay := make([]overlay.BroadcastPeer, 0, size)
+	for i := range size {
+		j := i + rand.IntN(len(alive)-i)
+		alive[i], alive[j] = alive[j], alive[i]
+		relay = append(relay, alive[i].broadcastPeer)
 	}
-	if neighbourTargets > len(broadcast) {
-		neighbourTargets = len(broadcast)
-	}
-
-	pool := make([]overlay.BroadcastPeer, len(broadcast))
-	copy(pool, broadcast)
-	// Partial Fisher-Yates over the neighbour prefix first, then over the
-	// remainder, so neighbours fill the sample before anyone else.
-	relay := make([]overlay.BroadcastPeer, 0, broadcastFECRelayFanout)
-	take := func(from, to int) {
-		for i := from; i < to && len(relay) < broadcastFECRelayFanout; i++ {
-			j := i + rand.IntN(to-i)
-			pool[i], pool[j] = pool[j], pool[i]
-			relay = append(relay, pool[i])
+	if s.plumtree != nil {
+		for _, p := range alive[size:] {
+			if _, eager := s.plumtree.engine.simpleEager.Load(p.id); eager {
+				relay = append(relay, p.broadcastPeer)
+			}
 		}
 	}
-	take(0, neighbourTargets)
-	take(neighbourTargets, len(pool))
 	return relay
 }
 

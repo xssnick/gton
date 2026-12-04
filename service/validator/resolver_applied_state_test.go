@@ -69,7 +69,10 @@ func newAppliedStateHarness(t *testing.T, marker byte) *appliedStateHarness {
 		4,
 	)
 	t.Cleanup(resolver.close)
-	if err := resolver.start(context.Background(), runtimeTestStart()); err != nil {
+	start := runtimeTestStart()
+	start.MinMasterchain = chainStateBlock(-1<<63, 12, 0x6b)
+	start.MinMasterchain.Workchain = -1
+	if err := resolver.start(context.Background(), start); err != nil {
 		t.Fatal(err)
 	}
 	// From here the modelled node answers publications only, and every request it
@@ -275,6 +278,9 @@ func TestFinalizedChainStateLoadAsksTheBackendToWait(t *testing.T) {
 		t.Fatal("the resolve made no request at all, so nothing about the wait is being checked")
 	}
 	for i, request := range requests {
+		if !sameBlockID(request.MinMasterchain, harness.resolver.startAt.MinMasterchain) {
+			t.Fatalf("request %d lost the session masterchain anchor", i)
+		}
 		if !request.Wait {
 			t.Fatalf(
 				"request %d did not ask the backend to wait, so the node is back to polling a read "+

@@ -9,6 +9,8 @@ import (
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
+const validatorRegistryConfigConstructor = uint64(0x3601163e)
+
 func TestValidateOracleBridgeParameter(t *testing.T) {
 	oracles := cell.NewDict(256)
 	if err := oracles.Set(

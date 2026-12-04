@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pierrec/lz4/v4"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -96,10 +95,10 @@ func TestSerializeCandidateForBroadcastMatchesReferenceOrdinaryPayload(t *testin
 		t.Fatalf("parent = %+v", parentID)
 	}
 
-	if got := binary.LittleEndian.Uint32(block.Candidate); got != 0x4212c777 {
-		t.Fatalf("compressed candidate constructor = %#x, want 0x4212c777", got)
+	if got := binary.LittleEndian.Uint32(block.Candidate); got != 0x3328f61f {
+		t.Fatalf("compressed candidate constructor = %#x, want 0x3328f61f", got)
 	}
-	var compressed ValidatorSessionCompressedCandidate
+	var compressed ValidatorSessionCompressedCandidateV2
 	rest, err = tl.Parse(&compressed, block.Candidate, true)
 	if err != nil {
 		t.Fatal(err)
@@ -110,23 +109,15 @@ func TestSerializeCandidateForBroadcastMatchesReferenceOrdinaryPayload(t *testin
 		t.Fatalf("unexpected compressed candidate: %+v trailing=%d", compressed, len(rest))
 	}
 
-	combined, err := cell.ToBOCWithOptionsErr(
-		[]*cell.Cell{blockRoot, collatedRoot},
-		cell.BOCSerializeOptions{WithCRC32C: true},
-	)
+	if len(compressed.Data) == 0 || compressed.Data[0] != byte(cell.CompressionImprovedStructureLZ4) {
+		t.Fatal("expected improved structure LZ4")
+	}
+	roots, err := cell.DecompressBOC(compressed.Data, 1<<20, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compressed.DecompressedSize != int32(len(combined)) {
-		t.Fatalf("decompressed size = %d, want %d", compressed.DecompressedSize, len(combined))
-	}
-	decompressed := make([]byte, compressed.DecompressedSize)
-	n, err := lz4.UncompressBlock(compressed.Data, decompressed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != len(decompressed) || !bytes.Equal(decompressed, combined) {
-		t.Fatal("compressed candidate does not contain the mode-2 combined multi-root BOC")
+	if len(roots) != 2 || roots[0].HashKey() != blockRoot.HashKey() || roots[1].HashKey() != collatedRoot.HashKey() {
+		t.Fatal("compressed candidate does not contain the ordered block and collated roots")
 	}
 
 	extra, err := ParseBroadcastExtra(broadcast.Extra)

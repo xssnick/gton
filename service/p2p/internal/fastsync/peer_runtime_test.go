@@ -26,17 +26,13 @@ func newTestPeerRuntime(
 	privateKey ed25519.PrivateKey,
 	overlayID OverlayID,
 	localFlags uint32,
-	certificate any,
 	membership *testMembership,
-	now time.Time,
 ) (*testPeerRuntime, error) {
 	runtime, err := NewPeerRuntime(
 		privateKey,
 		overlayID,
 		localFlags,
-		certificate,
 		membership.Membership,
-		now,
 	)
 	if err != nil {
 		return nil, err
@@ -48,13 +44,10 @@ func newTestPeerRuntime(
 func (r *testPeerRuntime) UpdateRoster(
 	roster testRoster,
 	permanentFlags uint32,
-	now time.Time,
 ) {
-	r.PeerRuntime.updateRoster(
-		roster.roots,
-		roster.permanent,
+	r.PeerRuntime.UpdateMembership(
+		roster.permanent, nil,
 		permanentFlags,
-		now,
 	)
 }
 
@@ -76,9 +69,7 @@ func TestFastSyncPeerRuntimeLocalNode(t *testing.T) {
 			privateKey,
 			overlayID,
 			0x80,
-			overlay.EmptyMemberCertificate{},
 			membership,
-			now,
 		)
 		if err != nil {
 			t.Fatalf("create runtime: %v", err)
@@ -115,7 +106,7 @@ func TestFastSyncPeerRuntimeLocalNode(t *testing.T) {
 		}
 	})
 
-	t.Run("certified flags are independent", func(t *testing.T) {
+	t.Run("registered descriptor flags", func(t *testing.T) {
 		issuerKey := peerRuntimeTestKey(0x21)
 		issuerPublic := issuerKey.Public().(ed25519.PublicKey)
 		issuerID := peerRuntimeTestPeerID(issuerPublic)
@@ -128,48 +119,32 @@ func TestFastSyncPeerRuntimeLocalNode(t *testing.T) {
 			testValidator{ADNLID: issuerID},
 		)
 		membership := newTestMembership(roster, 0x01)
-		certificate := peerRuntimeTestCertificate(
-			t,
-			issuerKey,
-			localID,
-			0xa5,
-			2,
-			2_000,
-		)
-
+		membership.replace(roster.permanent, []ID{localID}, 1)
 		runtime, err := newTestPeerRuntime(
 			localKey,
 			overlayID,
 			0x18,
-			certificate,
 			membership,
-			now,
 		)
 		if err != nil {
-			t.Fatalf("create certified runtime: %v", err)
+			t.Fatalf("create registered runtime: %v", err)
 		}
 
 		node, err := runtime.LocalNode(now)
 		if err != nil {
-			t.Fatalf("certified local node: %v", err)
+			t.Fatalf("registered local node: %v", err)
 		}
-		member, ok := node.Certificate.(overlay.MemberCertificate)
+		_, ok := node.Certificate.(overlay.EmptyMemberCertificate)
 		if !ok {
 			t.Fatalf(
-				"node certificate type = %T, want value member certificate",
+				"node certificate type = %T, want empty certificate",
 				node.Certificate,
 			)
 		}
 		if node.Flags != 0x18 {
 			t.Fatalf("node flags = %#x, want %#x", node.Flags, uint32(0x18))
 		}
-		if member.Flags != 0xa5 {
-			t.Fatalf(
-				"certificate flags = %#x, want %#x",
-				member.Flags,
-				uint32(0xa5),
-			)
-		}
+
 	})
 }
 
@@ -184,6 +159,7 @@ func TestFastSyncPeerRuntimeNodeAdmission(t *testing.T) {
 			now,
 		)
 
+		var registered []ID
 		for index, version := range []int32{
 			int32(now.Add(-fastSyncPeerVersionTTL).Unix()),
 			int32(now.Add(fastSyncPeerFutureClockSkew).Unix()),
@@ -209,6 +185,8 @@ func TestFastSyncPeerRuntimeNodeAdmission(t *testing.T) {
 				certificate,
 			)
 
+			registered = append(registered, remoteID)
+			runtime.UpdateMembership([]ID{runtime.LocalID()}, registered, 1)
 			if _, err := runtime.EnrollNode(node, now); err != nil {
 				t.Fatalf("enroll boundary node %d: %v", index, err)
 			}
@@ -253,22 +231,9 @@ func TestFastSyncPeerRuntimeNodeAdmission(t *testing.T) {
 			},
 		},
 		{
-			name: "pointer certificate",
-			change: func(node *overlay.NodeV2) {
-				certificate := node.Certificate.(overlay.MemberCertificate)
-				node.Certificate = &certificate
-			},
-		},
-		{
 			name: "bad node signature",
 			change: func(node *overlay.NodeV2) {
 				node.Signature[0] ^= 0xff
-			},
-		},
-		{
-			name: "empty client certificate",
-			change: func(node *overlay.NodeV2) {
-				node.Certificate = overlay.EmptyMemberCertificate{}
 			},
 		},
 	}
@@ -300,13 +265,11 @@ func TestFastSyncPeerRuntimeNodeAdmission(t *testing.T) {
 				int32(now.Unix()),
 				certificate,
 			)
+			runtime.UpdateMembership([]ID{runtime.LocalID()}, []ID{remoteID}, 1)
 			test.change(&node)
 
 			if _, err := runtime.EnrollNode(node, now); err == nil {
 				t.Fatal("invalid node was accepted")
-			}
-			if runtime.membership.Contains(remoteID, now) {
-				t.Fatal("invalid node changed membership")
 			}
 			if counts := runtime.Counts(); counts.Known != 0 {
 				t.Fatalf("known nodes = %d, want 0", counts.Known)
@@ -315,7 +278,7 @@ func TestFastSyncPeerRuntimeNodeAdmission(t *testing.T) {
 	}
 }
 
-func TestFastSyncPeerRuntimeDescriptorAndCertificateUpdates(t *testing.T) {
+func TestFastSyncPeerRuntimeDescriptorUpdates(t *testing.T) {
 	now := time.Unix(20_000, 0)
 	overlayID := peerRuntimeTestOverlayID(0x71)
 	runtime, issuerKey := peerRuntimeTestRootRuntime(t, overlayID, now)
@@ -340,6 +303,7 @@ func TestFastSyncPeerRuntimeDescriptorAndCertificateUpdates(t *testing.T) {
 		int32(now.Unix()),
 		firstCertificate,
 	)
+	runtime.UpdateMembership([]ID{runtime.LocalID()}, []ID{remoteID}, 1)
 	if _, err := runtime.EnrollNode(first, now); err != nil {
 		t.Fatalf("enroll first node: %v", err)
 	}
@@ -386,8 +350,8 @@ func TestFastSyncPeerRuntimeDescriptorAndCertificateUpdates(t *testing.T) {
 			stored.Version,
 		)
 	}
-	if got := stored.Certificate.(overlay.MemberCertificate).ExpireAt; got != 22_000 {
-		t.Fatalf("certificate expiry = %d, want 22000", got)
+	if _, ok := stored.Certificate.(overlay.EmptyMemberCertificate); !ok {
+		t.Fatal("regossiped legacy certificate")
 	}
 	memberFlags, err := runtime.membership.PeerFlags(remoteID)
 	if err != nil {
@@ -456,9 +420,7 @@ func TestFastSyncPeerRuntimeRandomPeers(t *testing.T) {
 		localKey,
 		overlayID,
 		0,
-		overlay.EmptyMemberCertificate{},
 		membership,
-		now,
 	)
 	if err != nil {
 		t.Fatalf("create runtime: %v", err)
@@ -479,6 +441,7 @@ func TestFastSyncPeerRuntimeRandomPeers(t *testing.T) {
 		t.Fatalf("mark permanent node alive: %v", err)
 	}
 
+	var registered []ID
 	alive := make(map[ID]struct{}, 4)
 	for index := 0; index < 5; index++ {
 		remoteKey := peerRuntimeTestKey(byte(0x90 + index))
@@ -501,6 +464,8 @@ func TestFastSyncPeerRuntimeRandomPeers(t *testing.T) {
 			int32(now.Unix()),
 			certificate,
 		)
+		registered = append(registered, remoteID)
+		runtime.UpdateMembership(roster.permanent, registered, 1)
 		if _, err = runtime.EnrollNode(node, now); err != nil {
 			t.Fatalf("enroll client %d: %v", index, err)
 		}
@@ -649,6 +614,7 @@ func TestFastSyncPeerRuntimeRosterUpdate(t *testing.T) {
 		int32(now.Unix()),
 		certificate,
 	)
+	runtime.UpdateMembership([]ID{runtime.LocalID()}, []ID{clientID}, 1)
 	if _, err := runtime.EnrollNode(node, now); err != nil {
 		t.Fatalf("enroll client: %v", err)
 	}
@@ -661,7 +627,7 @@ func TestFastSyncPeerRuntimeRosterUpdate(t *testing.T) {
 		testValidator{ADNLID: localID},
 		testValidator{ADNLID: clientID},
 	)
-	runtime.UpdateRoster(promoted, 1, now)
+	runtime.UpdateRoster(promoted, 1)
 	counts := runtime.Counts()
 	if counts.NonPermanent != 0 || counts.AliveNonPermanent != 0 {
 		t.Fatalf("counts after promotion: %+v", counts)
@@ -681,7 +647,7 @@ func TestFastSyncPeerRuntimeRosterUpdate(t *testing.T) {
 		issuerPublic,
 		testValidator{ADNLID: localID},
 	)
-	runtime.UpdateRoster(removed, 1, now)
+	runtime.UpdateRoster(removed, 1)
 	if _, err = peerRuntimeStoredNode(runtime, clientID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("removed peer lookup error = %v, want %v", err, ErrNotFound)
 	}
@@ -715,6 +681,7 @@ func TestFastSyncPeerRuntimeConcurrentAccess(t *testing.T) {
 			certificate,
 		)
 	}
+	runtime.UpdateMembership([]ID{runtime.LocalID()}, []ID{remoteID}, 1)
 	if _, err := runtime.EnrollNode(nodes[0], now); err != nil {
 		t.Fatalf("enroll initial node: %v", err)
 	}
@@ -843,6 +810,7 @@ func TestFastSyncPeerDescriptorRateLimit(t *testing.T) {
 	node.Signature[0] ^= 0xff
 
 	verifierRuntime, _ := peerRuntimeTestRootRuntime(t, runtime.overlayID, now)
+	verifierRuntime.UpdateMembership([]ID{verifierRuntime.LocalID()}, []ID{remoteID}, 1)
 	if _, err := verifierRuntime.EnrollNode(node, now); err == nil ||
 		errors.Is(err, errFastSyncPeerDescriptorsRateLimited) {
 		t.Fatalf("invalid signature admission error = %v", err)
@@ -911,9 +879,7 @@ func peerRuntimeTestRootRuntime(
 		issuerKey,
 		overlayID,
 		0,
-		overlay.EmptyMemberCertificate{},
 		membership,
-		now,
 	)
 	if err != nil {
 		t.Fatalf("create root runtime: %v", err)
@@ -932,7 +898,7 @@ func peerRuntimeTestRoster(
 	permanent := make([]ID, 0, len(validators))
 	for _, validator := range validators {
 		id := validator.ADNLID
-		if idIsZero(id) {
+		if id == (ID{}) {
 			id = rootID
 		}
 		permanent = append(permanent, id)

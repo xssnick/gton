@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"github.com/xssnick/gton/service/archive"
+	"github.com/xssnick/gton/service/storage"
 
 	tonnodeapi "github.com/xssnick/tonutils-go/adnl/node"
 	"github.com/xssnick/tonutils-go/tl"
+	"github.com/xssnick/tonutils-go/ton"
 )
 
 type scriptedPeerQueryTransport struct {
@@ -409,26 +411,19 @@ func requireCustomQueryCooldown(t *testing.T, peer *overlayPeer, startedAt time.
 	}
 }
 
-// On the live tail this node probes ahead of block production, so a peer
-// answering tonNode.dataFullEmpty just means the next block does not exist yet.
-// A custom overlay charges every non-nil query outcome to its acceptor, so
-// counting that answer as a fault dropped all of them into the readiness
-// cooldown on nearly every round - masterchain blocks come every ~5s while the
-// cooldown is 3s - and readyCustomQuerySubscription then stopped picking the
-// overlay at all, sending live-tail traffic to the public pool instead.
-func TestCustomLiveTailNextBlockEmptyDoesNotCoolDown(t *testing.T) {
+func TestCustomNextBlockCooldownUsesPredecessorTime(t *testing.T) {
 	prev := testBlockID(-1, topShard, 10)
 
-	t.Run("live tail is not a fault", func(t *testing.T) {
+	t.Run("recent predecessor", func(t *testing.T) {
 		sub, peer := newQueryOutcomeSubscription(overlayKindCustomFixed, "custom-next-live")
 		peer.queryTransport = fixedTypedQueryTransport(tonnodeapi.DataFullEmpty{})
 
 		_, err := sub.downloadNextFullFromPeer(
 			context.Background(),
-			prev,
+			&storage.BlockMeta{ID: prev, GenUTime: uint32(time.Now().Unix())},
 			peer,
 			DownloadNextBlockFull{},
-			true,
+			false,
 			0,
 		)
 		if !errors.Is(err, ErrBlockNotAvailable) {
@@ -447,19 +442,17 @@ func TestCustomLiveTailNextBlockEmptyDoesNotCoolDown(t *testing.T) {
 		}
 	})
 
-	// Off the live tail the same answer does mean the acceptor could not serve
-	// what was asked for, which is exactly what the cooldown is for.
-	t.Run("catch-up still cools down", func(t *testing.T) {
+	t.Run("old predecessor", func(t *testing.T) {
 		sub, peer := newQueryOutcomeSubscription(overlayKindCustomFixed, "custom-next-catchup")
 		peer.queryTransport = fixedTypedQueryTransport(tonnodeapi.DataFullEmpty{})
 
 		startedAt := time.Now()
 		_, err := sub.downloadNextFullFromPeer(
 			context.Background(),
-			prev,
+			&storage.BlockMeta{ID: prev, GenUTime: uint32(time.Now().Add(-time.Minute).Unix())},
 			peer,
 			DownloadNextBlockFull{},
-			false,
+			true,
 			0,
 		)
 		if !errors.Is(err, ErrBlockNotAvailable) {
@@ -467,4 +460,65 @@ func TestCustomLiveTailNextBlockEmptyDoesNotCoolDown(t *testing.T) {
 		}
 		requireCustomQueryCooldown(t, peer, startedAt)
 	})
+}
+
+func TestDownloadedNextLinkMatchesRecordedBlockID(t *testing.T) {
+	prev := testBlockID(-1, topShard, 100)
+	next := testBlockID(-1, topShard, 101)
+	other := next.Copy()
+	other.FileHash[0] ^= 1
+	handle := &storage.BlockMeta{ID: prev, NextRefs: []ton.BlockIDExt{next}}
+	if err := validateDownloadedNextLink(handle, next, []ton.BlockIDExt{prev}); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateDownloadedNextLink(handle, *other, []ton.BlockIDExt{prev}); err == nil {
+		t.Fatal("accepted a successor with a different file hash")
+	}
+	if err := validateDownloadedNextLink(handle, next, []ton.BlockIDExt{next}); err == nil {
+		t.Fatal("accepted a different predecessor")
+	}
+}
+
+func TestNextBlockMissUsesFiveSecondBoundary(t *testing.T) {
+	now := time.Unix(100, 0)
+	for stamp, want := range map[uint32]bool{0: false, 94: false, 95: true, 100: true} {
+		handle := &storage.BlockMeta{GenUTime: stamp}
+		for _, notReady := range []error{ErrBlockNotAvailable, ErrCompressedBlockStateNotReady} {
+			if got := recentNextBlockMiss(handle, notReady, now); got != want {
+				t.Fatalf("previous stamp %d, %v: exemption = %t, want %t", stamp, notReady, got, want)
+			}
+		}
+		if recentNextBlockMiss(handle, context.DeadlineExceeded, now) {
+			t.Fatal("timeout qualified as a recent not-ready response")
+		}
+	}
+}
+
+func TestDownloadNextBlockRefreshesLinkAfterPeerResponds(t *testing.T) {
+	ctx := context.Background()
+	prev := testBlockID(-1, topShard, 201)
+	next := testMasterchainBroadcastDownloadedBlock(t, prev, 202, 1)
+	sub, peer := newQueryOutcomeSubscription(overlayKindCustomFixed, "next-link-update")
+	backing := newTestPeerStore()
+	store := &metadataQueryCountingStore{PeerStorage: backing}
+	sub.node.peerStorage = store
+	sub.node.liveBlockCache = storage.NewLiveBlockCache(4, 1<<20)
+	initial, err := sub.nextDownloadPredecessor(ctx, prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peer.queryTransport = scriptedPeerQueryTransport{query: func(context.Context, tl.Serializable) (tl.Serializable, error) {
+		if err := backing.LinkNextBlock(prev, next.ID); err != nil {
+			return nil, err
+		}
+		return tonnodeapi.DataFull{ID: next.ID, Proof: next.ProofBOC, Block: next.BlockBOC}, nil
+	}}
+	got, err := sub.downloadNextFullFromPeer(ctx, initial, peer, DownloadNextBlockFull{PrevBlock: prev}, false, 0)
+	if err != nil || !got.ID.Equals(&next.ID) {
+		t.Fatalf("next block = %v, err %v", got.ID, err)
+	}
+	if store.blockMetaCalls != 2 {
+		t.Fatalf("expected to read predecessor links before and after the reply, got %d reads", store.blockMetaCalls)
+	}
 }

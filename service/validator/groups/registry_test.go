@@ -2,6 +2,7 @@ package groups
 
 import (
 	"bytes"
+	"encoding/hex"
 	"math/big"
 	"slices"
 	"testing"
@@ -10,6 +11,16 @@ import (
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+)
+
+const (
+	configParamFundamentalContracts = uint32(31)
+	configParamValidatorRegistry    = uint32(46)
+)
+
+const (
+	validatorRegistryConfigConstructor  = uint64(0x3601163e)
+	validatorRegistryStorageConstructor = uint64(0x9bc722a8)
 )
 
 func TestResolveCollatorsByValidatorMatchesRegistrySelection(t *testing.T) {
@@ -76,15 +87,20 @@ func TestResolveCollatorsByValidatorMatchesRegistrySelection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	registry, issue := resolveCollatorsByValidator(state, config)
+	registry, issue := resolveTestLegacyCollators(state, config)
 	if issue != nil {
 		t.Fatalf("usable registry reported an issue: %v", issue)
 	}
-	publicRegistry, err := ResolveCollatorsByValidator(input)
+	publicRegistry, err := ResolveCollators(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	registryTestRequireEqual(t, publicRegistry, registry)
+	registryTestRequireEqual(t, publicRegistry.ByValidator, registry)
+	legacyProjection, err := ResolveCollatorsByValidator(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registryTestRequireEqual(t, legacyProjection, registry)
 	want := []CollatorRegistryEntry{
 		registryTestProjection(t, previousValidator.key, sharedCollator),
 		registryTestProjection(t, currentValidator.key, firstCollator),
@@ -104,7 +120,7 @@ func TestResolveCollatorsByValidatorMatchesRegistrySelection(t *testing.T) {
 		}
 	}
 
-	overlay := persistentOverlayWithCollators(config.PersistentOverlayMembers(), registry)
+	overlay := persistentOverlayWithCollators(config.PersistentOverlayMembers(), AllCollatorADNLIDs(registry))
 	if registryTestOverlayCount(overlay, sharedCollator) != 1 {
 		t.Fatalf("shared collator occurs more than once in overlay: %+v", overlay)
 	}
@@ -149,7 +165,7 @@ func TestResolveCollatorsByValidatorFiltersValidatorSigningKeyIDs(t *testing.T) 
 		),
 	)
 
-	registry, issue := resolveCollatorsByValidator(state, config)
+	registry, issue := resolveTestLegacyCollators(state, config)
 	if issue != nil {
 		t.Fatalf("usable registry reported an issue: %v", issue)
 	}
@@ -157,7 +173,7 @@ func TestResolveCollatorsByValidatorFiltersValidatorSigningKeyIDs(t *testing.T) 
 	registryTestRequireEqual(t, registry, want)
 }
 
-func TestResolveCollatorsByValidatorRequiresSpecialActiveContract(t *testing.T) {
+func TestResolveCollatorsByValidatorRequiresActiveContract(t *testing.T) {
 	t.Parallel()
 
 	contract := groupTestBytes(90)
@@ -177,12 +193,9 @@ func TestResolveCollatorsByValidatorRequiresSpecialActiveContract(t *testing.T) 
 			t,
 			registryTestState(t, 100, true, false, configRoot, groupTestBytes(91), accounts),
 		)
-		registry, issue := resolveCollatorsByValidator(state, config)
-		if len(registry) != 0 {
-			t.Fatalf("non-special registry accepted: %+v", registry)
-		}
-		if issue == nil {
-			t.Fatal("non-special registry contract disabled delegation without reporting a reason")
+		registry, issue := resolveTestLegacyCollators(state, config)
+		if issue != nil || len(registry) != 1 || registry[0].CollatorADNLIDs[0] != collatorID {
+			t.Fatalf("ordinary active registry = %+v, issue = %v", registry, issue)
 		}
 	})
 
@@ -195,7 +208,7 @@ func TestResolveCollatorsByValidatorRequiresSpecialActiveContract(t *testing.T) 
 			t,
 			registryTestState(t, 100, true, false, configRoot, contract, accounts),
 		)
-		registry, issue := resolveCollatorsByValidator(state, config)
+		registry, issue := resolveTestLegacyCollators(state, config)
 		if issue != nil {
 			t.Fatalf("usable registry reported an issue: %v", issue)
 		}
@@ -214,7 +227,7 @@ func TestResolveCollatorsByValidatorRequiresSpecialActiveContract(t *testing.T) 
 			t,
 			registryTestState(t, 100, true, false, configRoot, [32]byte{}, nil),
 		)
-		registry, issue := resolveCollatorsByValidator(state, config)
+		registry, issue := resolveTestLegacyCollators(state, config)
 		if len(registry) != 0 {
 			t.Fatalf("missing registry account accepted: %+v", registry)
 		}
@@ -233,7 +246,7 @@ func TestResolveCollatorsByValidatorRequiresSpecialActiveContract(t *testing.T) 
 			t,
 			registryTestState(t, 100, true, false, configRoot, [32]byte{}, registryTestAccounts(t, contract, nil)),
 		)
-		registry, issue := resolveCollatorsByValidator(state, config)
+		registry, issue := resolveTestLegacyCollators(state, config)
 		if len(registry) != 0 {
 			t.Fatalf("registry account without data accepted: %+v", registry)
 		}
@@ -252,7 +265,7 @@ func TestResolveCollatorsByValidatorRequiresSpecialActiveContract(t *testing.T) 
 			t,
 			registryTestState(t, 100, true, false, configRoot, [32]byte{}, accounts),
 		)
-		registry, issue := resolveCollatorsByValidator(state, config)
+		registry, issue := resolveTestLegacyCollators(state, config)
 		if len(registry) != 0 {
 			t.Fatalf("malformed registry config accepted: %+v", registry)
 		}
@@ -445,7 +458,7 @@ func registryTestStorage(t *testing.T, validators map[[32]byte]*cell.Cell) *cell
 
 func registryTestValidator(entry *cell.Cell) *cell.Cell {
 	builder := cell.BeginCell().
-		MustStoreUInt(validatorRegistryValidatorConstructor, 32).
+		MustStoreUInt(0x57766eec, 32).
 		MustStoreUInt(0, 32)
 	if entry == nil {
 		return builder.MustStoreBoolBit(false).EndCell()
@@ -468,14 +481,37 @@ func registryTestEntry(t *testing.T, collators ...[32]byte) *cell.Cell {
 	}
 
 	return cell.BeginCell().
-		MustStoreUInt(validatorRegistryEntryConstructor, 32).
+		MustStoreUInt(0xeae0b274, 32).
 		MustStoreDict(dict).
 		MustStoreUInt(0, 4).
 		MustStoreBoolBit(true).
 		EndCell()
 }
 
+func resolveTestLegacyCollators(state *State, config *Config) ([]CollatorRegistryEntry, error) {
+	registry, err := resolveCollators(state, config)
+	return registry.ByValidator, err
+}
+
+func legacyTestRegistryCode(t *testing.T) *cell.Cell {
+	t.Helper()
+	boc, err := hex.DecodeString("B5EE9C7241020E010002D0000114FF00F4A413F4BCF2C80B0102012002030202D0040502F6F2D31F21821032B85A9BBAE30221821034BDAA6CBA8E4331D4D1802EF833206EF2D38FD0D72C21B008B1F4F2BF810120D721D3000193D70BFF92306DE2206EB39721F90021BAC3009170E2F2E390F82AF900BDF2E391FB04F800E0018210CDB9D286BAF2E3848308D71820C8CEF91601D72C27DEC15814F2BFD31F080902012006070069401F833206E9130E0D020D74A9130E1D74C208010F4866FA5908E1601D32731D70BFFC840148307F44351218010F47C6FA5E85F03800012000E5081BA44C383435CB09D5C164E93CAFFD0134C0C870427CB8E3886B9B04B5C04C74600BBE0CC81BBCB4E3F435CB086C022C7D3CAFF4FFCC75C2C7DC08A0C1FD219BE964238A80A914C0EEFCB8E14075CB08206C89293CAFF4C0C870427CB8E3886B9B04B5C04C745444E0C1FD1F1BE97A17C16001FE31D1ED44D0D72C24DE391544F2BFF404D31FD1F834016F125CB9F2E386F8006D802001F002802201F002802401F002238307F4866FA5327091028E3D53058307F47C6FA53253248307F40E6FA13191329950278307F45B305066E202A4208014A9088E14C8CF926F1C8AA25270F40026CF0B1FC9ED54F80FDFE810345F04C80A02FAD307D30FD31FF404D1F834016F1215BAF2E38722C020917F9522C022C300E2917F9522C024C300E2F2E388F823A67821BCF2E389F823BCF2E38A01F833206EF2D38BD020D74AC200F2E38BD74C8010F40EF2E38BD32731D70BFFED44D0D72C24DE391544F2BFF404D31FD153218307F40E6FA19330706DE30DF82358BE0C0D011689CF1612F400CB1FC9ED540B00089BC722A8001CD72C22BBB37764F2BFD31FF404D100BAF2E38C541563F910F2E38DF800F823A678C8CF915DD9BBB221CF0B1F16F40052228307F443C8CF926F1C8AA25210F40024CF0B1FC9ED54F80F22F001C8CF915DD9BBB215CB1F12F40040138307F443C8CF926F1C8AA2F400CB1FC9ED54AF8120E1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := cell.FromBOC(boc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
+}
+
 func registryTestAccounts(t *testing.T, contract [32]byte, data *cell.Cell) *tlb.ShardAccountsAugDict {
+	t.Helper()
+	return registryTestAccountsWithCode(t, contract, legacyTestRegistryCode(t), data)
+}
+
+func registryTestAccountsWithCode(t *testing.T, contract [32]byte, code, data *cell.Cell) *tlb.ShardAccountsAugDict {
 	t.Helper()
 
 	accountCell, err := tlb.ToCell(&tlb.AccountState{
@@ -492,6 +528,7 @@ func registryTestAccounts(t *testing.T, contract [32]byte, data *cell.Cell) *tlb
 			Status:  tlb.AccountStatusActive,
 			Balance: tlb.ZeroCoins,
 			StateInit: &tlb.StateInit{
+				Code: code,
 				Data: data,
 				Lib:  cell.NewDict(256),
 			},
@@ -575,4 +612,60 @@ func registryTestOverlayCount(overlay []PersistentOverlayMember, id [32]byte) in
 	}
 
 	return count
+}
+
+func TestRoleRegistryCollatorsUseGlobalADNLIDs(t *testing.T) {
+	t.Parallel()
+	addr := groupTestBytes(81)
+	validators := []testValidatorWire{{index: 0, key: groupTestBytes(41), adnl: groupTestBytes(1), weight: 1, withADNL: true}}
+	collator, protected := groupTestBytes(11), groupTestBytes(12)
+	registryConfig := cell.BeginCell().MustStoreUInt(0x3601163f, 32).MustStoreSlice(addr[:], 256).
+		MustStoreBoolBit(false).MustStoreDict(nil).MustStoreUInt(120, 32).MustStoreCoins(10).MustStoreUInt(30, 32).EndCell()
+	cfg := buildTestConfig(t, map[uint32]*cell.Cell{
+		configParamValidatorRegistry:    registryConfig,
+		configParamCurrentValidators:    buildTestValidatorSet(t, validators, true, 1),
+		configParamFundamentalContracts: registryTestFundamentalContracts(t, addr),
+	})
+	nodes := cell.NewDict(256)
+	for id, roles := range map[[32]byte]uint64{
+		collator: 3, protected: 2, validators[0].adnl: 1, registryTestKeyID(t, validators[0].key): 1,
+	} {
+		rec := cell.BeginCell().MustStoreUInt(0xac83c7be, 32).MustStoreUInt(roles, 32).MustStoreUInt(0, 32).MustStoreUInt(0, 32).MustStoreBoolBit(false).EndCell()
+		setTestDictionaryBytesKey(t, nodes, id, rec)
+	}
+	setTestDictionaryBytesKey(t, nodes, groupTestBytes(42), cell.BeginCell().MustStoreUInt(3, 32).EndCell())
+	data := cell.BeginCell().MustStoreUInt(0x9bc722a9, 32).MustStoreDict(nodes).MustStoreDict(nil).
+		MustStoreDict(nil).MustStoreRef(cell.BeginCell().EndCell()).MustStoreUInt(100, 32).EndCell()
+	input := registryTestState(t, 100, true, true, cfg, [32]byte{}, registryTestAccountsWithCode(t, addr, cell.BeginCell().EndCell(), data))
+	// Governance may upgrade the contract code before replacing ConfigParam 46.
+	oldCfg := buildTestConfig(t, map[uint32]*cell.Cell{
+		configParamValidatorRegistry:    registryTestConfig(addr, 3),
+		configParamCurrentValidators:    buildTestValidatorSet(t, validators, true, 1),
+		configParamFundamentalContracts: registryTestFundamentalContracts(t, addr),
+	})
+	oldInput := registryTestState(t, 100, true, true, oldCfg, [32]byte{}, registryTestAccountsWithCode(t, addr, cell.BeginCell().EndCell(), data))
+	oldState, oldConfig := registryTestParsedStateAndConfig(t, oldInput)
+	mixed, err := resolveCollators(oldState, oldConfig)
+	if err != nil || !slices.Equal(mixed.IDs, [][32]byte{collator}) || len(mixed.ByValidator) != 0 {
+		t.Fatalf("old config with upgraded contract code: %+v, %v", mixed, err)
+	}
+	state, config := registryTestParsedStateAndConfig(t, input)
+	r, err := resolveCollators(state, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.IDs, [][32]byte{collator}) || len(r.ByValidator) != 0 {
+		t.Fatalf("role registry projection %#v", r)
+	}
+	tracker, err := NewTracker(TrackerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	update, err := tracker.Apply(ApplyInput{Block: input.Block, Root: input.Root, AsOf: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(update.Snapshot.CollatorIDs, [][32]byte{collator}) || registryTestOverlayCount(update.Snapshot.PersistentOverlay, collator) != 1 {
+		t.Fatalf("snapshot lost global collator: %+v", update.Snapshot)
+	}
 }

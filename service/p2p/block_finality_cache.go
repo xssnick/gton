@@ -58,6 +58,7 @@ type blockFinalityEntry struct {
 	key                   tnstore.BlockRootHash
 	element               *list.Element
 	block                 ton.BlockIDExt
+	notarizedOnly         bool
 	signaturesCell        *cell.Cell
 	signaturesVerifiedKey []byte
 	sourcePeerID          PeerID
@@ -74,6 +75,7 @@ type blockFinalityAssembledEntry struct {
 
 type checkedBlockFinality struct {
 	block                 ton.BlockIDExt
+	notarizedOnly         bool
 	signaturesCell        *cell.Cell
 	signaturesVerifiedKey []byte
 	sourcePeerID          PeerID
@@ -151,6 +153,7 @@ func (c *blockFinalityCache) StoreFinality(finality checkedBlockFinality, now ti
 	entry := &blockFinalityEntry{
 		key:                   key,
 		block:                 cloneBlockID(finality.block),
+		notarizedOnly:         finality.notarizedOnly,
 		signaturesCell:        finality.signaturesCell,
 		signaturesVerifiedKey: append([]byte(nil), finality.signaturesVerifiedKey...),
 		sourcePeerID:          finality.sourcePeerID,
@@ -171,6 +174,10 @@ func (c *blockFinalityCache) StoreFinality(finality checkedBlockFinality, now ti
 		return nil, nil
 	}
 	if old := c.finalities[key]; old != nil {
+		if !old.notarizedOnly || entry.notarizedOnly {
+			c.mu.Unlock()
+			return nil, nil
+		}
 		c.deleteEntryLocked(old)
 	}
 	entry.element = c.order.PushBack(entry)
@@ -250,6 +257,7 @@ func assembleBlockFinality(candidate *blockFinalityCandidateEntry, finality *blo
 		return nil, err
 	}
 
+	downloaded.NotarizedOnly = finality.notarizedOnly
 	downloaded.Kind = blockFinalityBroadcastKind
 	downloaded.Proof = proof
 	downloaded.ProofBOC = proofBOC

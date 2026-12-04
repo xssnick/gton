@@ -105,7 +105,7 @@ func VerifyDelegationSignature(
 	collatorID [32]byte,
 	signature []byte,
 ) bool {
-	return len(signature) == ed25519.SignatureSize && ed25519.Verify(
+	return len(leaderKey) == ed25519.PublicKeySize && len(signature) == ed25519.SignatureSize && ed25519.Verify(
 		leaderKey,
 		DataToSign(sessionID, DelegationToSignBytes(windowStart, collatorID)),
 		signature,
@@ -115,7 +115,7 @@ func VerifyDelegationSignature(
 // VerifyCandidateSignature checks a leader or delegated collator signature
 // over the boxed candidate ID in the session domain.
 func VerifyCandidateSignature(key ed25519.PublicKey, sessionID [32]byte, id CandidateID, sig []byte) bool {
-	return len(sig) == ed25519.SignatureSize &&
+	return len(key) == ed25519.PublicKeySize && len(sig) == ed25519.SignatureSize &&
 		ed25519.Verify(key, DataToSign(sessionID, mustSerialize(tlCandidateID(id))), sig)
 }
 

@@ -9,8 +9,6 @@ import (
 	"math"
 	"math/big"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -1148,11 +1146,7 @@ func testBlockID(workchain int32, shard int64, seqno uint32, fill byte) ton.Bloc
 func loadMainnetConfig(tb testing.TB) *Config {
 	tb.Helper()
 
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		tb.Fatal("resolve test source path")
-	}
-	boc, err := os.ReadFile(filepath.Join(filepath.Dir(file), "../../../../tonutils-go/tlb/testdata/blockchain_config_mainnet.boc"))
+	boc, err := os.ReadFile("../../testdata/blockchain_config_mainnet.boc")
 	if err != nil {
 		tb.Fatal(err)
 	}

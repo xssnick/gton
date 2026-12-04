@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/rs/zerolog v1.35.1
 	github.com/xssnick/gton v0.0.0
-	github.com/xssnick/tonutils-go v1.19.0
+	github.com/xssnick/tonutils-go v1.19.1-0.20261104062101-beb6c4df5811
 )
 
 require (

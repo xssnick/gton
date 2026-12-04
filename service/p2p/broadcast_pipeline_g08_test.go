@@ -19,8 +19,7 @@ import (
 )
 
 // testCustomFanoutOverlays wires a public shard overlay that receives
-// broadcasts and a custom overlay this node is a block sender in, so every
-// custom fanout of an accepted broadcast lands in the custom two-step queue.
+// broadcasts and a custom overlay where this node can originate block messages.
 func testCustomFanoutOverlays(t *testing.T) (*Node, *overlaySubscription, *overlaySubscription, *overlayPeer) {
 	t.Helper()
 
@@ -66,7 +65,7 @@ func deliverTestBlockBroadcast(t *testing.T, sub *overlaySubscription, msg any, 
 	if err != nil {
 		t.Fatalf("serialize broadcast: %v", err)
 	}
-	if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID(source)); disposition != overlay.BroadcastDispositionAcceptAndRelay {
+	if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, sub.fastSync != nil, testPeerID(source)); disposition != overlay.BroadcastDispositionAcceptAndRelay {
 		t.Fatalf("broadcast from %s disposition = %v, want accept-and-relay", source, disposition)
 	}
 	return payload
@@ -84,13 +83,8 @@ func takeOffloadedBroadcastDecode(t *testing.T, node *Node) offloadedBroadcastDe
 	}
 }
 
-// TestOffloadedGarbageBlockBroadcastDoesNotTakeOverlayFanout pins that a full
-// block broadcast reaches custom and FastSync overlays only once its payload
-// decoded. The validator signatures cover the block id and proof alone, so a
-// peer can pair a real header with garbage data_compressed. The reference node
-// sends to custom overlays only after deserialize_block_broadcast succeeds; a
-// garbage copy fanned out at the acknowledgement would take the per-block
-// fanout key and keep the honest copy away from the custom overlay.
+// An invalid legacy payload must not prevent a subsequent valid copy from
+// reaching block processing. Neither is re-originated onto a custom overlay.
 func TestOffloadedGarbageBlockBroadcastDoesNotTakeOverlayFanout(t *testing.T) {
 	const kind = "tonNode.blockBroadcastCompressedV2"
 
@@ -104,7 +98,7 @@ func TestOffloadedGarbageBlockBroadcastDoesNotTakeOverlayFanout(t *testing.T) {
 	honest, block := testCompressedV2Broadcast(t, 241)
 	garbage := honest
 	garbage.DataCompressed = []byte{honest.DataCompressed[0], 0xde, 0xad, 0xbe, 0xef}
-	fanoutKey := blockOverlayRouteFanoutKey(blockOverlayFanoutRouteCustom, "block", block)
+	fanoutKey := blockPublicationRouteFanoutKey(blockOverlayFanoutRouteCustom, "block", block, true)
 
 	deliverTestBlockBroadcast(t, publicSub, garbage, "attacker")
 	if fanouts := drainCustomTwoStepFanouts(customSub); len(fanouts) != 0 {
@@ -121,17 +115,13 @@ func TestOffloadedGarbageBlockBroadcastDoesNotTakeOverlayFanout(t *testing.T) {
 		t.Fatal("garbage block broadcast took the custom fanout key")
 	}
 
-	honestPayload := deliverTestBlockBroadcast(t, publicSub, honest, "honest")
+	deliverTestBlockBroadcast(t, publicSub, honest, "honest")
 	if fanouts := drainCustomTwoStepFanouts(customSub); len(fanouts) != 0 {
 		t.Fatalf("block broadcast was fanned out before its decode: %d requests", len(fanouts))
 	}
 	node.processOffloadedBroadcastDecode(context.Background(), takeOffloadedBroadcastDecode(t, node))
-	fanouts := drainCustomTwoStepFanouts(customSub)
-	if len(fanouts) != 1 {
-		t.Fatalf("decoded honest block broadcast custom fanouts = %d, want 1", len(fanouts))
-	}
-	if fanouts[0].kind != kind || !bytes.Equal(fanouts[0].payload, honestPayload) {
-		t.Fatalf("custom fanout carries kind %s and a payload other than the honest copy", fanouts[0].kind)
+	if fanouts := drainCustomTwoStepFanouts(customSub); len(fanouts) != 0 {
+		t.Fatalf("decoded legacy block broadcast custom fanouts = %d, want 0", len(fanouts))
 	}
 	event, ok := node.eventQueue.TryPop()
 	if !ok || event.Downloaded == nil || !event.Downloaded.ID.Equals(&block) {
@@ -154,7 +144,7 @@ func TestHeldGarbageBlockBroadcastDoesNotTakeOverlayFanout(t *testing.T) {
 	if fanouts := drainCustomTwoStepFanouts(customSub); len(fanouts) != 0 {
 		t.Fatalf("held block broadcast was fanned out without a decode: %d requests", len(fanouts))
 	}
-	if node.overlayFanoutDeduper.Seen(blockOverlayRouteFanoutKey(blockOverlayFanoutRouteCustom, "block", block), time.Now()) {
+	if node.overlayFanoutDeduper.Seen(blockPublicationRouteFanoutKey(blockOverlayFanoutRouteCustom, "block", block, true), time.Now()) {
 		t.Fatal("held block broadcast took the custom fanout key")
 	}
 }
@@ -186,6 +176,10 @@ func testRawBlockCandidate(t *testing.T, seqno uint32) (tonnodeapi.NewBlockCandi
 // custom_overlays_sent_broadcasts_.
 func TestInboundCandidateFanoutSkipsCandidateThisNodePublished(t *testing.T) {
 	node, publicSub, customSub, customPeer := testCustomFanoutOverlays(t)
+	protected := testOverlaySubscription(&overlaySubscription{
+		node: node, spec: overlaySpec{Name: "protected", Kind: overlayKindFastSync, ShortID: []byte{2}}, log: discardLogger(),
+		fastSync: &fastSyncOverlayRuntime{},
+	})
 
 	published, publishedBOC := testRawBlockCandidate(t, 243)
 	node.BlockBroadcasts().publishCandidate(BlockCandidatePublication{
@@ -199,7 +193,7 @@ func TestInboundCandidateFanoutSkipsCandidateThisNodePublished(t *testing.T) {
 		t.Fatal("local candidate publication did not reach the custom overlay")
 	}
 
-	deliverTestBlockBroadcast(t, publicSub, published, "other-validator")
+	deliverTestBlockBroadcast(t, protected, published, "other-validator")
 	if fanouts := drainCustomTwoStepFanouts(customSub); len(fanouts) != 0 {
 		t.Fatalf("candidate this node published was fanned out to the custom overlay again: %d requests", len(fanouts))
 	}
@@ -207,10 +201,58 @@ func TestInboundCandidateFanoutSkipsCandidateThisNodePublished(t *testing.T) {
 		t.Fatal("candidate this node published was queued to the custom overlay again")
 	}
 
-	relayed, _ := testRawBlockCandidate(t, 244)
+	relayed, boc := testRawBlockCandidate(t, 244)
 	deliverTestBlockBroadcast(t, publicSub, relayed, "other-validator")
-	if fanouts := drainCustomTwoStepFanouts(customSub); len(fanouts) != 1 {
-		t.Fatalf("candidate this node did not publish custom fanouts = %d, want 1", len(fanouts))
+	if _, ok := customPeer.localRebroadcastQueue.TryPop(); ok {
+		t.Fatal("public candidate was re-originated on a custom overlay")
+	}
+	deliverTestBlockBroadcast(t, protected, relayed, "other-validator")
+	req, ok := customPeer.localRebroadcastQueue.TryPop()
+	if !ok || !req.forceLegacyFEC || req.kind != blockCandidateBroadcastCompressedV2Kind {
+		t.Fatalf("custom candidate = %+v, ok=%v", req, ok)
+	}
+	if req.fec == nil {
+		t.Fatal("missing FEC sender for custom candidate")
+	}
+	part, err := req.fec.Part(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg overlay.BroadcastFEC
+	if _, err = tl.Parse(&msg, part.FullWire, true); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := serializeBlockCandidateBroadcast(BlockCandidatePublication{
+		Block: relayed.ID, BlockBOC: boc, CatchainSeqno: uint32(relayed.CatchainSeqno), ValidatorSetHash: uint32(relayed.ValidatorSetHash),
+	})
+	if err != nil || !bytes.Equal(msg.DataHash, hashSimpleBroadcastPayload(wire)) {
+		t.Fatal("custom relay did not send the canonical compressed candidate")
+	}
+}
+
+func TestCustomCandidateForwardingRequiresNonSenderOnSourceOverlay(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sender bool
+	}{{"sender", true}, {"receiver", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, _, _, sink := testCustomFanoutOverlays(t)
+			remote := testPeerID("other-validator")
+			members := map[PeerID]struct{}{remote: {}}
+			if tc.sender {
+				members[node.localID] = struct{}{}
+			}
+			source := mustGetOrCreateSubscription(t, node, overlaySpec{
+				Name: "custom.source", Kind: overlayKindCustomFixed,
+				ShortID: bytes.Repeat([]byte{0x27}, PeerIDSize), BlockSenders: members,
+			})
+			candidate, _ := testRawBlockCandidate(t, 245)
+			deliverTestBlockBroadcast(t, source, candidate, "other-validator")
+			req, ok := sink.localRebroadcastQueue.TryPop()
+			if ok == tc.sender || ok && req.kind != blockCandidateBroadcastCompressedV2Kind {
+				t.Fatalf("local sender = %v, custom sink got %q, ok=%v", tc.sender, req.kind, ok)
+			}
+		})
 	}
 }
 

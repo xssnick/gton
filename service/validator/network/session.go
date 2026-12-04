@@ -111,6 +111,9 @@ type session struct {
 	specVersion uint64
 	consumer    *sessionEndpoint
 
+	banMu          sync.Mutex
+	delegationBans map[p2p.PeerID]time.Time
+
 	handleMu        sync.RWMutex
 	consensusHandle privateOverlay
 	blockSyncHandle privateOverlay
@@ -506,7 +509,7 @@ func (e *sessionEndpoint) Start(ctx context.Context, receiver validator.SessionR
 	}
 	var producer io.Closer
 	if spec.protocolVersion >= 2 && spec.signer != nil {
-		producer = e.hub.manager.broadcasts.RegisterPlumtreeProducer()
+		producer = e.hub.manager.broadcasts.RegisterPlumtreeSigner(spec.signer)
 	}
 	runCtx, runCancel := context.WithCancel(ctx)
 	e.receiver = receiver
@@ -871,9 +874,9 @@ func (e *sessionEndpoint) BroadcastCandidate(
 		}
 	}
 
-	// CandidateGenerated independently feeds public relay and the private
-	// transport. Both retain the runtime-owned immutable buffers by reference.
-	e.hub.manager.publishCandidate(spec, artifact)
+	// The block manager can use the body immediately. External publication
+	// is authorized separately by a matching notarization or final certificate.
+	e.hub.manager.cacheCandidate(spec, artifact)
 	candidateSigner := spec.signer
 	if spec.hasBlockSync() {
 		// Protocol v1 signs block-sync broadcasts with the node ADNL key. A nil
@@ -1402,16 +1405,14 @@ func (s *session) receiveCandidate(
 	if err != nil {
 		return p2p.PrivateOverlayBroadcastIgnore
 	}
-	spec := s.currentSpec()
-	if spec.protocolVersion == 1 {
-		s.manager.cacheCandidate(spec, artifact)
-	}
-	if spec.protocolVersion < 2 {
-		return p2p.PrivateOverlayBroadcastAcceptAndRelay
-	}
-
-	s.manager.publishCandidate(spec, artifact)
+	s.manager.cacheCandidate(s.currentSpec(), artifact)
 	return p2p.PrivateOverlayBroadcastAcceptAndRelay
+}
+
+// A runtime supplies the current noncritical Simplex setting, which can
+// change while the authenticated session and its overlay remain active.
+type delegationBanPolicy interface {
+	BadSignatureBanDuration() time.Duration
 }
 
 func (s *session) validateCandidateSource(
@@ -1457,19 +1458,58 @@ func (s *session) validateCandidateSource(
 		return nil, errors.New("validator network: delegated candidate signer differs from delegation")
 	}
 	if signatureChecked {
-		windowStart := extra.Slot - extra.Slot%spec.slotsPerLeaderWindow
-		leaderKey := spec.validatorKeys[expectedLeader]
-		if !simplex.VerifyDelegationSignature(
-			ed25519.PublicKey(leaderKey[:]),
-			spec.id,
-			windowStart,
-			collatorID,
-			extra.Delegation.Signature,
-		) {
-			return nil, errors.New("validator network: delegation signature is not valid")
+		if err := s.checkDelegationSignature(spec, source, expectedLeader, extra); err != nil {
+			return nil, err
 		}
 	}
 	return extra, nil
+}
+
+// checkDelegationSignature runs only after the transport authenticates the
+// source and the delegation names its key. An unchecked part cannot ban a peer.
+func (s *session) checkDelegationSignature(spec sessionSpec, source p2p.PeerID, expectedLeader int, extra *simplex.BroadcastExtra) error {
+	s.banMu.Lock()
+	until := s.delegationBans[source]
+	if time.Now().Before(until) {
+		s.banMu.Unlock()
+		return errors.New("validator network: candidate source is temporarily banned")
+	}
+	if !until.IsZero() {
+		delete(s.delegationBans, source)
+	}
+	s.banMu.Unlock()
+
+	windowStart := extra.Slot - extra.Slot%spec.slotsPerLeaderWindow
+	leaderKey := spec.validatorKeys[expectedLeader]
+	if simplex.VerifyDelegationSignature(ed25519.PublicKey(leaderKey[:]), spec.id,
+		windowStart, [32]byte(source), extra.Delegation.Signature) {
+		return nil
+	}
+
+	duration := simplex.DefaultParams().BadSignatureBanDuration
+	if binding, ok := s.activeSessionBinding(); ok {
+		if policy, ok := binding.receiver.(delegationBanPolicy); ok {
+			duration = policy.BadSignatureBanDuration()
+		}
+		binding.endpoint.endCallback()
+	}
+	if duration > 0 {
+		s.banMu.Lock()
+		if s.delegationBans == nil {
+			s.delegationBans = make(map[p2p.PeerID]time.Time)
+		}
+		now := time.Now()
+		if len(s.delegationBans) >= len(spec.candidateADNL) {
+			for banned, until := range s.delegationBans {
+				if _, authorized := spec.candidateADNL[banned]; !authorized || !now.Before(until) {
+					delete(s.delegationBans, banned)
+				}
+			}
+		}
+		s.delegationBans[source] = now.Add(duration)
+		s.banMu.Unlock()
+	}
+	return errors.New("validator network: delegation signature is not valid")
 }
 
 // sendMessageRaw snapshots the handle under the lock and sends without it, as

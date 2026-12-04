@@ -45,6 +45,8 @@ import (
 // membership, discovery, peer lifecycle
 // ---------------------------------------------------------------------------
 
+func (spec *overlaySpec) isPublicShard() bool { return spec.Kind == overlayKindPublicShard }
+
 func (spec *overlaySpec) isPrivateOverlay() bool {
 	return spec.Kind == overlayKindPrivate
 }
@@ -84,26 +86,6 @@ func (spec *overlaySpec) membersArePermanent() bool {
 		spec.Kind == overlayKindPrivate
 }
 
-// inboundQUICReopensFailingRoute reports whether a new QUIC connection a
-// roster member opens to us reopens that member's failing route and redials at
-// once (authenticatedQUICPeer.reopenFailingRoute) rather than leaving this
-// node's own traffic to it dropped until the retry gate expires. Custom fixed
-// and private overlays need the direct path: a custom overlay is often just a
-// message sender and a block sender, and a private overlay sends its consensus
-// messages point to point (dialForMessage, which a gated route refuses).
-//
-// FastSync is left out on purpose. Its roster is not permanent - it follows
-// member certificates and the validator sets, so a failing route there may
-// belong to a member that is leaving anyway - and its own sends do not hinge on
-// one member: the overlay spans a whole validator set whose members relay
-// what they receive (FEC and simple relay, two-step, Plumtree), so a member
-// this node cannot reach still gets the broadcast from the others. A reopen
-// per member and failing streak across a roster that size would also buy
-// many more handshakes.
-func (spec *overlaySpec) inboundQUICReopensFailingRoute() bool {
-	return spec.UseQUIC && spec.membersArePermanent()
-}
-
 // peersStartPending reports whether a freshly attached peer is untrusted until
 // warmup proves it answers. A configured roster member is a member from the
 // start — there is nothing to prove and no alternative peer to prefer.
@@ -139,7 +121,7 @@ func (spec *overlaySpec) rosterSizesPeerLimit() bool {
 // overlay has no DHT presence, so the archive pool must neither crawl for peers
 // on it nor own their transports.
 func (spec *overlaySpec) usesDedicatedQueryPeers() bool {
-	return spec.Kind == overlayKindCustomFixed
+	return spec.Kind == overlayKindCustomFixed || spec.Kind == overlayKindFastSync
 }
 
 // usesV1PeerGossip reports whether overlay.getRandomPeers (v1 NodesList) is
@@ -149,8 +131,7 @@ func (spec *overlaySpec) usesV1PeerGossip() bool {
 	return spec.RandomPeers && spec.Kind == overlayKindPublicShard
 }
 
-// usesFastSyncPeerGossip selects the getRandomPeersV2 exchange, which carries
-// the member certificates FastSync enrolment needs and which v1 cannot express.
+// Protected overlays exchange signed node flags through getRandomPeersV2.
 func (spec *overlaySpec) usesFastSyncPeerGossip() bool {
 	return spec.Kind == overlayKindFastSync
 }
@@ -402,7 +383,7 @@ func (spec *overlaySpec) pacesFECBursts() bool {
 
 // originatesLocalBroadcasts reports whether this overlay is a fanout sink for
 // traffic we originate or accepted elsewhere. Public overlays are covered by
-// their own relay and Plumtree; FastSync goes through fastSyncFanoutTarget.
+// their own relay and Plumtree. Validators publish to FastSync explicitly.
 func (spec *overlaySpec) originatesLocalBroadcasts() bool {
 	return spec.Kind == overlayKindCustomFixed
 }
@@ -447,10 +428,8 @@ func (s *overlaySubscription) rebroadcastPlan(kind string, payloadLen int) rebro
 	}
 }
 
-// warmupPeer is the first thing said to a freshly attached peer. The three arms
-// are different protocols, not variations of one: a custom-fixed peer gets a
-// bare ADNL nop (it may not answer overlay queries at all), a FastSync peer
-// gets the enrolment exchange, and a public peer gets capabilities plus gossip.
+// Fixed peers use transport warmup. Protected and public peers exchange
+// signed descriptors after the applicable full-node capability probe.
 func (s *overlaySubscription) warmupPeer(ctx context.Context, peer *overlayPeer) {
 	switch s.spec.Kind {
 	case overlayKindCustomFixed, overlayKindPrivate:

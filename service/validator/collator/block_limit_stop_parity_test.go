@@ -5,95 +5,60 @@ import (
 	"testing"
 )
 
-// Where the block-limit estimator stops admitting inbound internals on the
-// mainnet-heavy fixture, pinned against the reference implementation's own
-// stopping point.
+// The historical C++ bench-collate run on mainnet-heavy admitted 741 internals
+// (753 transactions, 557695 gas). Replaying the previous descriptor policy
+// reproduces all three values. Testnet 0cf60d69 instead charges each pending
+// descriptor 160 bytes and materializes the dictionaries after admission.
 //
-// THE DIVERGENCE THIS EXISTS FOR. The reference collator and this one were run
-// on byte-identical inputs (/root/bench/fx-cpp-parity/mainnet-heavy, which is
-// benchMainnetCollatedRequest at benchMainnetHeavyRepeat) with both admission
-// loops instrumented per queue entry. Both gates sit at the top of the loop and
-// are evaluated before the message is imported — here processInternals'
-// !fits(LoadNormal), there block_full_ = !fits(cl_normal) — and all 736 shared
-// entries carried byte-identical (lt, key), so the merge order was never in
-// question. What differed was the estimate:
-//
-//	                ours        reference   delta
-//	bits/8          415,112     415,390      -278
-//	cells*12        199,692     199,836      -144
-//	internal*3       82,947      83,433      -486
-//	external*40     171,440     165,800    +5,640   <- the whole divergence
-//	transactions*200 147,000    147,000         0
-//	extra_out*300     30,900     30,900         0
-//	total         1,049,091   1,044,359    +4,732   (budget 1,048,576)
-//
-// Every other term was identical at every one of the 736 indices, including gas
-// and the lt delta, and add_proof(state_root) — the suspect from the earlier
-// estimator-parity audit — was charged at the same point on both sides and to
-// within 6 reclassified edges of the same size. The external-reference term was
-// the only one that moved, and it moved because the boundary predicate here was
-// the read set, which GROWS during a collation and contains cells the transition
-// rebuilt and read back, while the reference's is per-object usage-tree
-// provenance, fixed when the cell is created. 113 hashes over 138 edges, none of
-// them held by the source tree, were charged 40 bytes each after this same walk
-// had already serialized them in full. See the ordering rule and its unit test
-// in tonutils-go tvm/cell/cell_storage_stat.go.
-//
-// The consequence was six inbound internal messages the reference admitted and
-// this collator did not, on accounts d4331c4b…, d553394b…, d5cb623e…,
-// d67b6882…, d6acf203… and d887d0e2…, all at lt 76734071000003.
-//
-// The account-dictionary contribution no longer materializes those 46 sampled
-// roots. It charges the union of predecessor Patricia paths in the same
-// 16-transaction windows instead. On this byte-identical fixture that removes
-// the remaining one-message drift too: transactions, gas and stopping point all
-// match the reference while the real ShardAccounts root is built only once.
-//
-// So these numbers are pinned to catch movement, not to claim identity. If they
-// change, re-run the oracle before re-pinning them:
-//
-//	bench-collate --fixture /root/bench/fx-cpp-parity/mainnet-heavy \
-//	    --iterations 1 --dump-block ref.boc
-//	# reference: 753 transactions, 557695 gas
-func TestMainnetHeavyStopsWhereTheReferenceStops(t *testing.T) {
+// The new thresholds below come from running the upstream estimate_block_size
+// and fits methods on every Go admission sample for this fixture. After 725
+// imports there are 1450 pending descriptors and the estimate is 1048341
+// bytes. After 726 it is 1049846. Gas, LT and collated data fit on both rows.
+// These are C++ formula results on Go accounting inputs. The transaction and
+// gas totals below are the Go block produced by that cutoff.
+func TestMainnetHeavyDescriptorAdmissionBoundary(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
 		t.Skip("heavy mainnet collation is slow")
 	}
 
-	// The reference's own figures on the same fixture, measured, not assumed.
-	const (
-		referenceImported     = 741
-		referenceTransactions = 753
-		referenceGas          = 557695
-	)
+	// The C++ terms in wire-accounting order: base, bits, cells, internal
+	// refs, external refs, transactions, extra out messages, unflushed
+	// descriptors and the predecessor-account paths. Library diff is zero.
+	const bytesAfter725 = 2000 + (2_215_447 >> 3) + 7_642*12 + 11_876*3 +
+		2_233*40 + 725*200 + 100*300 + 1_450*160 + 145_759
+	for _, tc := range []struct {
+		name      string
+		byteLimit uint64
+		imported  uint32
+	}{
+		{"mainnet limit", 1 << 20, 726},
+		{"at estimate", bytesAfter725, 725},
+		{"one byte above estimate", bytesAfter725 + 1, 726},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := benchMainnetCollatedRequest(t, benchMainnetHeavyRepeat)
+			limit := &req.Masterchain.Config.basechain.limits.bytes[LoadNormal]
+			if *limit != 1<<20 {
+				t.Fatalf("fixture normal byte limit is %d, want %d", *limit, 1<<20)
+			}
+			*limit = tc.byteLimit
 
-	req := benchMainnetCollatedRequest(t, benchMainnetHeavyRepeat)
-	candidate, err := testBuilder().BuildShard(context.Background(), req)
-	if err != nil {
-		t.Fatalf("collate mainnet-heavy: %v", err)
-	}
-	stats := candidate.Stats
-
-	// The arm has to actually reach the limit, or it proves nothing about where
-	// admission stops.
-	if stats.OverloadReason != OverloadBlockLimit {
-		t.Fatalf("overload reason is %v, want %v — this arm no longer stops on a block limit",
-			stats.OverloadReason, OverloadBlockLimit)
-	}
-	if stats.EnqueuedMessages == 0 {
-		t.Fatal("nothing was enqueued, so the block did not fill")
-	}
-
-	if stats.GasUsed != referenceGas {
-		t.Fatalf("gas is %d, want the reference's %d", stats.GasUsed, referenceGas)
-	}
-	if stats.InternalsImported != referenceImported {
-		t.Fatalf("imported %d internals, want the reference's %d",
-			stats.InternalsImported, referenceImported)
-	}
-	if stats.Transactions != referenceTransactions {
-		t.Fatalf("produced %d transactions, want the reference's %d",
-			stats.Transactions, referenceTransactions)
+			candidate, err := testBuilder().BuildShard(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stats := candidate.Stats
+			if stats.OverloadReason != OverloadBlockLimit || stats.EnqueuedMessages == 0 {
+				t.Fatalf("expected a full block, got overload reason %v and %d enqueued messages",
+					stats.OverloadReason, stats.EnqueuedMessages)
+			}
+			if stats.InternalsImported != tc.imported {
+				t.Fatalf("limit %d admitted %d internals, want %d", tc.byteLimit, stats.InternalsImported, tc.imported)
+			}
+			if tc.byteLimit == 1<<20 && (stats.Transactions != 738 || stats.GasUsed != 553387) {
+				t.Fatalf("produced %d transactions and used %d gas, want 738 and 553387", stats.Transactions, stats.GasUsed)
+			}
+		})
 	}
 }

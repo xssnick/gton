@@ -213,8 +213,12 @@ func (n *Node) decodePendingBlockBroadcast(ctx context.Context, req pendingBlock
 		if req.proofRoot == nil {
 			return nil, fmt.Errorf("pending compressed V2 broadcast %s has no parsed proof root", tnstore.FormatBlockRef(req.block))
 		}
-		downloaded, _, err := n.decodeBlockBroadcastCompressedV2WithProofRoot(ctx, data, req.proofRoot, nil, req.prev)
-		return downloaded, err
+		downloaded, signatures, err := n.decodeBlockBroadcastCompressedV2WithProofRoot(ctx, data, req.proofRoot, nil, req.prev)
+		if err != nil {
+			return nil, err
+		}
+		downloaded.NotarizedOnly = !signatures.Final()
+		return downloaded, nil
 	default:
 		return nil, fmt.Errorf("unexpected pending block broadcast %T", req.msg)
 	}

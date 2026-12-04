@@ -1067,7 +1067,7 @@ func (c *collation) dequeueDelivered(entry queueEntry, importBlockLT uint64) err
 	if err != nil {
 		return err
 	}
-	if err = c.insert(c.outMessages.AugmentedDictionary, &c.outDescr, entry.msg, out); err != nil {
+	if err = c.insert(&c.outDescr, entry.msg, out); err != nil {
 		return err
 	}
 	if err = c.registerQueueOp(); err != nil {

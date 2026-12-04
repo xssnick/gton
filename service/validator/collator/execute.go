@@ -463,7 +463,7 @@ func (c *collation) processExternalBatch(
 		if err != nil {
 			return externalBatchResult{}, err
 		}
-		if err = c.insert(c.inMessages.AugmentedDictionary, &c.inDescr, root, in); err != nil {
+		if err = c.insert(&c.inDescr, root, in); err != nil {
 			return externalBatchResult{}, err
 		}
 
@@ -607,7 +607,7 @@ func (c *collation) completeGeneratedImmediate(
 	if err != nil {
 		return err
 	}
-	if err = c.insert(c.inMessages.AugmentedDictionary, &c.inDescr, item.root, in); err != nil {
+	if err = c.insert(&c.inDescr, item.root, in); err != nil {
 		return err
 	}
 	if item.dispatchEnvelope == nil {
@@ -615,7 +615,7 @@ func (c *collation) completeGeneratedImmediate(
 		if outErr != nil {
 			return outErr
 		}
-		if err = c.insert(c.outMessages.AugmentedDictionary, &c.outDescr, item.root, out); err != nil {
+		if err = c.insert(&c.outDescr, item.root, out); err != nil {
 			return err
 		}
 		if c.fullCollated {
@@ -689,10 +689,10 @@ func (c *collation) enqueue(item *newMessage, source, destination msgpool.Accoun
 		if outErr != nil {
 			return outErr
 		}
-		if err = c.insert(c.outMessages.AugmentedDictionary, &c.outDescr, item.root, out); err != nil {
+		if err = c.insert(&c.outDescr, item.root, out); err != nil {
 			return err
 		}
-		if err = c.insert(c.inMessages.AugmentedDictionary, &c.inDescr, item.root, in); err != nil {
+		if err = c.insert(&c.inDescr, item.root, in); err != nil {
 			return err
 		}
 	} else {
@@ -700,7 +700,7 @@ func (c *collation) enqueue(item *newMessage, source, destination msgpool.Accoun
 		if outErr != nil {
 			return outErr
 		}
-		if err = c.insert(c.outMessages.AugmentedDictionary, &c.outDescr, item.root, out); err != nil {
+		if err = c.insert(&c.outDescr, item.root, out); err != nil {
 			return err
 		}
 	}
@@ -1170,38 +1170,24 @@ func (c *collation) registerOutputs(
 }
 
 func (c *collation) insert(
-	dict *cell.AugmentedDictionary,
 	batch *descriptorBatch,
 	message, descriptor *cell.Cell,
 ) error {
-	return c.insertKeyed(dict, batch, descriptorKey(message), descriptor)
+	return c.insertKeyed(batch, message.HashKey(), descriptor)
 }
 
-// insertKeyed is insert for a caller that already holds the descriptor key. A
-// message both imported and dequeued in the same block is written to two
-// dictionaries under the identical key cell, and building it twice costs a
-// cell and a hash for nothing.
+// An imported and dequeued message uses the same hash in both dictionaries.
 func (c *collation) insertKeyed(
-	dict *cell.AugmentedDictionary,
 	batch *descriptorBatch,
 	key cell.Hash,
 	descriptor *cell.Cell,
 ) error {
-	batch.addKeyed(key, descriptor)
 	if err := c.limits.storage.AddCell(descriptor); err != nil {
 		return err
 	}
-	batch.ops++
-	if batch.ops&descriptorFlushMask != 0 {
-		return nil
-	}
-	// The root is sampled on the same cadence it always was, and the batch is
-	// applied immediately before that read, so what the limiter measures is a
-	// current dictionary rather than a stale one.
-	if err := batch.flush(dict); err != nil {
-		return err
-	}
-	return c.limits.storage.AddCell(dict.RootCell())
+	batch.pending = append(batch.pending, descriptorEntry{key: key, value: descriptor})
+	c.limits.pendingDescriptors++
+	return nil
 }
 
 func (c *collation) registerQueueOp() error {

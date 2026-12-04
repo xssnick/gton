@@ -278,7 +278,7 @@ func TestGeneratedValidatorRegistryIsUsableByValidatorTracker(t *testing.T) {
 		t.Fatalf("parse generated master state: %v", err)
 	}
 	rawConfig := tlb.BlockchainConfig{Root: state.ConfigRoot}
-	parameter, err := rawConfig.GetParam(configParamValidatorRegistry)
+	parameter, err := rawConfig.GetParam(tlb.ConfigParamValidatorRegistry)
 	if err != nil {
 		t.Fatalf("load validator registry config: %v", err)
 	}
@@ -287,7 +287,7 @@ func TestGeneratedValidatorRegistryIsUsableByValidatorTracker(t *testing.T) {
 	registryAddress := loader.MustLoadSlice(256)
 	maxCollators := loader.MustLoadUInt(32)
 	hasNewCodeHash := loader.MustLoadBoolBit()
-	if constructor != validatorRegistryConfigConstructor ||
+	if constructor != 0x3601163e ||
 		!bytes.Equal(registryAddress, built.validatorRegistry.Data()) ||
 		maxCollators != 8 || hasNewCodeHash || loader.BitsLeft() != 0 || loader.RefsNum() != 0 {
 		t.Fatalf("unexpected validator registry config")

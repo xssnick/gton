@@ -22,9 +22,12 @@ import (
 )
 
 const (
-	livePlumtreeCandidateKind = "tonNode.newBlockCandidateBroadcastCompressed"
-	livePlumtreeFinalityKind  = "tonNode.blockFinalityBroadcast"
+	livePlumtreeFinalityKind = "tonNode.blockFinalityBroadcast"
 )
+
+func livePlumtreeCandidate(kind string) bool {
+	return kind == "tonNode.newBlockCandidateBroadcastCompressedV2" || kind == "tonNode.newBlockCandidateBroadcastCompressed"
+}
 
 type livePlumtreeObserver struct {
 	observations chan p2p.BroadcastPipelineStageObservation
@@ -48,7 +51,7 @@ type livePlumtreeAdmission struct{}
 func (livePlumtreeAdmission) CanAcceptBroadcast(
 	req p2p.BroadcastAdmissionRequest,
 ) bool {
-	return req.Kind == livePlumtreeCandidateKind ||
+	return livePlumtreeCandidate(req.Kind) ||
 		req.Kind == livePlumtreeFinalityKind
 }
 
@@ -332,7 +335,7 @@ func TestIntegrationReceivesPublicPlumtreeBroadcasts(t *testing.T) {
 			)
 		case observation := <-observer.observations:
 			switch {
-			case observation.Kind == livePlumtreeCandidateKind &&
+			case livePlumtreeCandidate(observation.Kind) &&
 				observation.Stage == "candidate_decode" &&
 				observation.Result == "success":
 				candidateDecoded = true

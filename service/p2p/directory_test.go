@@ -227,8 +227,10 @@ func TestAdvertisementDrawsFromDirectory(t *testing.T) {
 			t.Fatalf("build overlay node: %v", err)
 		}
 		sub.mx.Lock()
-		sub.rememberDirectoryPeerLocked(testPeerID(fmt.Sprintf("adv-%d", i)), pub, "", "", node, now, directoryHearsay)
+		id := testPeerID(fmt.Sprintf("adv-%d", i))
+		sub.rememberDirectoryPeerLocked(id, pub, "", "", node, now, directoryHearsay)
 		sub.mx.Unlock()
+		sub.recordDirectoryCompatibility(id, true)
 	}
 
 	if got := len(sub.overlayNodesSnapshot(maxPeersPerOverlay)); got != 5 {
@@ -360,8 +362,10 @@ func TestAdvertisementSamplesOnlyUpToLimit(t *testing.T) {
 			t.Fatalf("build overlay node: %v", err)
 		}
 		sub.mx.Lock()
-		sub.rememberDirectoryPeerLocked(testPeerID(fmt.Sprintf("adv-%d", i)), pub, "", "", node, now, directoryHearsay)
+		id := testPeerID(fmt.Sprintf("adv-%d", i))
+		sub.rememberDirectoryPeerLocked(id, pub, "", "", node, now, directoryHearsay)
 		sub.mx.Unlock()
+		sub.recordDirectoryCompatibility(id, true)
 	}
 
 	const limit = 3
@@ -406,6 +410,10 @@ func TestAdvertisementReturnsDeepCopies(t *testing.T) {
 	sub.rememberDirectoryPeerLocked(id, pub, "", "", node, now, directoryHearsay)
 	sub.mx.Unlock()
 
+	if list := sub.overlayNodesSnapshot(4); len(list) != 0 {
+		t.Fatal("gossip advertised a peer before QUIC capability admission")
+	}
+	sub.recordDirectoryCompatibility(id, true)
 	list := sub.overlayNodesSnapshot(4)
 	if len(list) != 1 {
 		t.Fatalf("advertised %d nodes, want 1", len(list))

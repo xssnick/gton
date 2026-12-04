@@ -36,7 +36,8 @@ func isPeerQueryNotReady(err error) bool {
 	var notReady peerQueryNotReadyError
 	return errors.As(err, &notReady) ||
 		errors.Is(err, ErrBlockNotAvailable) ||
-		errors.Is(err, ErrStateNotAvailable)
+		errors.Is(err, ErrStateNotAvailable) ||
+		errors.Is(err, ErrCompressedBlockStateNotReady)
 }
 
 type peerQueryOperation struct {
@@ -196,7 +197,7 @@ func (s *overlaySubscription) downloadBlockFullFromPeer(ctx context.Context, req
 		return DownloadedBlock{}, err
 	}
 
-	downloaded, err := s.node.chainNode().decodeDownloadedBlock(ctx, resp)
+	downloaded, err := s.node.chainNode().decodeDownloadedBlock(resp)
 	if err != nil {
 		return DownloadedBlock{}, err
 	}
@@ -224,14 +225,33 @@ func clampStagedProbePeers(peers []*overlayPeer, peerLimit, stagedPeerLimit int,
 	return peers, peerLimit, stagedPeerLimit
 }
 
+// Even without local metadata, the requested predecessor binds every reply.
+func (s *overlaySubscription) nextDownloadPredecessor(ctx context.Context, prev ton.BlockIDExt) (*tnstore.BlockMeta, error) {
+	meta, err := s.localBlockMeta(ctx, prev, 0)
+	if errors.Is(err, tnstore.ErrNotFound) {
+		return &tnstore.BlockMeta{ID: prev}, nil
+	}
+	return meta, err
+}
+
+func recentNextBlockMiss(previous *tnstore.BlockMeta, err error, now time.Time) bool {
+	return isPeerQueryNotReady(err) && previous.GenUTime != 0 &&
+		int64(previous.GenUTime) >= now.Unix()-5
+}
+
 func (s *overlaySubscription) downloadNextFull(ctx context.Context, prev ton.BlockIDExt) (*DownloadedBlock, error) {
 	peers := s.chainBlockDownloadCandidates(prev)
 	if len(peers) == 0 {
 		return nil, errors.New("overlay has no connected peers")
 	}
 
+	previous, err := s.nextDownloadPredecessor(ctx, prev)
+	if err != nil {
+		return nil, err
+	}
+
 	req := DownloadNextBlockFull{PrevBlock: prev}
-	return s.downloadNextFullFromPeers(ctx, prev, peers, blockDownloadParallelism(peers), req)
+	return s.downloadNextFullFromPeers(ctx, previous, peers, blockDownloadParallelism(peers), req)
 }
 
 func (s *overlaySubscription) probeNextFull(ctx context.Context, prev ton.BlockIDExt, opts ProbeNextBlockFullOptions) (*DownloadedBlock, error) {
@@ -253,6 +273,11 @@ func (s *overlaySubscription) probeNextFull(ctx context.Context, prev ton.BlockI
 	var stagedPeerLimit int
 	peers, peerLimit, stagedPeerLimit = clampStagedProbePeers(peers, peerLimit, opts.StagedPeerLimit, opts.StageDelay)
 
+	previous, err := s.nextDownloadPredecessor(ctx, prev)
+	if err != nil {
+		return nil, err
+	}
+
 	req := DownloadNextBlockFull{PrevBlock: prev}
 	var liveNotAvailableMisses atomic.Int64
 	probeOpts := probeFullPeerOptions{
@@ -266,8 +291,11 @@ func (s *overlaySubscription) probeNextFull(ctx context.Context, prev ton.BlockI
 		probeOpts.earlyFailureCount = liveNextEarlyFailureCount(len(peers))
 	}
 	downloaded, err := probeFullFromPeersWithOptions(ctx, peers, probeOpts, func(ctx context.Context, peer *overlayPeer) (DownloadedBlock, error) {
-		return s.downloadNextFullFromPeer(ctx, prev, peer, req, opts.LiveTail, liveNotAvailableMisses.Load())
+		return s.downloadNextFullFromPeer(ctx, previous, peer, req, opts.LiveTail, liveNotAvailableMisses.Load())
 	}, func(peer *overlayPeer, err error) {
+		if recentNextBlockMiss(previous, err, time.Now()) {
+			return
+		}
 		if opts.LiveTail {
 			if errors.Is(err, ErrBlockNotAvailable) {
 				liveNotAvailableMisses.Add(1)
@@ -344,15 +372,17 @@ func (s *overlaySubscription) nextBlockDescription(ctx context.Context, prev ton
 	return res.value, nil
 }
 
-func (s *overlaySubscription) downloadNextFullFromPeers(ctx context.Context, chain ton.BlockIDExt, peers []*overlayPeer, parallelism int, req DownloadNextBlockFull) (*DownloadedBlock, error) {
+func (s *overlaySubscription) downloadNextFullFromPeers(ctx context.Context, previous *tnstore.BlockMeta, peers []*overlayPeer, parallelism int, req DownloadNextBlockFull) (*DownloadedBlock, error) {
 	res, err := runFirstPeerRequest(ctx, peers, peerRequestOptions{
 		parallelism: parallelism,
 		hedgeDelay:  downloadQueryHedgeDelay,
 		onFailure: func(peer *overlayPeer, err error) {
-			s.noteChainBlockDownloadFailure(chain, peer, err)
+			if !recentNextBlockMiss(previous, err, time.Now()) {
+				s.noteChainBlockDownloadFailure(previous.ID, peer, err)
+			}
 		},
 	}, func(ctx context.Context, peer *overlayPeer) (DownloadedBlock, error) {
-		return s.downloadNextFullFromPeer(ctx, chain, peer, req, false, 0)
+		return s.downloadNextFullFromPeer(ctx, previous, peer, req, false, 0)
 	})
 	if err != nil {
 		return nil, err
@@ -362,18 +392,10 @@ func (s *overlaySubscription) downloadNextFullFromPeers(ctx context.Context, cha
 	return &block, nil
 }
 
-func (s *overlaySubscription) downloadNextFullFromPeer(ctx context.Context, chain ton.BlockIDExt, peer *overlayPeer, req DownloadNextBlockFull, liveTail bool, liveNotAvailableMisses int64) (result DownloadedBlock, err error) {
+func (s *overlaySubscription) downloadNextFullFromPeer(ctx context.Context, previous *tnstore.BlockMeta, peer *overlayPeer, req DownloadNextBlockFull, liveTail bool, liveNotAvailableMisses int64) (result DownloadedBlock, err error) {
 	query := s.beginPeerQueryOperation(peer)
 	defer func() {
-		// On the live tail this node probes ahead of block production, so
-		// "the next block does not exist yet" is the expected answer, not a
-		// fault by the peer. An overlay whose readiness is probe-driven charges
-		// every non-nil outcome to the acceptor, so leaving this as an error put
-		// all of a custom overlay's acceptors into the cooldown on nearly every
-		// round and took the overlay out of query selection entirely. Only this
-		// probe is exempt: elsewhere "not available" does mean the acceptor
-		// could not serve what was asked for.
-		if liveTail && errors.Is(err, ErrBlockNotAvailable) {
+		if recentNextBlockMiss(previous, err, time.Now()) {
 			query.finish(nil)
 			return
 		}
@@ -386,15 +408,31 @@ func (s *overlaySubscription) downloadNextFullFromPeer(ctx context.Context, chai
 		return DownloadedBlock{}, err
 	}
 
-	block, err := s.node.chainNode().decodeDownloadedBlock(ctx, resp)
+	if _, empty := resp.(tonnodeapi.DataFullEmpty); empty {
+		return DownloadedBlock{}, ErrBlockNotAvailable
+	}
+
+	expected := previous
+	if len(expected.NextRefs) == 0 {
+		// Another path can install the successor while the request is in flight.
+		expected, err = s.nextDownloadPredecessor(ctx, previous.ID)
+		if err != nil {
+			return DownloadedBlock{}, err
+		}
+	}
+
+	block, err := s.node.chainNode().decodeDownloadedBlock(resp)
 	if err != nil {
 		return DownloadedBlock{}, err
 	}
+	if err = validateDownloadedNextLink(expected, block.ID, block.Meta.PrevRefs); err != nil {
+		return DownloadedBlock{}, err
+	}
 	elapsed := time.Since(started)
-	if liveTail && isMasterchainBlock(chain) {
-		s.noteLiveNextDownloadSuccess(chain, peer, block, elapsed, liveNotAvailableMisses)
+	if liveTail && isMasterchainBlock(previous.ID) {
+		s.noteLiveNextDownloadSuccess(previous.ID, peer, block, elapsed, liveNotAvailableMisses)
 	} else {
-		s.noteChainBlockDownloadSuccess(chain, peer, block, elapsed)
+		s.noteChainBlockDownloadSuccess(previous.ID, peer, block, elapsed)
 	}
 	return *block, nil
 }

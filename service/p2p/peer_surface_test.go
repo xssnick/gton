@@ -703,7 +703,7 @@ func TestBuildOverlaySpecUsesCppNodeProtoVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build master overlay spec: %v", err)
 	}
-	if master.ProtoVersionMajor != 3 || master.ProtoVersionMinor != 2 {
+	if master.ProtoVersionMajor != 3 || master.ProtoVersionMinor != 4 {
 		t.Fatalf("unexpected master proto version %d.%d", master.ProtoVersionMajor, master.ProtoVersionMinor)
 	}
 
@@ -711,7 +711,7 @@ func TestBuildOverlaySpecUsesCppNodeProtoVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build base overlay spec: %v", err)
 	}
-	if base.ProtoVersionMajor != 3 || base.ProtoVersionMinor != 2 {
+	if base.ProtoVersionMajor != 3 || base.ProtoVersionMinor != 4 {
 		t.Fatalf("unexpected base proto version %d.%d", base.ProtoVersionMajor, base.ProtoVersionMinor)
 	}
 }

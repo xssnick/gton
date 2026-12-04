@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xssnick/raptorq"
@@ -62,11 +63,13 @@ type plumtreePeerSet interface {
 // of once per candidate. Built under e.mu from the same eager slots it answers
 // for, so every looked-up peer is present by construction.
 type plumtreeReceiveVerdicts struct {
+	index    map[PeerID]int
 	peers    []PeerID
 	receives []bool
 }
 
 type plumtreeVerdictScratch struct {
+	index         map[PeerID]int
 	peerBuffer    [plumtreeActiveNeighbourLimit]PeerID
 	receiveBuffer [plumtreeActiveNeighbourLimit]bool
 	peers         []PeerID
@@ -74,6 +77,7 @@ type plumtreeVerdictScratch struct {
 }
 
 func (s *plumtreeVerdictScratch) reset() {
+	clear(s.index)
 	if s.peers == nil {
 		s.peers = s.peerBuffer[:0]
 	} else {
@@ -87,14 +91,38 @@ func (s *plumtreeVerdictScratch) reset() {
 }
 
 func (s *plumtreeVerdictScratch) addUnique(peer PeerID) {
-	if slices.Contains(s.peers, peer) {
-		return
+	if len(s.peers) < 16 {
+		if slices.Contains(s.peers, peer) {
+			return
+		}
+	} else {
+		s.indexPeers()
+		if _, ok := s.index[peer]; ok {
+			return
+		}
+		s.index[peer] = len(s.peers)
 	}
-
 	s.peers = append(s.peers, peer)
 }
 
+// Larger public relay meshes share a lookup table across all 45 FEC parts.
+func (s *plumtreeVerdictScratch) indexPeers() {
+	if len(s.index) > 0 {
+		return
+	}
+	if s.index == nil {
+		s.index = make(map[PeerID]int, len(s.peers))
+	}
+	for i, peer := range s.peers {
+		s.index[peer] = i
+	}
+}
+
 func (v *plumtreeReceiveVerdicts) receivesBroadcasts(peer PeerID) bool {
+	if len(v.index) > 0 {
+		i, ok := v.index[peer]
+		return ok && v.receives[i]
+	}
 	for i, candidate := range v.peers {
 		if candidate == peer {
 			return v.receives[i]
@@ -107,7 +135,11 @@ func (e *plumtreeEngine) resolveReceiveVerdictsLocked() plumtreeReceiveVerdicts 
 	scratch := &e.verdictScratch
 	scratch.receives = slices.Grow(scratch.receives, len(scratch.peers))
 	scratch.receives = scratch.receives[:len(scratch.peers)]
+	if len(scratch.peers) > 16 {
+		scratch.indexPeers()
+	}
 	verdicts := plumtreeReceiveVerdicts{
+		index:    scratch.index,
 		peers:    scratch.peers,
 		receives: scratch.receives,
 	}
@@ -124,8 +156,7 @@ func (e *plumtreeEngine) slotReceiveVerdictsLocked(
 ) plumtreeReceiveVerdicts {
 	scratch := &e.verdictScratch
 	scratch.reset()
-	count := int(slot.eagerCount)
-	scratch.peers = append(scratch.peers, slot.eager[:count]...)
+	scratch.peers = append(scratch.peers, slot.eager...)
 	return e.resolveReceiveVerdictsLocked()
 }
 
@@ -136,7 +167,7 @@ func (e *plumtreeEngine) fecEagerReceiveVerdictsLocked() plumtreeReceiveVerdicts
 	scratch.reset()
 	for treeIndex := plumtreeFECTreeOffset; treeIndex < plumtreeTreeSlots; treeIndex++ {
 		slot := &e.slots[treeIndex]
-		for i := range int(slot.eagerCount) {
+		for i := range len(slot.eager) {
 			scratch.addUnique(slot.eager[i])
 		}
 	}
@@ -284,10 +315,11 @@ type plumtreeActions struct {
 }
 
 type plumtreeEngineConfig struct {
-	LocalID          PeerID
-	IsOriginalSender bool
-	CanOriginate     bool
-	Now              func() time.Time
+	LocalID           PeerID
+	IsOriginalSender  bool
+	CanOriginate      bool
+	RebroadcastFanout int
+	Now               func() time.Time
 }
 
 type plumtreePartKey struct {
@@ -308,10 +340,8 @@ type plumtreePendingPeer struct {
 }
 
 type plumtreeSlot struct {
-	eager        [plumtreeRegularEagerLimit]PeerID
-	eagerCount   uint8
-	pending      [plumtreeRegularEagerLimit]plumtreePendingPeer
-	pendingCount uint8
+	eager   []PeerID
+	pending []plumtreePendingPeer
 }
 
 type plumtreePeerActivity struct {
@@ -331,11 +361,9 @@ type plumtreePartState struct {
 	signature   []byte
 	wire        plumtreePayloadWire
 
-	fullSentTo    [plumtreeRegularEagerLimit]PeerID
-	fullSentCount uint8
+	fullSentTo []PeerID
 	// Each part is forwarded once against one active-neighbour snapshot.
-	advertisedTo    [plumtreeIHaveFanout]PeerID
-	advertisedCount uint8
+	advertisedTo []PeerID
 }
 
 type plumtreeFECState struct {
@@ -406,21 +434,27 @@ type plumtreeRepairAttempt struct {
 type plumtreeEngine struct {
 	mu sync.Mutex
 
-	budget           *plumtreeMemoryBudget
-	localID          PeerID
-	isOriginalSender bool
-	canOriginate     bool
-	localEagerLimit  int
-	now              func() time.Time
-	peers            plumtreePeerSet
-	verifier         plumtreeVerifier
-	stats            *plumtreeStats
+	budget            *plumtreeMemoryBudget
+	localID           PeerID
+	isOriginalSender  bool
+	canOriginate      bool
+	localEagerLimit   int
+	rebroadcastFanout int
+	sampleScratch     []int
+	sampleSet         map[int]struct{}
+	now               func() time.Time
+	peers             plumtreePeerSet
+	verifier          plumtreeVerifier
+	stats             *plumtreeStats
 	// verdictScratch is reused only while mu is held. Returned verdict views
 	// stay valid until the next roster resolution in the same critical section.
 	verdictScratch plumtreeVerdictScratch
 
-	slots      [plumtreeTreeSlots]plumtreeSlot
-	activities map[PeerID]plumtreePeerActivity
+	slots           [plumtreeTreeSlots]plumtreeSlot
+	activities      map[PeerID]plumtreePeerActivity
+	simpleEager     sync.Map
+	originalRole    atomic.Bool
+	eagerMembership sync.Map // peer IDs with at least one eager tree, read by the roster without taking mu
 
 	fecStates    map[[sha256.Size]byte]*plumtreeFECState
 	fecOldest    *plumtreeFECState
@@ -466,30 +500,39 @@ func newPlumtreeEngine(
 	}
 
 	localEagerLimit := plumtreeRegularEagerLimit
-	if config.IsOriginalSender {
+	if config.RebroadcastFanout > 0 {
+		config.IsOriginalSender = true
+		localEagerLimit = config.RebroadcastFanout
+	} else if config.IsOriginalSender {
 		localEagerLimit = plumtreeOriginalEagerLimit
 	}
 
-	return &plumtreeEngine{
-		budget:           budget,
-		localID:          config.LocalID,
-		isOriginalSender: config.IsOriginalSender,
-		canOriginate:     config.CanOriginate || config.IsOriginalSender,
-		localEagerLimit:  localEagerLimit,
-		now:              config.Now,
-		peers:            peers,
-		verifier:         verifier,
-		stats:            stats,
-		activities:       make(map[PeerID]plumtreePeerActivity),
-		fecStates:        make(map[[sha256.Size]byte]*plumtreeFECState),
-		simpleStates:     make(map[[sha256.Size]byte]*plumtreeSimpleState),
-		missing:          make(map[plumtreePartKey]*plumtreeMissingPart),
-		announcements:    make(map[PeerID]*plumtreePeerAnnouncements),
-		repairs:          make(map[uint64]plumtreeRepairAttempt),
-		delivered:        newPlumtreeRingSet[[sha256.Size]byte](plumtreeDeliveredLimit),
-		proven:           newPlumtreeRingSet[[sha256.Size]byte](plumtreeProvenLimit),
-		notFoundBody:     notFoundBody,
-	}, nil
+	if stats != nil {
+		stats.original.Store(config.IsOriginalSender)
+	}
+	engine := &plumtreeEngine{
+		rebroadcastFanout: config.RebroadcastFanout,
+		budget:            budget,
+		localID:           config.LocalID,
+		isOriginalSender:  config.IsOriginalSender,
+		canOriginate:      config.CanOriginate || config.IsOriginalSender,
+		localEagerLimit:   localEagerLimit,
+		now:               config.Now,
+		peers:             peers,
+		verifier:          verifier,
+		stats:             stats,
+		activities:        make(map[PeerID]plumtreePeerActivity),
+		fecStates:         make(map[[sha256.Size]byte]*plumtreeFECState),
+		simpleStates:      make(map[[sha256.Size]byte]*plumtreeSimpleState),
+		missing:           make(map[plumtreePartKey]*plumtreeMissingPart),
+		announcements:     make(map[PeerID]*plumtreePeerAnnouncements),
+		repairs:           make(map[uint64]plumtreeRepairAttempt),
+		delivered:         newPlumtreeRingSet[[sha256.Size]byte](plumtreeDeliveredLimit),
+		proven:            newPlumtreeRingSet[[sha256.Size]byte](plumtreeProvenLimit),
+		notFoundBody:      notFoundBody,
+	}
+	engine.originalRole.Store(config.IsOriginalSender)
+	return engine, nil
 }
 
 func (e *plumtreeEngine) Close() {
@@ -510,6 +553,8 @@ func (e *plumtreeEngine) Close() {
 
 	e.slots = [plumtreeTreeSlots]plumtreeSlot{}
 	e.activities = nil
+	e.eagerMembership.Clear()
+	e.simpleEager.Clear()
 	e.fecStates = nil
 	e.simpleStates = nil
 	e.missing = nil
@@ -531,11 +576,16 @@ func (e *plumtreeEngine) SetOriginalSender(original bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	original = original || e.rebroadcastFanout > 0
 	if e.closed || e.isOriginalSender == original {
 		return
 	}
 
 	e.isOriginalSender = original
+	e.originalRole.Store(original)
+	if e.stats != nil {
+		e.stats.original.Store(original)
+	}
 	e.localEagerLimit = plumtreeRegularEagerLimit
 	if original {
 		e.localEagerLimit = plumtreeOriginalEagerLimit
@@ -543,25 +593,19 @@ func (e *plumtreeEngine) SetOriginalSender(original bool) {
 
 	for i := range e.slots {
 		slot := &e.slots[i]
-		for slot.eagerCount > 0 {
-			e.removeEagerAtLocked(slot, int(slot.eagerCount)-1)
+		for len(slot.eager) > 0 {
+			e.removeEagerAtLocked(slot, len(slot.eager)-1)
 		}
-		slot.pending = [plumtreeRegularEagerLimit]plumtreePendingPeer{}
-		slot.pendingCount = 0
+		slot.pending = nil
 	}
 }
 
 func (s *plumtreeSlot) hasEager(peer PeerID) bool {
-	for i := range int(s.eagerCount) {
-		if s.eager[i] == peer {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.eager, peer)
 }
 
 func (s *plumtreeSlot) eagerIndex(peer PeerID) int {
-	for i := range int(s.eagerCount) {
+	for i := range len(s.eager) {
 		if s.eager[i] == peer {
 			return i
 		}
@@ -570,7 +614,7 @@ func (s *plumtreeSlot) eagerIndex(peer PeerID) int {
 }
 
 func (s *plumtreeSlot) pendingIndex(peer PeerID) int {
-	for i := range int(s.pendingCount) {
+	for i := range len(s.pending) {
 		if s.pending[i].id == peer {
 			return i
 		}
@@ -579,10 +623,10 @@ func (s *plumtreeSlot) pendingIndex(peer PeerID) int {
 }
 
 func (s *plumtreeSlot) removePendingAt(index int) {
-	last := int(s.pendingCount) - 1
+	last := len(s.pending) - 1
 	s.pending[index] = s.pending[last]
 	s.pending[last] = plumtreePendingPeer{}
-	s.pendingCount--
+	s.pending = s.pending[:last]
 }
 
 func (s *plumtreeSlot) removePending(peer PeerID) bool {
@@ -596,7 +640,7 @@ func (s *plumtreeSlot) removePending(peer PeerID) bool {
 
 func (s *plumtreeSlot) expirePending(now time.Time) {
 	expiredBefore := now.Add(-plumtreePendingFeedbackTTL)
-	for i := 0; i < int(s.pendingCount); {
+	for i := 0; i < len(s.pending); {
 		if !s.pending[i].sent.After(expiredBefore) {
 			s.removePendingAt(i)
 			continue
@@ -611,39 +655,26 @@ func (s *plumtreeSlot) reservePending(peer PeerID, now time.Time) {
 		return
 	}
 
-	s.pending[s.pendingCount] = plumtreePendingPeer{
+	s.pending = append(s.pending, plumtreePendingPeer{
 		id:   peer,
 		sent: now,
-	}
-	s.pendingCount++
+	})
 }
 
 func (p *plumtreePartState) wasSentTo(peer PeerID) bool {
-	for i := range int(p.fullSentCount) {
-		if p.fullSentTo[i] == peer {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.fullSentTo, peer)
 }
 
 func (p *plumtreePartState) addFullSent(peer PeerID) {
-	p.fullSentTo[p.fullSentCount] = peer
-	p.fullSentCount++
+	p.fullSentTo = append(p.fullSentTo, peer)
 }
 
 func (p *plumtreePartState) wasAdvertisedTo(peer PeerID) bool {
-	for i := range int(p.advertisedCount) {
-		if p.advertisedTo[i] == peer {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.advertisedTo, peer)
 }
 
 func (p *plumtreePartState) addAdvertised(peer PeerID) {
-	p.advertisedTo[p.advertisedCount] = peer
-	p.advertisedCount++
+	p.advertisedTo = append(p.advertisedTo, peer)
 }
 
 func (e *plumtreeEngine) canReserveFeedbackLocked(
@@ -655,7 +686,16 @@ func (e *plumtreeEngine) canReserveFeedbackLocked(
 	if slot.hasEager(peer) || slot.pendingIndex(peer) >= 0 {
 		return true
 	}
-	return int(slot.eagerCount)+int(slot.pendingCount) < e.localEagerLimit
+	return len(slot.eager)+len(slot.pending) < e.localEagerLimit
+}
+
+func (e *plumtreeEngine) acceptsEagerMTU(peer PeerID) bool {
+	return !e.originalRole.Load() && e.isEager(peer)
+}
+
+func (e *plumtreeEngine) isEager(peer PeerID) bool {
+	_, ok := e.eagerMembership.Load(peer)
+	return ok
 }
 
 func (e *plumtreeEngine) addEagerReferenceLocked(peer PeerID, now time.Time) {
@@ -663,6 +703,7 @@ func (e *plumtreeEngine) addEagerReferenceLocked(peer PeerID, now time.Time) {
 	activity.references++
 	if activity.references == 1 {
 		activity.lastActive = now
+		e.eagerMembership.Store(peer, struct{}{})
 	}
 	e.activities[peer] = activity
 }
@@ -672,6 +713,7 @@ func (e *plumtreeEngine) removeEagerReferenceLocked(peer PeerID) {
 	activity.references--
 	if activity.references == 0 {
 		delete(e.activities, peer)
+		e.eagerMembership.Delete(peer)
 		return
 	}
 	e.activities[peer] = activity
@@ -689,10 +731,13 @@ func (e *plumtreeEngine) noteActiveLocked(peer PeerID, now time.Time) {
 
 func (e *plumtreeEngine) removeEagerAtLocked(slot *plumtreeSlot, index int) {
 	peer := slot.eager[index]
-	last := int(slot.eagerCount) - 1
+	last := len(slot.eager) - 1
 	slot.eager[index] = slot.eager[last]
 	slot.eager[last] = PeerID{}
-	slot.eagerCount--
+	slot.eager = slot.eager[:last]
+	if slot == &e.slots[plumtreeSimpleTree] {
+		e.simpleEager.Delete(peer)
+	}
 	e.removeEagerReferenceLocked(peer)
 }
 
@@ -714,15 +759,17 @@ func (e *plumtreeEngine) promoteEagerLocked(
 	if peer.IsZero() || slot.hasEager(peer) {
 		return
 	}
-	if !force && int(slot.eagerCount) >= e.localEagerLimit {
+	if !force && len(slot.eager) >= e.localEagerLimit {
 		return
 	}
-	if force && int(slot.eagerCount) >= e.localEagerLimit {
-		e.removeEagerAtLocked(slot, rand.IntN(int(slot.eagerCount)))
+	if force && len(slot.eager) >= e.localEagerLimit {
+		e.removeEagerAtLocked(slot, rand.IntN(len(slot.eager)))
 	}
 
-	slot.eager[slot.eagerCount] = peer
-	slot.eagerCount++
+	slot.eager = append(slot.eager, peer)
+	if slot == &e.slots[plumtreeSimpleTree] {
+		e.simpleEager.Store(peer, struct{}{})
+	}
 	e.addEagerReferenceLocked(peer, now)
 }
 
@@ -734,7 +781,7 @@ func (e *plumtreeEngine) expireInactiveEagerLocked(now time.Time) {
 	scratch.reset()
 	for i := range e.slots {
 		slot := &e.slots[i]
-		for j := range int(slot.eagerCount) {
+		for j := range len(slot.eager) {
 			scratch.addUnique(slot.eager[j])
 		}
 	}
@@ -754,7 +801,7 @@ func (e *plumtreeEngine) removeInactiveEagerLocked(
 	verdicts *plumtreeReceiveVerdicts,
 ) {
 	inactiveBefore := now.Add(-plumtreeEagerInactivityTTL)
-	for i := 0; i < int(slot.eagerCount); {
+	for i := 0; i < len(slot.eager); {
 		peer := slot.eager[i]
 		activity, ok := e.activities[peer]
 		if !ok || activity.lastActive.After(inactiveBefore) {
@@ -812,11 +859,7 @@ func (e *plumtreeEngine) statsEagerPeers(
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	slot := &e.slots[treeIndex]
-	var peers plumtreeStatsEagerPeers
-	peers.count = slot.eagerCount
-	copy(peers.peers[:], slot.eager[:slot.eagerCount])
-	return peers
+	return plumtreeStatsEagerPeers{peers: slices.Clone(e.slots[treeIndex].eager)}
 }
 
 func (e *plumtreeEngine) statsEagerSnapshot(
@@ -825,19 +868,8 @@ func (e *plumtreeEngine) statsEagerSnapshot(
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	var snapshot plumtreeStatsEagerSnapshot
-	simple := &e.slots[plumtreeSimpleTree]
-	snapshot.simple.count = simple.eagerCount
-	copy(
-		snapshot.simple.peers[:],
-		simple.eager[:simple.eagerCount],
-	)
-
-	rotating := &e.slots[rotatingTree]
-	snapshot.rotating.count = rotating.eagerCount
-	copy(
-		snapshot.rotating.peers[:],
-		rotating.eager[:rotating.eagerCount],
-	)
-	return snapshot
+	return plumtreeStatsEagerSnapshot{
+		simple:   plumtreeStatsEagerPeers{peers: slices.Clone(e.slots[plumtreeSimpleTree].eager)},
+		rotating: plumtreeStatsEagerPeers{peers: slices.Clone(e.slots[rotatingTree].eager)},
+	}
 }

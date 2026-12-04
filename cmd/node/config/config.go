@@ -102,8 +102,10 @@ type Config struct {
 // policy. Protocol timing and mempool limits follow network and implementation
 // defaults instead of becoming local consensus knobs.
 type Validator struct {
-	Enabled bool             `json:"enabled"`
-	Control ValidatorControl `json:"control"`
+	Enabled           bool             `json:"enabled"`
+	Control           ValidatorControl `json:"control"`
+	Collators         [][]byte         `json:"collators,omitempty"`
+	RegisterCollators [][]byte         `json:"register_collators,omitzero"`
 }
 
 // ValidatorControl configures the authenticated validator-engine-compatible

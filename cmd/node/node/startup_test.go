@@ -246,3 +246,39 @@ func TestWriteValidatorControlPublicKeyRejectsMissingKey(t *testing.T) {
 		t.Fatalf("stdout = %q, want empty output", out.String())
 	}
 }
+
+func TestParsePlumtreeStatsFile(t *testing.T) {
+	for _, flag := range []string{"--collect-plumtree-stats", "--plumtree-stats-file"} {
+		options, _, err := parseNodeFlags([]string{flag, "stats.jsonl"}, &bytes.Buffer{})
+		if err != nil || options.Node.P2P.PlumtreeStatsFile != "stats.jsonl" {
+			t.Fatalf("%s: got path %q, error %v", flag, options.Node.P2P.PlumtreeStatsFile, err)
+		}
+	}
+}
+
+func TestParsePublicRebroadcastOptions(t *testing.T) {
+	id := strings.Repeat("af", 32)
+	cert := id + "=AQI="
+	flag := "--public-rebroadcast-certificate"
+	options, _, err := parseNodeFlags([]string{"--public-rebroadcast", "--public-rebroadcast-fanout", "80", flag, cert}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := options.Node.P2P
+	if !opts.PublicRebroadcast || opts.PublicRebroadcastFanout != 80 || len(opts.PublicRebroadcastCertificates) != 1 {
+		t.Fatalf("unexpected relay configuration %+v", opts)
+	}
+	for id, raw := range opts.PublicRebroadcastCertificates {
+		if !bytes.Equal(id[:], bytes.Repeat([]byte{0xaf}, 32)) || !bytes.Equal(raw, []byte{1, 2}) {
+			t.Fatalf("relay certificate for %x decoded to %x", id[:], raw)
+		}
+	}
+	for _, args := range [][]string{
+		{"--public-rebroadcast-fanout", "0"}, {flag, "af=AQI="},
+		{flag, id + "=?"}, {flag, cert, flag, cert},
+	} {
+		if _, _, err := parseNodeFlags(args, &bytes.Buffer{}); err == nil {
+			t.Fatalf("accepted invalid relay arguments %q", args)
+		}
+	}
+}

@@ -151,6 +151,11 @@ func TestConsensusObserverRestartsWithFreshTransportAndLatestState(t *testing.T)
 		t.Fatalf("endpoint count = %d, want 2", len(network.endpoints))
 	}
 	for _, endpoint := range network.endpoints {
+		select {
+		case <-endpoint.runStarted:
+		case <-time.After(time.Second):
+			t.Fatal("network run loop did not start after activation")
+		}
 		start, run, _ := endpoint.counts()
 		if start != 1 || run != 1 {
 			t.Fatalf("endpoint reused: start=%d run=%d", start, run)

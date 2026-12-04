@@ -147,10 +147,24 @@ func executionReadShardAccount(t *testing.T, addr *address.Address, code, data *
 	if err != nil {
 		t.Fatal(err)
 	}
+	accountStorage := cell.BeginCell().
+		MustStoreUInt(0, 64).
+		MustStoreBigCoins(new(big.Int).SetUint64(100_000_000_000)).
+		MustStoreDict(nil).
+		MustStoreBoolBit(true).
+		MustStoreBuilder(stateInit.ToBuilder()).
+		EndCell()
+	// Zero storage usage forces a full walk of c4. This fixture isolates
+	// VM loads, so give its predecessor the measured account storage.
+	stat := cell.NewCellStorageStat()
+	if err = stat.AddCell(accountStorage); err != nil {
+		t.Fatal(err)
+	}
+	usage := stat.TotalStat()
 	storage, err := tlb.ToCell(&tlb.StorageInfo{
 		StorageUsed: tlb.StorageUsed{
-			CellsUsed: big.NewInt(0),
-			BitsUsed:  big.NewInt(0),
+			CellsUsed: new(big.Int).SetUint64(usage.Cells),
+			BitsUsed:  new(big.Int).SetUint64(usage.Bits),
 		},
 		StorageExtra: tlb.StorageExtraNone{},
 		LastPaid:     lastPaid,
@@ -162,11 +176,7 @@ func executionReadShardAccount(t *testing.T, addr *address.Address, code, data *
 		MustStoreBoolBit(true).
 		MustStoreAddr(addr).
 		MustStoreBuilder(storage.ToBuilder()).
-		MustStoreUInt(0, 64).
-		MustStoreBigCoins(new(big.Int).SetUint64(100_000_000_000)).
-		MustStoreDict(nil).
-		MustStoreBoolBit(true).
-		MustStoreBuilder(stateInit.ToBuilder()).
+		MustStoreBuilder(accountStorage.ToBuilder()).
 		EndCell()
 	shardAccount, err := tlb.ToCell(&tlb.ShardAccount{
 		Account:       account,

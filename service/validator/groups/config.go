@@ -4,23 +4,26 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/xssnick/gton/service/validator/simplex"
 	"math"
 	"math/bits"
 	"time"
 
+	"github.com/xssnick/gton/service/validator/simplex"
+	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 const (
-	configParamCatchain             = uint32(28)
-	configParamConsensus            = uint32(29)
-	configParamNewConsensus         = uint32(30)
-	configParamFundamentalContracts = uint32(31)
-	configParamPreviousValidators   = uint32(32)
-	configParamCurrentValidators    = uint32(34)
-	configParamNextValidators       = uint32(36)
-	configParamValidatorRegistry    = uint32(46)
+	CapFullCollatedData = uint64(1 << 9)
+
+	configParamCatchain     = uint32(28)
+	configParamConsensus    = uint32(29)
+	configParamNewConsensus = uint32(30)
+
+	configParamPreviousValidators = uint32(32)
+	configParamCurrentValidators  = uint32(34)
+	configParamNextValidators     = uint32(36)
+
 	maxTotalValidatorWeight         = uint64(1) << 61
 	ed25519PublicKeyConstructor     = uint64(0x8e81278a)
 	validatorConstructor            = uint64(0x53)
@@ -98,6 +101,19 @@ type NewConsensusConfig struct {
 	Shard       *SimplexConfig
 }
 
+// ForWorkchain returns the Simplex parameters used to start a live session.
+// An absent chain-specific entry uses the C++ NewConsensusConfig defaults.
+func (c NewConsensusConfig) ForWorkchain(workchain int32) SimplexConfig {
+	config := c.Shard
+	if workchain == -1 {
+		config = c.Masterchain
+	}
+	if config != nil {
+		return *config
+	}
+	return SimplexConfig{Version: 2, ProtocolVersion: 2, UseQUIC: true, SlotsPerLeaderWindow: 4}
+}
+
 // Config contains the validator-group configuration needed by the tracker.
 // ActiveValidators selects parameter 34. NextValidators selects parameter 36
 // and is nil when the next set is absent. AllCurrentValidators is
@@ -107,6 +123,7 @@ type NewConsensusConfig struct {
 type Config struct {
 	Catchain             CatchainConfig
 	NewConsensus         NewConsensusConfig
+	FullCollatedData     bool
 	MaxBlockSize         uint32
 	MaxCollatedDataSize  uint32
 	ActiveValidators     ValidatorSet
@@ -115,8 +132,6 @@ type Config struct {
 
 	persistentOverlayMembers []PersistentOverlayMember
 	persistentValidatorSets  []ValidatorSet
-	fundamentalContracts     *cell.Cell
-	validatorRegistry        *cell.Cell
 }
 
 type dictionaryEntry struct {
@@ -154,6 +169,12 @@ func ParseConfig(root *cell.Cell) (*Config, error) {
 	newConsensus, err := parseNewConsensusConfig(params[configParamNewConsensus])
 	if err != nil {
 		return nil, fmt.Errorf("config parameter %d: %w", configParamNewConsensus, err)
+	}
+	var version tlb.GlobalVersion
+	if param := params[tlb.ConfigParamGlobalVersion]; param != nil {
+		if err = tlb.Parse(&version, param); err != nil {
+			return nil, fmt.Errorf("config parameter %d: %w", tlb.ConfigParamGlobalVersion, err)
+		}
 	}
 	maxBlockSize, maxCollatedDataSize, err := parseConsensusLimits(params[configParamConsensus])
 	if err != nil {
@@ -203,6 +224,7 @@ func ParseConfig(root *cell.Cell) (*Config, error) {
 	return &Config{
 		Catchain:                 catchain,
 		NewConsensus:             newConsensus,
+		FullCollatedData:         version.Capabilities&CapFullCollatedData != 0,
 		MaxBlockSize:             maxBlockSize,
 		MaxCollatedDataSize:      maxCollatedDataSize,
 		ActiveValidators:         current,
@@ -210,8 +232,6 @@ func ParseConfig(root *cell.Cell) (*Config, error) {
 		AllCurrentValidators:     validatorADNLIDs(current.Validators),
 		persistentOverlayMembers: buildPersistentOverlayMembers(persistentValidatorSets),
 		persistentValidatorSets:  persistentValidatorSets,
-		fundamentalContracts:     params[configParamFundamentalContracts],
-		validatorRegistry:        params[configParamValidatorRegistry],
 	}, nil
 }
 
@@ -372,7 +392,7 @@ func parseConsensusLimits(configCell *cell.Cell) (uint32, uint32, error) {
 
 func parseNewConsensusConfig(configCell *cell.Cell) (NewConsensusConfig, error) {
 	if configCell == nil {
-		// Parameter 30 is optional; the zero value selects legacy consensus.
+		// Keep the wire-level absence visible to historical config readers.
 		return NewConsensusConfig{}, nil
 	}
 

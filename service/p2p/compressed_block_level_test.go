@@ -2,7 +2,6 @@ package p2p
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -49,11 +48,11 @@ func TestCompressedBlockDecodersRejectNonzeroRootLevel(t *testing.T) {
 			decode func() error
 		}{
 			{"download", func() error {
-				_, err := decodeCompressedBlockV2WithProofRoot(download, nil, proof)
+				_, err := decodeCompressedBlockV2(download, false)
 				return err
 			}},
 			{"hardfork download", func() error {
-				_, err := decodeCompressedBlockV2WithProofRootForHardfork(download, nil, proof, errors.New("initial decode failed"))
+				_, err := decodeCompressedBlockV2(download, true)
 				return err
 			}},
 			{"candidate broadcast", func() error {

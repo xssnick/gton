@@ -132,10 +132,10 @@ func TestCheckBlockFinalitySignaturesAnswersVerifiedCopy(t *testing.T) {
 				if !bytes.Equal(result.SignaturesVerifiedKey, fresh.SignaturesVerifiedKey) {
 					t.Fatal("finality result carries another verification key than a fresh check")
 				}
-				if (result.SignaturesCell == nil) != (workchain != -1) {
-					t.Fatalf("finality signatures cell presence = %v for workchain %d", result.SignaturesCell != nil, workchain)
+				if result.SignaturesCell == nil {
+					t.Fatalf("missing finality signatures cell for workchain %d", workchain)
 				}
-				if result.SignaturesCell != nil && result.SignaturesCell.HashKey() != fresh.SignaturesCell.HashKey() {
+				if result.SignaturesCell.HashKey() != fresh.SignaturesCell.HashKey() {
 					t.Fatal("finality signatures cell differs from a fresh check")
 				}
 			}

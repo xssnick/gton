@@ -188,6 +188,7 @@ func (n *Node) processOffloadedBroadcastDecode(ctx context.Context, req offloade
 
 	downloaded.SourcePeerID = req.sourcePeerID
 	if sigSet != nil {
+		downloaded.NotarizedOnly = !sigSet.Final()
 		downloaded.SignaturesVerifiedKey = sigSet.ContentKey(req.block)
 	}
 

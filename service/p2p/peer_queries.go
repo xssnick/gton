@@ -145,6 +145,11 @@ type inboundQuery struct {
 // path is what makes it safe to stop attaching every peer — an unattached peer
 // must still be served, or it marks us unreliable and drops us.
 func (s *overlaySubscription) serveInboundQuery(query inboundQuery, data any) error {
+	// An attached ADNL/RLDP handler can still be running while a registry
+	// update retires its transport attachment.
+	if s.fastSync != nil && !s.fastSync.contains(query.source) {
+		return errDetachedUnknownOverlay
+	}
 	if !s.node.beginInbound() {
 		return nil
 	}
@@ -178,10 +183,10 @@ func (s *overlaySubscription) serveInboundQuery(query inboundQuery, data any) er
 // tonutils drops the query with "got query for unregistered overlay", the peer
 // never gets its blocks, proofs or Pong, marks us unreliable and evicts us.
 func (s *overlaySubscription) serveDetachedADNLQuery(pooled *pooledPeer, msg *adnl.MessageQuery, unwrapped tl.Serializable) error {
-	s.noteDirectoryActivity(pooled.id, pooled.addr)
+	s.noteDirectoryActivity(pooled.id, pooled.adnl.RemoteAddr())
 	return s.serveInboundQuery(inboundQuery{
 		source: pooled.id,
-		addr:   pooled.addr,
+		addr:   pooled.adnl.RemoteAddr(),
 		row:    s.rosterRow(pooled.id),
 		forget: func(ctx context.Context) { s.sendDetachedForgetPeer(ctx, pooled) },
 		answer: func(ctx context.Context, resp tl.Serializable) error {
@@ -191,10 +196,10 @@ func (s *overlaySubscription) serveDetachedADNLQuery(pooled *pooledPeer, msg *ad
 }
 
 func (s *overlaySubscription) serveDetachedRLDPQuery(pooled *pooledPeer, transferID []byte, query *rldp.Query, unwrapped tl.Serializable) error {
-	s.noteDirectoryActivity(pooled.id, pooled.addr)
+	s.noteDirectoryActivity(pooled.id, pooled.adnl.RemoteAddr())
 	return s.serveInboundQuery(inboundQuery{
 		source: pooled.id,
-		addr:   pooled.addr,
+		addr:   pooled.adnl.RemoteAddr(),
 		row:    s.rosterRow(pooled.id),
 		forget: func(ctx context.Context) { s.sendDetachedForgetPeer(ctx, pooled) },
 		answer: func(ctx context.Context, resp tl.Serializable) error {
@@ -449,12 +454,7 @@ func (s *overlaySubscription) serveBlockFull(ctx context.Context, block ton.Bloc
 		return nil, err
 	}
 
-	return tonnodeapi.DataFull{
-		ID:     full.ID,
-		Proof:  full.Proof,
-		Block:  full.Block,
-		IsLink: full.IsLink,
-	}, nil
+	return compressBlockFull(full)
 }
 
 func (s *overlaySubscription) serveNextBlockDescription(ctx context.Context, prev ton.BlockIDExt) (tl.Serializable, error) {
@@ -482,12 +482,7 @@ func (s *overlaySubscription) serveNextBlockFull(ctx context.Context, prev ton.B
 		return nil, err
 	}
 
-	return tonnodeapi.DataFull{
-		ID:     full.ID,
-		Proof:  full.Proof,
-		Block:  full.Block,
-		IsLink: full.IsLink,
-	}, nil
+	return compressBlockFull(full)
 }
 
 func (s *overlaySubscription) serveBlockData(ctx context.Context, block ton.BlockIDExt) (tl.Serializable, error) {
@@ -807,7 +802,11 @@ func (s *overlaySubscription) learnRandomPeerRequest(source PeerID, peerAddr str
 			if !advertisedNodeHasShape(&advertised[i], s.spec.ShortID) {
 				continue
 			}
-			peers = append(peers, *cloneOverlayNode(&advertised[i]))
+			node := advertised[i]
+			if s.spec.isPublicShard() {
+				node.Certificate = overlay.EmptyMemberCertificate{}
+			}
+			peers = append(peers, *cloneOverlayNode(&node))
 		}
 		if len(peers) == 0 {
 			s.advertisedPeerLearning.Store(false)
@@ -832,7 +831,7 @@ func (s *overlaySubscription) learnRandomPeerRequest(source PeerID, peerAddr str
 // address-less, unverified row: never a gossip target, never a promotion
 // candidate, and first in line for eviction.
 func (s *overlaySubscription) learnQuerySource(source PeerID, peerAddr string, nodes []overlay.NodeV2) {
-	if source.IsZero() || peerAddr == "" || !s.spec.hasDirectoryTier() {
+	if source.IsZero() || !s.spec.hasDirectoryTier() {
 		return
 	}
 
@@ -851,16 +850,20 @@ func (s *overlaySubscription) learnQuerySource(source PeerID, peerAddr string, n
 		// overlayNodeIdentity owns the signature, freshness and overlay-id
 		// checks. A record that fails them ends the scan rather than sending us
 		// looking for another one claiming the same id.
-		identity, err := s.overlayNodeIdentity(nodes[i])
+		node := nodes[i]
+		if s.spec.isPublicShard() {
+			node.Certificate = overlay.EmptyMemberCertificate{}
+		}
+		identity, err := s.overlayNodeIdentity(node)
 		if err != nil || identity.self {
 			return
 		}
 
 		s.mx.Lock()
 		if peer := s.peers[source]; peer != nil {
-			peer.mergeAnnouncement(&nodes[i])
+			peer.mergeAnnouncement(&node)
 		}
-		s.rememberDirectoryPeerLocked(source, identity.pub, peerAddr, "", &nodes[i], time.Now(), directoryContacted)
+		s.rememberDirectoryPeerLocked(source, identity.pub, peerAddr, "", &node, time.Now(), directoryContacted)
 		s.mx.Unlock()
 		return
 	}
@@ -894,7 +897,10 @@ func (s *overlaySubscription) localBlockMeta(
 	required tnstore.BlockMetaFlags,
 ) (*tnstore.BlockMeta, error) {
 	live, liveErr := s.node.chainNode().liveBlockCache.BlockMeta(ctx, block)
-	if liveErr == nil && live.Flags&required == required {
+	// A zero mask requests the predecessor timestamp and successor links.
+	// Either can still be absent from a partial live-cache entry.
+	if liveErr == nil && ((required != 0 && live.Flags&required == required) ||
+		(required == 0 && live.GenUTime != 0 && len(live.NextRefs) != 0)) {
 		return live, nil
 	}
 	if liveErr != nil && !errors.Is(liveErr, tnstore.ErrNotFound) {

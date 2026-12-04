@@ -133,6 +133,10 @@ func (m *Manager) PrepareValidatorSession(
 	ctx context.Context,
 	config validator.SessionConfig,
 ) (validator.SessionNetwork, error) {
+	// Preserve the configured version in the durable session descriptor.
+	// The live testnet overlay uses the private Simplex transport for every role.
+	config.Protocol.ProtocolVersion = max(config.Protocol.ProtocolVersion, 2)
+	config.Protocol.UseQUIC = true
 	spec, err := m.validatorSessionSpec(config)
 	if err != nil {
 		return nil, err
@@ -152,6 +156,10 @@ func (m *Manager) PreparePersistentObserverSession(
 	ctx context.Context,
 	config validator.SessionConfig,
 ) (validator.SessionNetwork, error) {
+	// Preserve the configured version in the durable session descriptor.
+	// The live testnet overlay uses the private Simplex transport for every role.
+	config.Protocol.ProtocolVersion = max(config.Protocol.ProtocolVersion, 2)
+	config.Protocol.UseQUIC = true
 	spec, err := m.persistentObserverSessionSpec(config)
 	if err != nil {
 		return nil, err

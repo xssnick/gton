@@ -66,9 +66,9 @@ func TestSetFastSyncOverlaysReconcilesValidatorShards(t *testing.T) {
 			t.Fatalf("%s FastSync transport flags = %+v", name, sub.spec)
 		}
 		if sub.spec.ProtoVersionMajor != 3 ||
-			sub.spec.ProtoVersionMinor != 2 {
+			sub.spec.ProtoVersionMinor != 4 {
 			t.Fatalf(
-				"%s FastSync protocol version = %d.%d, want 3.2",
+				"%s FastSync protocol version = %d.%d, want 3.4",
 				name,
 				sub.spec.ProtoVersionMajor,
 				sub.spec.ProtoVersionMinor,
@@ -167,7 +167,7 @@ func TestSetFastSyncOverlaysOmitsDisabledPlumtreeRuntime(t *testing.T) {
 	}
 }
 
-func TestFastSyncPeerLimitIncludesCertificateSlots(t *testing.T) {
+func TestFastSyncPeerLimitIncludesRegistry(t *testing.T) {
 	roots := make([]FastSyncValidator, 0, 5)
 	for i := range 5 {
 		roots = append(roots, fastSyncOverlayTestValidator(
@@ -182,12 +182,11 @@ func TestFastSyncPeerLimitIncludesCertificateSlots(t *testing.T) {
 			FixedNodes: roster.adnlIDsRef(),
 		},
 		fastSync: &fastSyncOverlayRuntime{
-			spec: fastSyncOverlaySpec{roster: roster},
+			spec: fastSyncOverlaySpec{roster: roster, registry: &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{testPeerID("registered"): {}}}},
 		},
 	}
 
-	expected := len(roster.adnlIDsRef()) +
-		roster.rootCount()*FastSyncMemberSlotCount
+	expected := len(roster.adnlIDsRef()) + sub.fastSync.registryCount()
 	want := max(maxPeersPerOverlay, expected)
 	if got := sub.peerLimit(); got != want {
 		t.Fatalf("FastSync peer limit = %d, want %d", got, want)
@@ -205,7 +204,7 @@ func TestFastSyncWarmupPromotesLearnedPeerBeforeExchange(t *testing.T) {
 	var queryOrder []string
 	peer := testReadyQueryPeer("fast-sync-learned-peer")
 	peer.id = remoteID
-	adnlOverlay, adnlPeer := newTestOverlayWrapper()
+	adnlOverlay, _ := newTestOverlayWrapper()
 	t.Cleanup(adnlOverlay.Close)
 	peer.overlay = adnlOverlay
 	peer.queryTransport = fastSyncLivenessQueryTransport{
@@ -215,14 +214,25 @@ func TestFastSyncWarmupPromotesLearnedPeerBeforeExchange(t *testing.T) {
 			req tl.Serializable,
 			result tl.Serializable,
 		) error {
+			if exchange, ok := req.(overlay.GetRandomPeersV2); ok {
+				queryOrder = append(queryOrder, "random peers")
+				if len(exchange.Peers.Nodes) != 2 || peerRuntimeTestNodeID(t, exchange.Peers.Nodes[1]) != remoteID {
+					t.Errorf("outgoing exchange did not share the admitted client: %+v", exchange.Peers.Nodes)
+				}
+				if alive := peers.Counts().AliveNonPermanent; alive != 1 {
+					return fmt.Errorf("alive clients before exchange = %d", alive)
+				}
+				*result.(*overlay.NodesV2) = overlay.NodesV2{}
+				return nil
+			}
 			if _, ok := req.(GetCapabilities); !ok {
 				return fmt.Errorf("unexpected FastSync query %T", req)
 			}
-			if maxAnswerSize != fastSyncPingMaxAnswer {
+			if maxAnswerSize != overlayPeerCapabilitiesMaxAnswer {
 				return fmt.Errorf(
 					"capabilities max answer = %d, want %d",
 					maxAnswerSize,
-					fastSyncPingMaxAnswer,
+					overlayPeerCapabilitiesMaxAnswer,
 				)
 			}
 
@@ -236,36 +246,12 @@ func TestFastSyncWarmupPromotesLearnedPeerBeforeExchange(t *testing.T) {
 			}
 			*capabilities = Capabilities{
 				VersionMajor: 3,
-				VersionMinor: 2,
+				VersionMinor: 3,
 			}
 			return nil
 		},
 	}
-	adnlPeer.queryResponder = func(
-		req tl.Serializable,
-		result tl.Serializable,
-	) error {
-		if _, ok := testFastSyncADNLQueryPayload(t, req).(overlay.GetRandomPeersV2); !ok {
-			return fmt.Errorf("unexpected ADNL overlay query %T", req)
-		}
 
-		queryOrder = append(queryOrder, "random peers")
-		if alive := peers.Counts().AliveNonPermanent; alive != 1 {
-			return fmt.Errorf(
-				"alive clients before exchange = %d",
-				alive,
-			)
-		}
-		nodes, ok := result.(*overlay.NodesV2)
-		if !ok {
-			return fmt.Errorf(
-				"random peers destination is %T",
-				result,
-			)
-		}
-		*nodes = overlay.NodesV2{}
-		return nil
-	}
 	sub := &overlaySubscription{
 		node:         &Node{},
 		spec:         overlaySpec{Kind: overlayKindFastSync},
@@ -305,16 +291,17 @@ func TestFastSyncRandomPeersLearnsBoundedLargeResponse(t *testing.T) {
 			membership, peers, issuerKey := peerRuntimeTestRootRuntime(t, overlayID, now)
 			remoteKey := peerRuntimeTestKey(0xe2)
 			remoteID := peerRuntimeTestPeerID(remoteKey.Public().(ed25519.PublicKey))
+			peers.UpdateMembership([]fastsync.ID{peers.LocalID()}, []fastsync.ID{fastsync.ID(remoteID)}, 1)
 			certificate := peerRuntimeTestCertificate(t, issuerKey, remoteID, 0, 0, int32(now.Add(time.Hour).Unix()))
 			remote := peerRuntimeTestNode(t, remoteKey, overlayID, 0, int32(now.Unix()), certificate)
 
 			peer := testReadyQueryPeer("fast-sync-large-random-peers")
 			peer.id = remoteID
-			adnlOverlay, adnlPeer := newTestOverlayWrapper()
+			adnlOverlay, _ := newTestOverlayWrapper()
 			t.Cleanup(adnlOverlay.Close)
 			peer.overlay = adnlOverlay
-			adnlPeer.queryResponder = func(req tl.Serializable, result tl.Serializable) error {
-				if _, ok := testFastSyncADNLQueryPayload(t, req).(overlay.GetRandomPeersV2); !ok {
+			peer.queryTransport = fastSyncLivenessQueryTransport{query: func(_ context.Context, _ uint64, req, result tl.Serializable) error {
+				if _, ok := req.(overlay.GetRandomPeersV2); !ok {
 					return fmt.Errorf("unexpected ADNL overlay query %T", req)
 				}
 				nodes, ok := result.(*overlay.NodesV2)
@@ -324,7 +311,7 @@ func TestFastSyncRandomPeersLearnsBoundedLargeResponse(t *testing.T) {
 				nodes.Nodes = make([]overlay.NodeV2, size)
 				nodes.Nodes[size-1] = remote
 				return nil
-			}
+			}}
 			sub := &overlaySubscription{
 				node:         &Node{},
 				spec:         overlaySpec{Kind: overlayKindFastSync},
@@ -388,7 +375,7 @@ func TestFastSyncQueryTimeoutCoalescesCapabilityPing(t *testing.T) {
 			}
 			*capabilities = Capabilities{
 				VersionMajor: 3,
-				VersionMinor: 2,
+				VersionMinor: 3,
 			}
 			return nil
 		},
@@ -470,6 +457,7 @@ func newFastSyncLearnedPeerRuntime(
 	remoteID := peerRuntimeTestPeerID(
 		remoteKey.Public().(ed25519.PublicKey),
 	)
+	peers.UpdateMembership([]fastsync.ID{peers.LocalID()}, []fastsync.ID{fastsync.ID(remoteID)}, 1)
 	certificate := peerRuntimeTestCertificate(
 		t,
 		issuerKey,
@@ -492,82 +480,41 @@ func newFastSyncLearnedPeerRuntime(
 	return membership, peers, remoteID
 }
 
-func TestSetFastSyncOverlaysRotatesCertificateInPlace(t *testing.T) {
+func TestSetFastSyncOverlaysRegistryControlsLocalAccess(t *testing.T) {
 	node := newTestNode(t)
 	node.zeroStateFileHash = make([]byte, PeerIDSize)
-
-	issuer := newFastSyncMembershipTestIssuer(t, 0x51)
-	var issuerKey FastSyncValidatorPublicKey
-	copy(issuerKey[:], issuer.public.Key)
-	roster := NewFastSyncValidatorRoster(
-		nil,
-		[]FastSyncValidator{{
-			PublicKey: issuerKey,
-			ADNLID:    testPeerID("fast-sync-certificate-issuer"),
-		}},
-		nil,
-	)
-	now := time.Now()
-	first := fastSyncMembershipTestCertificate(
-		t,
-		issuer,
-		node.localID,
-		0,
-		int32(now.Add(time.Hour).Unix()),
-	)
-	node.fastSyncCertificates = []overlay.MemberCertificate{first}
-
-	state := FastSyncState{Roster: roster}
+	node.validatorOrCollator = true
+	state := FastSyncState{Roster: NewFastSyncValidatorRoster(nil, []FastSyncValidator{fastSyncOverlayTestValidator(0x51, testPeerID("validator"))}, nil),
+		MasterchainUnixTime: uint32(time.Now().Unix())}
 	if err := node.SetFastSyncOverlays(state); err != nil {
-		t.Fatalf("set FastSync overlay: %v", err)
+		t.Fatal(err)
 	}
-	shard := FastSyncShard{Workchain: -1, Shard: topShard}
-	sub := node.fastSyncSubscriptions[shard]
+	if len(node.fastSyncSubscriptions) != 0 || node.publicPaused.Load() {
+		t.Fatal("nonmember has protected authority")
+	}
+	state.Registry = &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{node.localID: {}}}
+	if err := node.SetFastSyncOverlays(state); err != nil {
+		t.Fatal(err)
+	}
+	sub := node.fastSyncSubscriptions[FastSyncShard{Workchain: -1, Shard: topShard}]
 	if sub == nil {
-		t.Fatal("masterchain FastSync subscription is missing")
+		t.Fatal("registered node missing its protected overlay")
 	}
-
-	second := fastSyncMembershipTestCertificate(
-		t,
-		issuer,
-		node.localID,
-		1,
-		int32(now.Add(2*time.Hour).Unix()),
-	)
-	node.fastSyncCertificates = []overlay.MemberCertificate{second}
-	if err := node.SetFastSyncOverlays(state); err != nil {
-		t.Fatalf("rotate FastSync certificate: %v", err)
-	}
-	if node.fastSyncSubscriptions[shard] != sub {
-		t.Fatal("certificate rotation replaced the FastSync subscription")
-	}
-
-	payload, err := sub.quicEnvelope.Query(overlay.Ping{})
+	q, err := sub.quicEnvelope.Query(overlay.Ping{})
 	if err != nil {
-		t.Fatalf("serialize query with rotated certificate: %v", err)
+		t.Fatal(err)
 	}
-	header, _, err := parseQUICQueryEnvelope(payload)
+	qh, _, err := parseQUICQueryEnvelope(q)
+	if err != nil || qh.withExtra {
+		t.Fatalf("outbound query uses extra: %v, %v", qh, err)
+	}
+	m, err := sub.quicEnvelope.Message(ForgetPeer{})
 	if err != nil {
-		t.Fatalf("parse query with rotated certificate: %v", err)
+		t.Fatal(err)
 	}
-	if header.certificateKind != quicMembershipCertificateMember ||
-		header.certificate.Slot != second.Slot ||
-		header.certificate.ExpireAt != second.ExpireAt {
-		t.Fatalf("query uses stale certificate: %+v", header)
-	}
-
-	payload, err = sub.quicEnvelope.Message(ForgetPeer{})
-	if err != nil {
-		t.Fatalf("serialize message with rotated certificate: %v", err)
-	}
-	header, _, err = parseQUICMessageEnvelope(payload)
-	if err != nil {
-		t.Fatalf("parse message with rotated certificate: %v", err)
-	}
-	if header.certificateKind != quicMembershipCertificateMember ||
-		header.certificate.Slot != second.Slot ||
-		header.certificate.ExpireAt != second.ExpireAt {
-		t.Fatalf("message uses stale certificate: %+v", header)
+	mh, _, err := parseQUICMessageEnvelope(m)
+	if err != nil || mh.withExtra {
+		t.Fatalf("outbound message uses extra: %v, %v", mh, err)
 	}
 }
 
@@ -676,26 +623,9 @@ func TestFastSyncLivenessIsNotSeededWithoutTransports(t *testing.T) {
 
 func testFastSyncQueryEnvelope(t *testing.T) *quicOverlayEnvelope {
 	t.Helper()
-	envelope, err := newQUICOverlayEnvelope(make([]byte, PeerIDSize), nil)
+	envelope, err := newQUICOverlayEnvelope(make([]byte, PeerIDSize))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return envelope
-}
-
-func testFastSyncADNLQueryPayload(t *testing.T, req tl.Serializable) tl.Serializable {
-	t.Helper()
-	wire, ok := req.(tl.Raw)
-	if !ok {
-		t.Fatalf("FastSync ADNL query is %T, want serialized membership envelope", req)
-	}
-	_, body, err := parseQUICQueryEnvelope(wire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	query, err := parseOneQUICOverlayObject(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return query
 }

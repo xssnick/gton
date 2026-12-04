@@ -46,6 +46,8 @@ type directoryEntry struct {
 	// it. Only these rows are protected from eviction, because only these cost
 	// an attacker more than an ed25519 keypair to create.
 	verified bool
+	// QUIC capability admission is independent of contact over an authenticated path.
+	quicCompatible bool
 }
 
 // directoryTrust says how much a write may displace when the directory is full.
@@ -120,7 +122,13 @@ func (s *overlaySubscription) rememberDirectoryPeerLocked(
 	}
 	if announced != nil &&
 		(entry.announced == nil || announced.Version >= entry.announced.Version) {
-		entry.announced = cloneOverlayNode(announced)
+		if s.spec.isPublicShard() {
+			node := *announced
+			node.Certificate = overlay.EmptyMemberCertificate{}
+			entry.announced = cloneOverlayNode(&node)
+		} else {
+			entry.announced = cloneOverlayNode(announced)
+		}
 	}
 	if trust >= directoryContacted {
 		entry.verified = true
@@ -141,7 +149,7 @@ func (s *overlaySubscription) rememberDirectoryPeerLocked(
 // getRandomPeers away, from flushing the peers we gossip with and promote from:
 // the flood can only recycle its own class.
 func (s *overlaySubscription) evictDirectoryLocked(now time.Time, trust directoryTrust) bool {
-	if len(s.directory) < maxPeersPerOverlay {
+	if len(s.directory) < s.peerLimit() {
 		return true
 	}
 
@@ -191,7 +199,7 @@ func colderDirectoryEntry(current, candidate *directoryEntry) *directoryEntry {
 // field - so those rows were neither gossip targets nor promotion candidates
 // even while their transport sat in the pool.
 func (s *overlaySubscription) directoryEntryReachableLocked(entry *directoryEntry) bool {
-	if entry.adnlAddr != "" {
+	if entry.adnlAddr != "" || entry.quicAddr != "" {
 		return true
 	}
 	return s.node != nil && s.node.pool != nil && s.node.pool.hasTransport(entry.id)
@@ -237,7 +245,15 @@ func (s *overlaySubscription) noteDirectoryActivity(id PeerID, addr string) {
 	}
 }
 
-// directorySnapshot returns copies of the directory rows, newest first.
+func (s *overlaySubscription) recordDirectoryCompatibility(id PeerID, compatible bool) {
+	s.mx.Lock()
+	if entry := s.directory[id]; entry != nil {
+		entry.quicCompatible = compatible
+	}
+	s.mx.Unlock()
+}
+
+// directorySnapshot returns independent copies of the directory rows.
 func (s *overlaySubscription) directorySnapshot() []*directoryEntry {
 	s.mx.Lock()
 	defer s.mx.Unlock()
@@ -326,13 +342,15 @@ func (s *overlaySubscription) sampleAdvertisedNodes(now time.Time, limit int) []
 	}
 
 	for _, entry := range s.directory {
-		add(entry.announced)
+		if entry.quicCompatible {
+			add(entry.announced)
+		}
 	}
 	// A live peer is known by definition; advertise it even if its directory
 	// row has not caught up yet. Both maps are keyed by peer id, so checking the
 	// directory row is the whole dedup - no seen-set needed.
 	for id, peer := range s.peers {
-		if entry, filed := s.directory[id]; filed && advertisable(entry.announced) {
+		if entry, filed := s.directory[id]; filed && entry.quicCompatible && advertisable(entry.announced) {
 			continue
 		}
 		add(peer.advertisedNodeRef(now))

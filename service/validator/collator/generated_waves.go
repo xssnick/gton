@@ -492,7 +492,7 @@ func (c *collation) retireGeneratedPlan(plan *generatedPlan, enqueueOnly *bool) 
 		if err != nil {
 			return err
 		}
-		return c.insert(c.outMessages.AugmentedDictionary, &c.outDescr, plan.item.root, out)
+		return c.insert(&c.outDescr, plan.item.root, out)
 	case tlb.MsgTypeInternal:
 	default:
 		return fmt.Errorf("%w: transaction emitted an inbound external message", ErrInvalidInput)

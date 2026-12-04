@@ -14,8 +14,39 @@ import (
 	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
+	"github.com/xssnick/tonutils-go/adnl/rldp"
 	"github.com/xssnick/tonutils-go/tl"
 )
+
+type testOverlayControlTransport struct {
+	*testArchiveRLDP
+	base *testOverlayADNL
+}
+
+func installTestOverlayControlTransport(pooled *pooledPeer, base *testOverlayADNL) {
+	pooled.rldp = overlay.CreateExtendedRLDP(&testOverlayControlTransport{&testArchiveRLDP{adnl: base}, base})
+}
+
+func (t *testOverlayControlTransport) DoQueryAsync(ctx context.Context, _ uint64, _ []byte, req tl.Serializable, answers chan<- rldp.AsyncQueryResult) error {
+	var response tl.Serializable
+	switch testOverlayQueryPayload(req).(type) {
+	case overlay.GetRandomPeers:
+		response = &overlay.NodesList{}
+	case GetCapabilities:
+		response = &Capabilities{}
+	default:
+		return errors.New("unexpected test overlay query")
+	}
+	if err := t.base.Query(ctx, req, response); err != nil {
+		return err
+	}
+	wire, err := tl.Serialize(response, true)
+	if err != nil {
+		return err
+	}
+	answers <- rldp.AsyncQueryResult{ResultBytes: wire}
+	return nil
+}
 
 type testOverlayADNL struct {
 	closerCtx         context.Context
@@ -265,6 +296,7 @@ func TestAttachPublicInboundPeerStartsRandomPeerWarmup(t *testing.T) {
 	defer cancel()
 
 	peerPool, pooled, base := newTestLeasedPooledPeer("public-inbound")
+	installTestOverlayControlTransport(pooled, base)
 	fullID := make([]byte, 32)
 	fullID[0] = 0x11
 	shortID := make([]byte, 32)
@@ -538,8 +570,12 @@ func TestAttachPublicAdvertisedPeerWaitsForPromotion(t *testing.T) {
 		t.Fatalf("pending public peer was advertised: %d", got)
 	}
 
-	if !peer.noteReceive() {
-		t.Fatal("expected first receive to promote pending peer")
+	if peer.noteReceive() || !peer.isPending() {
+		t.Fatal("inbound traffic promoted a peer before the capabilities probe")
+	}
+	peer.applyCapabilities(Capabilities{VersionMajor: 3, VersionMinor: 3})
+	if !peer.querySuccess(time.Millisecond) {
+		t.Fatal("compatible capabilities probe did not promote peer")
 	}
 	sub.peerPromoted(peer)
 
@@ -593,6 +629,7 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 	defer cancel()
 
 	peerPool, pooled, base := newTestLeasedPooledPeer("pending-rediscovery")
+	installTestOverlayControlTransport(pooled, base)
 	delete(peerPool.peers, pooled.id)
 	pooled.id = peerID
 	pooled.pub = append(ed25519.PublicKey(nil), peerPub...)
@@ -608,10 +645,10 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 		node: node,
 		log:  discardLogger(),
 		spec: overlaySpec{
-			Kind:        overlayKindPublicShard,
-			FullID:      fullID,
-			ShortID:     shortID,
-			RandomPeers: true,
+			Kind:              overlayKindPublicShard,
+			FullID:            fullID,
+			ShortID:           shortID,
+			QueryCapabilities: true,
 		},
 		peers:      map[PeerID]*overlayPeer{},
 		peerNotify: make(chan struct{}, 1),
@@ -621,14 +658,16 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 	firstWarmupDone := make(chan struct{})
 	retryStarted := make(chan struct{}, 1)
 	releaseRetry := make(chan struct{})
-	base.queryResponder = func(req tl.Serializable, _ tl.Serializable) error {
-		if !testIsGetRandomPeersQuery(req) {
+	base.queryResponder = func(req tl.Serializable, result tl.Serializable) error {
+		if _, ok := testOverlayQueryPayload(req).(GetCapabilities); !ok {
 			return nil
 		}
 
 		call := warmupCalls.Add(1)
-		if call == 1 {
-			close(firstWarmupDone)
+		if call <= overlayAdmissionAttempts {
+			if call == overlayAdmissionAttempts {
+				close(firstWarmupDone)
+			}
 			return errors.New("warmup failed")
 		}
 
@@ -637,6 +676,7 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 		default:
 		}
 		<-releaseRetry
+		*result.(*Capabilities) = Capabilities{VersionMajor: 3, VersionMinor: 4}
 		return nil
 	}
 
@@ -683,14 +723,14 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 		t.Fatal("rediscovered running pending peer should not attach a duplicate")
 	}
 	time.Sleep(50 * time.Millisecond)
-	if got := warmupCalls.Load(); got != 2 {
-		t.Fatalf("warmup calls while retry runs = %d, want 2", got)
+	if got := warmupCalls.Load(); got != overlayAdmissionAttempts+1 {
+		t.Fatalf("warmup calls while retry runs = %d, want %d", got, overlayAdmissionAttempts+1)
 	}
 
 	close(releaseRetry)
 	waitForTestAliveKnownPeerCount(t, sub, 1)
-	if got := warmupCalls.Load(); got != 2 {
-		t.Fatalf("warmup calls after retry = %d, want 2", got)
+	if got := warmupCalls.Load(); got != overlayAdmissionAttempts+1 {
+		t.Fatalf("warmup calls after retry = %d, want %d", got, overlayAdmissionAttempts+1)
 	}
 	if stats := peer.statsSnapshot(); stats.pending || !stats.alive {
 		t.Fatalf("retried warmup stats = pending %v alive %v, want pending false alive true", stats.pending, stats.alive)
@@ -885,7 +925,8 @@ func TestPingPeersRunsPeerQueriesConcurrently(t *testing.T) {
 	for i := 0; i < peerCount; i++ {
 		id := testPeerID(string(rune('a' + i)))
 		wrapper, base := newTestOverlayWrapper()
-		base.queryResponder = func(tl.Serializable, tl.Serializable) error {
+		base.queryResponder = func(_ tl.Serializable, result tl.Serializable) error {
+			*result.(*Capabilities) = Capabilities{VersionMajor: 3, VersionMinor: 4}
 			time.Sleep(queryDelay)
 			return nil
 		}
@@ -896,6 +937,7 @@ func TestPingPeersRunsPeerQueriesConcurrently(t *testing.T) {
 			alive:         true,
 			lastReceiveAt: time.Now(),
 		}
+		sub.peers[id].queryTransport = testADNLPeerQueryTransport{sub.peers[id]}
 		sub.neighbours = append(sub.neighbours, id)
 	}
 
@@ -923,7 +965,8 @@ func TestStartPingPeersDoesNotBlockCaller(t *testing.T) {
 	})
 	id := testPeerID("slow")
 	wrapper, base := newTestOverlayWrapper()
-	base.queryResponder = func(tl.Serializable, tl.Serializable) error {
+	base.queryResponder = func(_ tl.Serializable, result tl.Serializable) error {
+		*result.(*Capabilities) = Capabilities{VersionMajor: 3, VersionMinor: 4}
 		time.Sleep(200 * time.Millisecond)
 		return nil
 	}
@@ -934,6 +977,7 @@ func TestStartPingPeersDoesNotBlockCaller(t *testing.T) {
 		alive:         true,
 		lastReceiveAt: time.Now(),
 	}
+	sub.peers[id].queryTransport = testADNLPeerQueryTransport{sub.peers[id]}
 	sub.neighbours = append(sub.neighbours, id)
 
 	startedAt := time.Now()

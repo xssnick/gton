@@ -8,13 +8,12 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xssnick/gton/service/p2p/internal/fastsync"
 	sharddomain "github.com/xssnick/gton/service/shard"
-	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
-	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton"
 )
 
@@ -24,16 +23,19 @@ const fastSyncRandomPeersTimeout = 5 * time.Second
 // FastSync overlays after a masterchain state transition.
 type FastSyncState struct {
 	Roster                     FastSyncValidatorRoster
+	Registry                   *ProtectedOverlayRegistry
+	MasterchainUnixTime        uint32
+	PublicWarmupPeriod         time.Duration
 	Shards                     []FastSyncShard
 	MasterchainPlumtreeEnabled bool
 	ShardPlumtreeEnabled       bool
 }
 
 type fastSyncOverlaySpec struct {
-	roster                    FastSyncValidatorRoster
-	rosterFingerprint         [sha256.Size]byte
-	certificate               *overlay.MemberCertificate
-	certificateHash           [sha256.Size]byte
+	roster            FastSyncValidatorRoster
+	registry          *ProtectedOverlayRegistry
+	rosterFingerprint [sha256.Size]byte
+
 	localValidator            bool
 	receivePlumtreeBroadcasts bool
 	plumtreeEnabled           bool
@@ -44,10 +46,8 @@ type fastSyncOverlayRuntime struct {
 	spec       fastSyncOverlaySpec
 	membership *fastsync.Membership
 	peers      *fastsync.PeerRuntime
-	envelope   *quicOverlayEnvelope
 
-	certificateMu   sync.Mutex
-	certificateHash [sha256.Size]byte
+	plumtreePolicy atomic.Pointer[PlumtreePolicy]
 
 	rootsMu        sync.Mutex
 	aliveRoots     []PeerID
@@ -58,27 +58,16 @@ func newFastSyncOverlayRuntime(
 	node *Node,
 	shortID []byte,
 	spec fastSyncOverlaySpec,
-	envelope *quicOverlayEnvelope,
+
 ) (*fastSyncOverlayRuntime, error) {
 	overlayID, err := fastSyncShortIDFromBytes(shortID)
 	if err != nil {
 		return nil, err
 	}
 
-	membership := fastsync.NewMembership(
-		spec.roster.rootPublicKeyIDsRef(),
-		spec.roster.adnlIDsRef(),
-		spec.permanentFlags,
-	)
-	certificate := fastSyncCertificateValue(spec.certificate)
-	peers, err := fastsync.NewPeerRuntime(
-		node.privKey,
-		overlayID,
-		fastSyncLocalMemberFlags(spec.receivePlumtreeBroadcasts),
-		certificate,
-		membership,
-		time.Now(),
-	)
+	membership := fastsync.NewMembership(spec.roster.adnlIDsRef(), spec.registry.protectedIDs(), spec.permanentFlags)
+	peers, err := fastsync.NewPeerRuntime(node.privKey, overlayID,
+		fastSyncLocalMemberFlags(spec.receivePlumtreeBroadcasts), membership)
 	if err != nil {
 		return nil, err
 	}
@@ -86,15 +75,17 @@ func newFastSyncOverlayRuntime(
 		return nil, errors.New("fast sync local peer id does not match ADNL id")
 	}
 
-	return &fastSyncOverlayRuntime{
-		spec:            spec,
-		membership:      membership,
-		peers:           peers,
-		envelope:        envelope,
-		certificateHash: spec.certificateHash,
-		aliveRoots:      make([]PeerID, 0, spec.roster.Len()),
-		aliveRootIndex:  make(map[PeerID]int, spec.roster.Len()),
-	}, nil
+	runtime := &fastSyncOverlayRuntime{
+		spec:       spec,
+		membership: membership,
+		peers:      peers,
+
+		aliveRoots:     make([]PeerID, 0, spec.roster.Len()),
+		aliveRootIndex: make(map[PeerID]int, spec.roster.Len()),
+	}
+	policy := NewPlumtreePolicy(spec.roster.adnlIDsRef())
+	runtime.plumtreePolicy.Store(&policy)
+	return runtime, nil
 }
 
 func fastSyncShortIDFromBytes(
@@ -112,15 +103,6 @@ func fastSyncShortIDFromBytes(
 	return id, nil
 }
 
-func fastSyncCertificateValue(
-	certificate *overlay.MemberCertificate,
-) any {
-	if certificate == nil {
-		return overlay.EmptyMemberCertificate{}
-	}
-	return *certificate
-}
-
 func fastSyncLocalMemberFlags(receivePlumtreeBroadcasts bool) uint32 {
 	if receivePlumtreeBroadcasts {
 		return 0
@@ -129,42 +111,14 @@ func fastSyncLocalMemberFlags(receivePlumtreeBroadcasts bool) uint32 {
 }
 
 func (r *fastSyncOverlayRuntime) matches(spec fastSyncOverlaySpec) bool {
-	return r.spec.rosterFingerprint == spec.rosterFingerprint &&
-		r.spec.localValidator == spec.localValidator &&
+	return r.spec.localValidator == spec.localValidator &&
 		r.spec.receivePlumtreeBroadcasts == spec.receivePlumtreeBroadcasts &&
 		r.spec.plumtreeEnabled == spec.plumtreeEnabled &&
 		r.spec.permanentFlags == spec.permanentFlags
 }
 
-func (r *fastSyncOverlayRuntime) updateCertificate(
-	certificate *overlay.MemberCertificate,
-	hash [sha256.Size]byte,
-) error {
-	r.certificateMu.Lock()
-	defer r.certificateMu.Unlock()
-
-	if r.certificateHash == hash {
-		return nil
-	}
-	envelopeState, err := r.envelope.prepareCertificate(certificate)
-	if err != nil {
-		return err
-	}
-	if err := r.peers.UpdateLocal(
-		fastSyncLocalMemberFlags(r.spec.receivePlumtreeBroadcasts),
-		fastSyncCertificateValue(certificate),
-		time.Now(),
-	); err != nil {
-		return err
-	}
-
-	r.envelope.state.Store(envelopeState)
-	r.certificateHash = hash
-	return nil
-}
-
 func (r *fastSyncOverlayRuntime) contains(id PeerID) bool {
-	return r.membership.Contains(fastsync.ID(id), time.Now())
+	return r.membership.Contains(fastsync.ID(id))
 }
 
 func (r *fastSyncOverlayRuntime) permanent(id PeerID) bool {
@@ -186,11 +140,11 @@ func (r *fastSyncOverlayRuntime) setValidatorAlive(
 	id PeerID,
 	alive bool,
 ) {
+	r.rootsMu.Lock()
 	if !r.spec.roster.ContainsADNL(id) {
+		r.rootsMu.Unlock()
 		return
 	}
-
-	r.rootsMu.Lock()
 	index, found := r.aliveRootIndex[id]
 	if alive == found {
 		r.rootsMu.Unlock()
@@ -268,6 +222,13 @@ func (r *fastSyncOverlayRuntime) setPeerAlive(
 	_ = r.peers.SetAlive(fastsync.ID(id), alive)
 }
 
+func (r *fastSyncOverlayRuntime) validatorAlive(id PeerID) bool {
+	r.rootsMu.Lock()
+	defer r.rootsMu.Unlock()
+	_, alive := r.aliveRootIndex[id]
+	return alive
+}
+
 func (r *fastSyncOverlayRuntime) ready() bool {
 	r.rootsMu.Lock()
 	ready := len(r.aliveRoots) > min(r.spec.roster.Len()/2, 20)
@@ -292,7 +253,7 @@ func (r *fastSyncOverlayRuntime) validatorPingTargets(
 	limit int,
 	localID PeerID,
 ) []PeerID {
-	ids := r.spec.roster.adnlIDsRef()
+	ids := r.currentRoster().adnlIDsRef()
 	if limit <= 0 || len(ids) == 0 {
 		return nil
 	}
@@ -329,35 +290,27 @@ func greatestCommonDivisor(left, right int) int {
 }
 
 func (n *Node) SetFastSyncOverlays(state FastSyncState) error {
-	if n.privateNetwork != nil {
-		n = n.privateNetwork
-	}
-
 	n.fastSyncStateMx.Lock()
 	defer n.fastSyncStateMx.Unlock()
+	n.replaceProtectedRegistry(state.Registry)
 
-	n.fastSyncState = &state
-	return n.applyFastSyncOverlaysLocked(state)
-}
+	if n.privateNetwork != nil {
+		if err := n.privateNetwork.SetFastSyncOverlays(state); err != nil {
+			return err
+		}
+	}
 
-// applyFastSyncOverlaysLocked reconciles overlays against a state. Callers hold
-// fastSyncStateMx so that a certificate import and a masterchain apply cannot
-// reconcile concurrently.
-func (n *Node) applyFastSyncOverlaysLocked(state FastSyncState) error {
 	if len(n.chainNode().zeroStateFileHash) == 0 {
 		return nil
 	}
 
-	certificate, localValidator := n.fastSyncLocalCertificate(
-		state.Roster,
-		time.Now(),
-	)
+	localValidator := state.Roster.ContainsADNL(n.localID)
 
 	desiredShards, err := n.fastSyncDesiredShards(state.Shards)
 	if err != nil {
 		return err
 	}
-	if !localValidator && certificate == nil {
+	if !localValidator && !state.Registry.authorizes(n.localID) {
 		desiredShards = nil
 	}
 
@@ -370,101 +323,34 @@ func (n *Node) applyFastSyncOverlaysLocked(state FastSyncState) error {
 		spec, err := n.buildFastSyncOverlaySpec(
 			state.Roster,
 			shard,
-			certificate,
 			localValidator,
 			plumtreeEnabled,
 		)
 		if err != nil {
 			return err
 		}
+		spec.FastSync.registry = state.Registry
 		desired[shard] = spec
 	}
 
-	return n.reconcileFastSyncOverlays(desired)
-}
-
-// fastSyncLocalCertificate picks the stored certificate that still authorises
-// this node, or reports that the node is a validator and needs none.
-//
-// An unusable certificate is skipped, never fatal. The reference node does the
-// same, and the difference matters: this runs on every masterchain block, and
-// failing the whole call would leave every FastSync overlay — masterchain
-// included — frozen at its previous roster until some peer happened to push a
-// fresh certificate.
-func (n *Node) fastSyncLocalCertificate(
-	roster FastSyncValidatorRoster,
-	now time.Time,
-) (*overlay.MemberCertificate, bool) {
-	if roster.ContainsADNL(n.localID) {
-		return nil, true
+	if err := n.reconcileFastSyncOverlays(desired); err != nil {
+		return err
 	}
-	// Not an error path, but the transition it precedes is invisible otherwise:
-	// once this node is in the roster, plumtree turns FastSync into a
-	// overlay that declines Plumtree for it, so a silent flip
-	// would look like FastSync simply stopped delivering.
-
-	skip := func(i int, err error) {
-		n.log.Debug().
-			Err(err).
-			Int("certificate", i).
-			Msg("skipping unusable FastSync certificate")
+	parent := n.chainNode()
+	if parent.validatorOrCollator && !parent.publicRebroadcast {
+		until := int64(state.Roster.authorityUntil[n.localID])
+		if state.Registry.authorizes(n.localID) {
+			until = max(until, int64(state.MasterchainUnixTime)+12*60*60)
+		}
+		until = time.Unix(until, 0).Add(-state.PublicWarmupPeriod).UnixNano()
+		n.protectedUntil.Store(until)
+		parent.refreshPublicOverlayMode(time.Now())
+		select {
+		case parent.publicModeWake <- struct{}{}:
+		default:
+		}
 	}
-
-	certificates := n.fastSyncCertificateSnapshot()
-	for i := range certificates {
-		certificate := certificates[i]
-		if certificate.IsExpired(now) {
-			continue
-		}
-		if err := certificate.CheckSlot(FastSyncMemberSlotCount); err != nil {
-			skip(i, err)
-			continue
-		}
-		if err := certificate.CheckSignature(n.localID[:]); err != nil {
-			skip(i, err)
-			continue
-		}
-
-		issuer, err := certificate.IssuerID()
-		if err != nil {
-			skip(i, err)
-			continue
-		}
-		issuerID, err := NewPeerID(issuer)
-		if err != nil {
-			skip(i, err)
-			continue
-		}
-		if !roster.ContainsRoot(issuerID) {
-			continue
-		}
-
-		cloned, err := cloneFastSyncCertificate(certificate)
-		if err != nil {
-			skip(i, err)
-			continue
-		}
-		return &cloned, false
-	}
-	return nil, false
-}
-
-func cloneFastSyncCertificate(
-	certificate overlay.MemberCertificate,
-) (overlay.MemberCertificate, error) {
-	issuer, ok := certificate.IssuedBy.(keys.PublicKeyED25519)
-	if !ok {
-		return overlay.MemberCertificate{}, fmt.Errorf(
-			"unsupported issuer type %T",
-			certificate.IssuedBy,
-		)
-	}
-
-	certificate.IssuedBy = keys.PublicKeyED25519{
-		Key: slices.Clone(issuer.Key),
-	}
-	certificate.Signature = slices.Clone(certificate.Signature)
-	return certificate, nil
+	return nil
 }
 
 func (n *Node) fastSyncDesiredShards(
@@ -499,7 +385,6 @@ func (n *Node) fastSyncDesiredShards(
 func (n *Node) buildFastSyncOverlaySpec(
 	roster FastSyncValidatorRoster,
 	shard FastSyncShard,
-	certificate *overlay.MemberCertificate,
 	localValidator,
 	plumtreeEnabled bool,
 ) (overlaySpec, error) {
@@ -536,23 +421,11 @@ func (n *Node) buildFastSyncOverlaySpec(
 	fastSyncSpec := fastSyncOverlaySpec{
 		roster:                    roster,
 		rosterFingerprint:         roster.Fingerprint(),
-		certificate:               certificate,
 		localValidator:            localValidator,
 		receivePlumtreeBroadcasts: receivePlumtreeBroadcasts,
 		plumtreeEnabled:           plumtreeEnabled,
 		permanentFlags:            permanentFlags,
 	}
-	if certificate != nil {
-		encoded, err := tl.Serialize(*certificate, true)
-		if err != nil {
-			return overlaySpec{}, fmt.Errorf(
-				"serialize fast sync certificate: %w",
-				err,
-			)
-		}
-		fastSyncSpec.certificateHash = sha256.Sum256(encoded)
-	}
-
 	protoMajor := int32(shardchainProtoVersionMajor)
 	protoMinor := int32(shardchainProtoVersionMinor)
 	if shard.Workchain == -1 {
@@ -588,7 +461,7 @@ func (n *Node) buildFastSyncOverlaySpec(
 func (n *Node) reconcileFastSyncOverlays(
 	desired map[FastSyncShard]overlaySpec,
 ) error {
-	var removed []*overlaySubscription
+	var removed, updated []*overlaySubscription
 	type pendingFastSyncSubscription struct {
 		shard      FastSyncShard
 		spec       overlaySpec
@@ -596,12 +469,8 @@ func (n *Node) reconcileFastSyncOverlays(
 		aliveRoots []PeerID
 	}
 	start := make([]pendingFastSyncSubscription, 0, len(desired))
-	// A roster change rebuilds the overlay because the authorized-key set is
-	// baked into its broadcast receiver, but the knowledge of which validators
-	// answer is not roster-specific and is expensive to relearn: without this
-	// every key block would leave selectValidator unready until the ping sweep
-	// walked the set again. Upstream keeps the same state alive across its own
-	// delete_overlay+init for the same reason.
+	// A change of local sender role or transport mode rebuilds the receiver.
+	// Keep known live validators across that transition.
 	carriedAlive := make(map[FastSyncShard][]PeerID)
 
 	n.subscriptionsMx.Lock()
@@ -609,16 +478,8 @@ func (n *Node) reconcileFastSyncOverlays(
 		spec, keep := desired[shard]
 		if keep && sub.fastSync != nil &&
 			sub.fastSync.matches(*spec.FastSync) {
-			if err := sub.fastSync.updateCertificate(
-				spec.FastSync.certificate,
-				spec.FastSync.certificateHash,
-			); err != nil {
-				n.subscriptionsMx.Unlock()
-				return fmt.Errorf(
-					"update FastSync certificate for %s: %w",
-					spec.Name,
-					err,
-				)
+			if sub.updateProtectedMembers(spec) {
+				updated = append(updated, sub)
 			}
 			delete(desired, shard)
 			continue
@@ -663,6 +524,9 @@ func (n *Node) reconcileFastSyncOverlays(
 	n.publishPublicBroadcastReceiversLocked()
 	n.subscriptionsMx.Unlock()
 
+	for _, sub := range updated {
+		sub.pruneProtectedMembers()
+	}
 	for _, sub := range removed {
 		sub.close()
 	}
@@ -684,7 +548,7 @@ func (s *overlaySubscription) fastSyncQueryCandidates(
 		return nil
 	}
 
-	for attempts := 0; attempts < s.fastSync.spec.roster.Len(); attempts++ {
+	for attempts := s.fastSync.currentRoster().Len(); attempts > 0; attempts-- {
 		id, err := s.fastSync.selectValidator(rand.Uint64())
 		if err != nil {
 			return nil
@@ -725,10 +589,7 @@ func (s *overlaySubscription) pingFastSyncValidators(
 		return
 	}
 
-	// Sweep before picking targets. Upstream bounds its peer map at insert time
-	// (del_some_peers from add_peer); ours is bounded only by certificate
-	// issuance policy, so without this a node that stays up across many
-	// validator sets keeps every certified client it ever heard of.
+	// Expire stale signed descriptors before choosing ping targets.
 	s.fastSync.peers.Prune(time.Now())
 
 	ids := s.fastSync.validatorPingTargets(
@@ -761,17 +622,8 @@ func (s *overlaySubscription) probeFastSyncPeerCapabilities(
 	ctx context.Context,
 	peer *overlayPeer,
 ) bool {
-	queryCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-
 	startedAt := time.Now()
-	var capabilities Capabilities
-	err := peer.queryTransport.Query(
-		queryCtx,
-		fastSyncPingMaxAnswer,
-		GetCapabilities{},
-		&capabilities,
-	)
+	capabilities, err := peer.probeCapabilities(ctx, peer.isPending())
 	if err != nil {
 		s.fastSync.setPeerAlive(peer.id, false)
 		s.handlePeerQueryFailure(peer, err)
@@ -782,6 +634,10 @@ func (s *overlaySubscription) probeFastSyncPeerCapabilities(
 		return false
 	}
 
+	if !peer.fixedMember && !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, 3, 3) {
+		s.removePeerIfCurrent(peer)
+		return false
+	}
 	peer.applyCapabilities(capabilities)
 	s.fastSync.setPeerAlive(peer.id, true)
 	if peer.querySuccess(time.Since(startedAt)) {
@@ -809,11 +665,11 @@ func (s *overlaySubscription) exchangeFastSyncRandomPeers(
 		return
 	}
 
-	local, err := s.fastSync.peers.LocalNode(time.Now())
+	advertisement, err := s.fastSync.peers.RandomPeers(time.Now(), rand.Uint64())
 	if err != nil {
 		s.log.Debug().
 			Err(err).
-			Msg("failed to create local FastSync node")
+			Msg("failed to create protected peer advertisement")
 		return
 	}
 
@@ -824,19 +680,8 @@ func (s *overlaySubscription) exchangeFastSyncRandomPeers(
 	defer cancel()
 
 	var response overlay.NodesV2
-	// cppnode keeps overlay peer discovery on OverlayManager's ADNL path;
-	// only the FastSync application query sender is QUIC-backed. Both use
-	// the membership envelope: a new collator is not enrolled at the peer yet.
-	wire, err := s.quicEnvelope.Query(
-		overlay.GetRandomPeersV2{
-			Peers: overlay.NodesV2{
-				Nodes: []overlay.NodeV2{local},
-			},
-		},
-	)
-	if err == nil {
-		err = peer.overlay.ADNLWrapper.Query(queryCtx, tl.Raw(wire), &response)
-	}
+	err = peer.queryTransport.Query(queryCtx, overlayPeerExchangeMaxAnswer,
+		overlay.GetRandomPeersV2{Peers: advertisement}, &response)
 	if err != nil {
 		s.log.Debug().
 			Err(err).
@@ -934,9 +779,23 @@ func (n *Node) fastSyncSubscriptionForBlock(
 	block ton.BlockIDExt,
 ) (*overlaySubscription, error) {
 	if n.privateNetwork != nil {
-		n = n.privateNetwork
+		private, err := n.privateNetwork.fastSyncSubscriptionForBlock(block)
+		if err != nil {
+			return nil, err
+		}
+		if private != nil && private.fastSync.spec.localValidator {
+			return private, nil
+		}
+		primary, err := n.localFastSyncSubscriptionForBlock(block)
+		if err != nil || primary != nil && primary.fastSync.spec.localValidator || private == nil {
+			return primary, err
+		}
+		return private, nil
 	}
+	return n.localFastSyncSubscriptionForBlock(block)
+}
 
+func (n *Node) localFastSyncSubscriptionForBlock(block ton.BlockIDExt) (*overlaySubscription, error) {
 	depth, err := sharddomain.PrefixLength(block.Shard)
 	if err != nil {
 		return nil, fmt.Errorf("invalid fast-sync block shard %d:%016x: %w", block.Workchain, uint64(block.Shard), err)

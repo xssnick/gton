@@ -438,49 +438,53 @@ func (m *PlumtreeStatsPush) ParseNoCopy(data []byte) ([]byte, error) {
 func (m *PlumtreeStatsPush) parse(data []byte, copyPayload bool) ([]byte, error) {
 	cursor := plumtreeWireCursor{buf: data, copyPayload: copyPayload}
 
-	constructor, err := cursor.readUint32()
+	// Older Go nodes boxed the nested record. Its wire length differs from
+	// the canonical bare record by four bytes; vector items add eight each.
+	if len(data) >= 4 && len(data)%8 == 0 && binary.LittleEndian.Uint32(data) == plumtreeStatsRecordConstructorID {
+		cursor.buf = data[4:]
+	}
+
+	record, err := cursor.readStatsRecord()
 	if err != nil {
 		return nil, err
 	}
-	if constructor != plumtreeStatsRecordConstructorID {
-		return nil, fmt.Errorf(
-			"unsupported Plumtree stats record type %08x",
-			constructor,
-		)
-	}
-
-	var record PlumtreeStatsRecord
-	if record.Source, err = cursor.readInt256(); err != nil {
-		return nil, err
-	}
-	if record.Epoch, err = cursor.readInt32(); err != nil {
-		return nil, err
-	}
-	if record.TreeIndex, err = cursor.readInt32(); err != nil {
-		return nil, err
-	}
-	if record.EagerSimple, err = cursor.readStatsVector("eager_0"); err != nil {
-		return nil, err
-	}
-	if record.EagerRotating, err = cursor.readStatsVector("eager_index"); err != nil {
-		return nil, err
-	}
-	if record.DeliveredBroadcast, err = cursor.readInt32(); err != nil {
-		return nil, err
-	}
-	if record.PartsInP99, err = cursor.readInt32(); err != nil {
-		return nil, err
-	}
-	if record.UsefulAverageMS, err = cursor.readInt32(); err != nil {
-		return nil, err
-	}
-	if record.UsefulMaximumMS, err = cursor.readInt32(); err != nil {
-		return nil, err
-	}
-	if record.UsefulP99MS, err = cursor.readInt32(); err != nil {
-		return nil, err
-	}
-
 	m.Record = record
 	return cursor.buf, nil
+}
+
+func (cursor *plumtreeWireCursor) readStatsRecord() (PlumtreeStatsRecord, error) {
+	var err error
+	var record PlumtreeStatsRecord
+	if record.Source, err = cursor.readInt256(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.Epoch, err = cursor.readInt32(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.TreeIndex, err = cursor.readInt32(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.EagerSimple, err = cursor.readStatsVector("eager_0"); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.EagerRotating, err = cursor.readStatsVector("eager_index"); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.DeliveredBroadcast, err = cursor.readInt32(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.PartsInP99, err = cursor.readInt32(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.UsefulAverageMS, err = cursor.readInt32(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.UsefulMaximumMS, err = cursor.readInt32(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+	if record.UsefulP99MS, err = cursor.readInt32(); err != nil {
+		return PlumtreeStatsRecord{}, err
+	}
+
+	return record, nil
 }

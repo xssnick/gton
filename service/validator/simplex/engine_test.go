@@ -245,6 +245,92 @@ func TestParentWaitOnSkipRun(t *testing.T) {
 	env.requireNoFatal()
 }
 
+func TestFullCollatedValidationBeforeParentCertificate(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cap         bool
+		workchain   int32
+		parentFirst bool
+		early       bool
+	}{
+		{"parent validates before child arrives", true, 0, true, true},
+		{"child arrives before parent validates", true, 0, false, true},
+		{"masterchain", true, -1, true, false},
+		{"capability disabled", false, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, withLocal(1), func(_ *testEnv, cfg *Config) {
+				cfg.Workchain = tc.workchain
+				cfg.RequireFullCollatedData = tc.cap
+			})
+			env.start()
+			parent := env.makeCandidate(0, Genesis(), 30)
+			child := env.makeCandidate(1, Parent(parent.ID), 31)
+			if err := env.eng.SubmitCandidate(parent); err != nil {
+				t.Fatal(err)
+			}
+			if tc.parentFirst {
+				env.completeValidation(parent.ID, nil)
+			}
+			if err := env.eng.SubmitCandidate(child); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.parentFirst {
+				requireEqual(t, len(env.hooks.validations), 1, "waiting for local parent validation")
+				env.completeValidation(parent.ID, nil)
+			}
+			_, started := env.hooks.validationDone[child.ID]
+			requireEqual(t, started, tc.early, "child started before notarization")
+			if started {
+				env.completeValidation(child.ID, nil)
+			}
+			requireEqual(t, env.trans.countVotes(VoteNotarize), 1, "only parent vote before parent certificate")
+			env.eng.HandleMessage(peer(2), 2, env.buildCert(NotarizeVote(parent.ID), 0, 2, 3).Serialize())
+			if !started {
+				env.completeValidation(child.ID, nil)
+			}
+			requireEqual(t, len(env.hooks.validations), 2, "one validation per candidate")
+			requireEqual(t, env.trans.countVotes(VoteNotarize), 2, "child vote after parent certificate")
+			env.requireNoFatal()
+		})
+	}
+}
+
+func TestEarlyValidationRequiresExactParentAndSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		parentSlot  uint32
+		slot        uint32
+		otherParent bool
+	}{
+		{"different candidate in previous slot", 0, 1, true},
+		{"gap in slot numbers", 0, 2, false},
+		{"new leader window", 3, 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, withLocal(1), func(_ *testEnv, cfg *Config) { cfg.RequireFullCollatedData = true })
+			env.start()
+			for slot := uint32(0); slot < tc.parentSlot; slot++ {
+				env.eng.HandleMessage(peer(2), 2, env.buildCert(SkipVote(slot), 0, 2, 3).Serialize())
+			}
+			parent := env.makeCandidate(tc.parentSlot, Genesis(), 41)
+			if err := env.eng.SubmitCandidate(parent); err != nil {
+				t.Fatal(err)
+			}
+			env.completeValidation(parent.ID, nil)
+			id := parent.ID
+			if tc.otherParent {
+				id = env.makeCandidate(tc.parentSlot, Genesis(), 42).ID
+			}
+			child := env.makeCandidate(tc.slot, Parent(id), 43)
+			if err := env.eng.SubmitCandidate(child); err != nil {
+				t.Fatal(err)
+			}
+			requireEqual(t, len(env.hooks.validations), 1, "normal parent wait required")
+		})
+	}
+}
+
 // TestConflictingCandidateMisbehavior: a candidate contradicting an existing
 // notarization certificate is reported against the leader.
 func TestConflictingCandidateMisbehavior(t *testing.T) {

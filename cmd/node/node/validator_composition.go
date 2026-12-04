@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	standalone "github.com/xssnick/gton/extensions/collator"
@@ -261,14 +262,15 @@ func (n localSessionNode) BlockArtifactsSignal() <-chan struct{} {
 }
 
 type localValidatorComposition struct {
-	options         validator.Options
-	runtime         *validator.Runtime
-	keys            *keyring.Keyring
-	control         validatorControlOptions
-	delegations     validator.DelegationAuthorizationStorage
-	collatorStorage core.CollatorStorage
-	collatorKeys    core.SigningKeys
-	collatorKeyID   [32]byte
+	preferredCollators [][32]byte
+	options            validator.Options
+	runtime            *validator.Runtime
+	keys               *keyring.Keyring
+	control            validatorControlOptions
+	delegations        validator.DelegationAuthorizationStorage
+	collatorStorage    core.CollatorStorage
+	collatorKeys       core.SigningKeys
+	collatorKeyID      [32]byte
 }
 
 type sessionCollatorFactory func([32]byte) (core.Collator, error)
@@ -285,12 +287,21 @@ type sessionProduction struct {
 	ownedCollator   core.Collator
 }
 
-func selectSessionProduction(config validator.SessionConfig) sessionProductionSelection {
+func selectSessionProduction(config validator.SessionConfig, preferred [][32]byte) sessionProductionSelection {
 	selection := sessionProductionSelection{mode: core.ProductionModeSelf}
-	if config.Identity.Validator == nil {
+	if config.Identity.Validator == nil || config.Shard.IsMasterchain() {
 		return selection
 	}
 
+	if len(preferred) != 0 {
+		for _, id := range preferred {
+			if slices.Contains(config.AllCollators, id) {
+				return sessionProductionSelection{mode: core.ProductionModeDelegated, collatorID: id}
+			}
+		}
+		return selection
+	}
+	// Legacy registries explicitly associate collators with a validator's key.
 	validatorID := config.Identity.Validator.KeyID
 	for i := range config.CollatorsByValidator {
 		entry := config.CollatorsByValidator[i]
@@ -315,8 +326,9 @@ func prepareSessionProduction(
 	localCollator core.Collator,
 	router *validator.LocalCandidateRouter,
 	newRemoteCollator sessionCollatorFactory,
+	preferred [][32]byte,
 ) (sessionProduction, error) {
-	selection := selectSessionProduction(config)
+	selection := selectSessionProduction(config, preferred)
 	if selection.mode == core.ProductionModeSelf {
 		return sessionProduction{
 			mode:            core.ProductionModeSelf,
@@ -597,16 +609,13 @@ func newLocalValidatorFactory(
 					retireErr,
 				)
 			}
-			if config.Identity.Validator == nil && config.Protocol.Version == 2 &&
-				config.Protocol.ProtocolVersion == 1 {
-				return prepareBlockSyncObserverSession(ctx, network, config, sessionNetwork)
-			}
 			production, prepareErr := prepareSessionProduction(
 				ctx,
 				config,
 				localCollator,
 				router,
 				newRemoteCollator,
+				composition.preferredCollators,
 			)
 			if prepareErr != nil {
 				retireErr := retireValidatorSession(network, config.SessionID)

@@ -29,7 +29,7 @@ func (n *Node) SetChainBroadcastsEnabled(enabled bool) {
 }
 
 func (s *overlaySubscription) chainBroadcastsPaused() bool {
-	return !s.spec.isPrivateOverlay() && s.node.chainNode().chainBroadcastsPaused.Load()
+	return !s.spec.isPrivateOverlay() && (s.node.chainNode().chainBroadcastsPaused.Load() || s.publicOverlayPaused())
 }
 
 func (n *Node) canAcceptBroadcast(kind string, local bool) bool {

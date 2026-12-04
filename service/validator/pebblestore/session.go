@@ -73,18 +73,44 @@ func (s *ValidatorStore) SaveCandidate(
 			indexKey := candidateIndexKey(namespace, candidate.ID)
 			storedValue, err := getBatchCopy(batch, indexKey)
 			isNew := errors.Is(err, pebble.ErrNotFound)
+			keepLegacyWire := false
 			if err == nil {
 				pointer, decodeErr := decodeCandidatePackPointer(storedValue)
 				if decodeErr != nil {
 					return rejectRequest(decodeErr)
 				}
 				if pointer.hash != wireHash {
-					return rejectRequest(validator.ErrCandidateConflict)
+					// A repaired or replayed candidate can be written before this
+					// process has read the old pack, including after a lost pack
+					// tail. Recover the exact old identity including signatures.
+					if !pointer.legacyWire {
+						return rejectRequest(validator.ErrCandidateConflict)
+					}
+					legacy, err := legacyCandidateWire(wire)
+					if err != nil || sha256.Sum256(legacy) != pointer.hash {
+						return rejectRequest(validator.ErrCandidateConflict)
+					}
 				}
-				if _, readErr := s.candidatePacks.read(namespace, pointer); readErr == nil {
-					return nil
-				} else if !errors.Is(readErr, storage.ErrNotFound) {
-					return rejectRequest(readErr)
+				if pointer.hash == wireHash {
+					if pointer.legacyWire {
+						// Empty candidates have the same canonical bytes in V1 and V2.
+						// Ordinary V1 records, including restored pack tails, still
+						// need to be migrated when the resolver next reads them.
+						keepLegacyWire = true
+						if wrapped, err := simplex.ParseCandidateWrappedNoCopy(wire); err == nil {
+							_, empty := wrapped.Data.(simplex.ConsensusEmptyData)
+							keepLegacyWire = !empty
+						}
+					}
+					if _, readErr := s.candidatePacks.read(namespace, pointer); readErr == nil {
+						if pointer.legacyWire && !keepLegacyWire {
+							pointer.legacyWire = false
+							return batch.Set(indexKey, encodeCandidatePackPointer(pointer), nil)
+						}
+						return nil
+					} else if !errors.Is(readErr, storage.ErrNotFound) {
+						return rejectRequest(readErr)
+					}
 				}
 				// The pointer itself committed atomically, but its unsynced pack
 				// tail may have been lost in a machine crash. Appending the wire
@@ -98,6 +124,7 @@ func (s *ValidatorStore) SaveCandidate(
 			if err != nil {
 				return rejectRequest(err)
 			}
+			pointer.legacyWire = keepLegacyWire
 			if err = batch.Set(indexKey, encodeCandidatePackPointer(pointer), nil); err != nil {
 				return fmt.Errorf("validator pebblestore: save candidate index: %w", err)
 			}
@@ -154,7 +181,7 @@ func (s *ValidatorStore) Candidate(
 		return validator.CandidateRecord{}, err
 	}
 
-	return validator.CandidateRecord{ID: id, Wire: wire, ContentHash: pointer.hash}, nil
+	return validator.CandidateRecord{ID: id, Wire: wire, ContentHash: pointer.hash, LegacyWire: pointer.legacyWire}, nil
 }
 
 // MarkFinalized records one candidate finality marker. The authenticated final

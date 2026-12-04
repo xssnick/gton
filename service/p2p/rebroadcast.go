@@ -126,6 +126,8 @@ func (n *Node) allowRebroadcast(req *rebroadcastRequest) bool {
 
 func planRebroadcast(kind string, payloadLen int) rebroadcastPlan {
 	switch kind {
+	case plumtreeStatsExchangeKind:
+		return rebroadcastPlan{mode: rebroadcastModeFEC}
 	case "tonNode.blockBroadcast", "tonNode.blockBroadcastCompressed", "tonNode.blockBroadcastCompressedV2",
 		"tonNode.newBlockCandidateBroadcast", "tonNode.newBlockCandidateBroadcastCompressed",
 		"tonNode.newBlockCandidateBroadcastCompressedV2",
@@ -155,6 +157,9 @@ func planRebroadcast(kind string, payloadLen int) rebroadcastPlan {
 const broadcastFlagFixedNeighbours int32 = 2
 
 func planFastSyncRebroadcast(kind string, payloadLen int) rebroadcastPlan {
+	if kind == plumtreeStatsExchangeKind {
+		return rebroadcastPlan{mode: rebroadcastModeFEC}
+	}
 	if kind == "tonNode.externalMessageBroadcast" {
 		if payloadLen <= ordinarySimpleBroadcastMaxSize {
 			return rebroadcastPlan{mode: rebroadcastModeSimple}
@@ -441,7 +446,10 @@ func (s *overlaySubscription) enqueueRebroadcast(req rebroadcastRequest) bool {
 	}
 	req.queuedAt = time.Now()
 
-	preferred := s.rebroadcastPreferredCandidateIDs(req)
+	var preferred map[PeerID]struct{}
+	if s.plumtree == nil {
+		preferred = s.rebroadcastPreferredCandidateIDs(req)
+	}
 	fanout := s.rebroadcastFanoutForRequest(req)
 	attempts := 1
 	if req.local {
@@ -458,6 +466,22 @@ func (s *overlaySubscription) enqueueRebroadcast(req rebroadcastRequest) bool {
 
 		for _, peer := range targets {
 			tried[peer.id] = struct{}{}
+			if peer.pushRebroadcast(req) {
+				queued++
+			}
+		}
+	}
+
+	if s.plumtree != nil {
+		// Eager peers are additional destinations. The sample above may
+		// already contain some of them or may have filled their queues.
+		for _, peer := range candidates {
+			if _, sent := tried[peer.id]; sent {
+				continue
+			}
+			if _, eager := s.plumtree.engine.simpleEager.Load(peer.id); !eager || !peer.statsSnapshot().alive {
+				continue
+			}
 			if peer.pushRebroadcast(req) {
 				queued++
 			}
@@ -519,8 +543,14 @@ func (s *overlaySubscription) customBlockRebroadcastBlocked(kind string) bool {
 	if !s.spec.authorizesBroadcastSenders() {
 		return false
 	}
-	if _, ok := blockOverlayFanoutClass(kind); !ok {
-		return false
+	switch kind {
+	case "tonNode.blockBroadcast", "tonNode.blockBroadcastCompressed", "tonNode.blockBroadcastCompressedV2",
+		"tonNode.newShardBlockBroadcast":
+		// Explicit legacy publications still require an authorized local block sender.
+	default:
+		if _, ok := blockOverlayFanoutClass(kind); !ok {
+			return false
+		}
 	}
 
 	_, ok := s.spec.BlockSenders[s.node.localID]

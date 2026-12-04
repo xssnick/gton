@@ -109,6 +109,9 @@ func (n *Node) subscriptionForOverlayBlock(block ton.BlockIDExt) (*overlaySubscr
 		return nil, fmt.Errorf("build overlay for %s: %w", storage2.FormatBlockRef(block), err)
 	}
 
+	if n.publicPaused.Load() {
+		return nil, errOverlayInactive
+	}
 	sub, _, err := n.getOrActivateSubscription(spec)
 	if err != nil {
 		return nil, err
@@ -237,11 +240,34 @@ func (n *Node) activeShardOverlaySpecs(blocks []ton.BlockIDExt) ([]overlaySpec, 
 func (n *Node) runSubscriptionLifecycleLoop(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-
+	var authorityTimer *time.Timer
+	var authorityExpiry <-chan time.Time
+	resetAuthorityTimer := func() {
+		if authorityTimer != nil {
+			authorityTimer.Stop()
+		}
+		authorityExpiry = nil
+		if n.publicPaused.Load() {
+			wait := time.Until(time.Unix(0, n.publicDisabledUntil.Load()))
+			authorityTimer = time.NewTimer(max(wait, 0))
+			authorityExpiry = authorityTimer.C
+		}
+	}
+	defer func() {
+		if authorityTimer != nil {
+			authorityTimer.Stop()
+		}
+	}()
+	resetAuthorityTimer()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-n.publicModeWake:
+			resetAuthorityTimer()
+		case now := <-authorityExpiry:
+			n.refreshPublicOverlayMode(now)
+			resetAuthorityTimer()
 		case now := <-ticker.C:
 			if closed := n.pool.pruneIdle(now); closed > 0 {
 				n.log.Debug().

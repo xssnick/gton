@@ -473,7 +473,7 @@ func (c *collation) retireExternal(plan *externalPlan, lastProcLT uint64) error 
 	if err != nil {
 		return err
 	}
-	if err = c.insert(c.inMessages.AugmentedDictionary, &c.inDescr, root, in); err != nil {
+	if err = c.insert(&c.inDescr, root, in); err != nil {
 		return err
 	}
 	c.recordExternal(plan.input, msgpool.ExternalIncluded)

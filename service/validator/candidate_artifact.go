@@ -572,8 +572,11 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 		if uint64(len(compressed.Data)) > maxCombined {
 			return decodedCandidatePayload{}, errors.New("validator runtime: compressed candidate is too large")
 		}
-		// The decompressor does not expose an incoming BOC header/count. The
-		// serializers size themselves; this project emits the hinted V1 form.
+		if len(compressed.Data) > 0 && cell.CompressionAlgorithm(compressed.Data[0]) == cell.CompressionImprovedStructureLZ4WithState {
+			return decodedCandidatePayload{}, errors.New("validator runtime: state-backed compression is unsupported for candidates")
+		}
+
+		// V2 carries no plain BOC header from which to size the canonical serializer.
 		roots, err = cell.DecompressBOC(compressed.Data, int(maxCombined), nil)
 		if err == nil && cell.CompressionAlgorithm(compressed.Data[0]) == cell.CompressionBaselineLZ4 {
 			// Baseline V2 can keep unreachable cells in its parsed arena, just

@@ -18,12 +18,8 @@ import (
 	"github.com/xssnick/tonutils-go/tvm/tuple"
 )
 
-// fatBlockReplayFixturePath points at the same real mainnet fat block fixture
-// the tvm package replays (block 66519406, 269 txs / 234 accounts). The
-// extension already builds against the local tonutils-go via a module replace,
-// so the fixture is referenced through that same checkout instead of being
-// duplicated (2.7MB).
-const fatBlockReplayFixturePath = "../../../tonutils-go/tvm/testdata/tvm_replay_fat_block_66519406.json"
+// fatBlockReplayFixturePath is shared with the collator tests.
+const fatBlockReplayFixturePath = "../../service/validator/collator/testdata/tvm_replay_fat_block_66519406.json"
 
 type fatFixture struct {
 	MasterSeqno        uint32              `json:"master_seqno"`
@@ -82,7 +78,7 @@ func loadFatFixture(tb testing.TB) *loadedFatFixture {
 
 	raw, err := os.ReadFile(fatBlockReplayFixturePath)
 	if err != nil {
-		tb.Skipf("fat block fixture not available (%v)", err)
+		tb.Fatal(err)
 	}
 
 	var fixture fatFixture

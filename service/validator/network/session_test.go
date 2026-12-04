@@ -238,7 +238,7 @@ func (p *testBlockPublisher) TryCacheCandidate(candidate p2p.TrustedBlockCandida
 	return true
 }
 
-func (p *testBlockPublisher) RegisterPlumtreeProducer() io.Closer {
+func (p *testBlockPublisher) RegisterPlumtreeSigner(adnloverlay.BroadcastSigner) io.Closer {
 	p.mu.Lock()
 	p.producerRegistrations++
 	p.activeProducers++
@@ -470,6 +470,15 @@ func TestCandidateSourceMustMatchRoundRobinLeader(t *testing.T) {
 	}
 }
 
+type testDelegationBanReceiver struct {
+	testSessionReceiver
+	duration time.Duration
+}
+
+func (r *testDelegationBanReceiver) BadSignatureBanDuration() time.Duration {
+	return r.duration
+}
+
 func TestDelegatedCandidateSourceChecksLeaderAuthorizationBeforeCommit(t *testing.T) {
 	manager, _, spec, _ := testSessionManager(t)
 	collatorKey := ed25519.NewKeyFromSeed(bytesOf(0xd1, ed25519.SeedSize))
@@ -480,7 +489,13 @@ func TestDelegatedCandidateSourceChecksLeaderAuthorizationBeforeCommit(t *testin
 	}
 	source := p2p.PeerID(collatorID)
 	spec.candidateADNL[source] = source
-	hub := newSession(manager, spec)
+	endpoint, err := manager.prepare(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const configuredBan = time.Minute
+	startTestEndpoint(t, endpoint, &testDelegationBanReceiver{duration: configuredBan})
+	hub := endpoint.hub
 
 	invalidExtra, err := (&simplex.BroadcastExtra{
 		Slot: 0,
@@ -495,8 +510,16 @@ func TestDelegatedCandidateSourceChecksLeaderAuthorizationBeforeCommit(t *testin
 	if _, err = hub.validateCandidateSource(source, source[:], invalidExtra, false); err != nil {
 		t.Fatalf("unchecked delegation was rejected before the overlay verified its signature: %v", err)
 	}
+	if len(hub.delegationBans) != 0 {
+		t.Fatal("unchecked delegation changed the source ban")
+	}
+	before := time.Now()
 	if _, err = hub.validateCandidateSource(source, source[:], invalidExtra, true); err == nil {
 		t.Fatal("invalid checked delegation was accepted")
+	}
+
+	if hub.delegationBans[source].Before(before.Add(configuredBan)) {
+		t.Fatal("overlay did not apply the live session ban duration")
 	}
 
 	signature, err := simplex.SignDelegation(spec.signer, spec.id, 0, collatorID)
@@ -513,6 +536,10 @@ func TestDelegatedCandidateSourceChecksLeaderAuthorizationBeforeCommit(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = hub.validateCandidateSource(source, source[:], validExtra, true); err == nil {
+		t.Fatal("temporarily banned source was accepted")
+	}
+	hub.delegationBans[source] = time.Now().Add(-time.Second)
 	if _, err = hub.validateCandidateSource(source, source[:], validExtra, true); err != nil {
 		t.Fatalf("valid checked delegation was rejected: %v", err)
 	}
@@ -629,12 +656,11 @@ func TestCandidateRelaySurvivesPrivateBroadcastFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = endpoint.BroadcastCandidate(context.Background(), simplex.CandidateBroadcast{
-		Data: []byte{1}, Extra: extra,
-	}, validator.CandidateArtifact{
+	artifact := validator.CandidateArtifact{
 		Candidate: simplex.Candidate{},
 		BlockBOC:  []byte{2},
-	})
+	}
+	err = endpoint.BroadcastCandidate(context.Background(), simplex.CandidateBroadcast{Data: []byte{1}, Extra: extra}, artifact)
 	if err != nil {
 		t.Fatalf("private broadcast failure escaped handoff: %v", err)
 	}
@@ -642,6 +668,7 @@ func TestCandidateRelaySurvivesPrivateBroadcastFailure(t *testing.T) {
 		broadcasts, _ := opener.latest().broadcastSnapshot()
 		return broadcasts == 1
 	})
+	endpoint.RelayCertifiedCandidate(artifact)
 	publisher := manager.broadcasts.(*testBlockPublisher)
 	publisher.mu.Lock()
 	defer publisher.mu.Unlock()
@@ -677,11 +704,10 @@ func TestAcceptedBlockPublicationResolvesValidatorCertificateSigner(t *testing.T
 	) {
 		t.Fatal("accepted publication lost the validator certificate signer")
 	}
-	wantFinalityMode := p2p.BlockBroadcastModePublic |
-		p2p.BlockBroadcastModeFastSync |
+	wantFinalityMode := p2p.BlockBroadcastModeFastSync |
 		p2p.BlockBroadcastModeCustom
 	if publisher.accepted[0].FinalityMode != wantFinalityMode ||
-		publisher.accepted[0].BlockMode != p2p.BlockBroadcastModeCustom ||
+		publisher.accepted[0].BlockMode != 0 ||
 		!publisher.accepted[0].Plumtree {
 		t.Fatalf("protocol 3 accepted publication routes = %#v", publisher.accepted[0])
 	}
@@ -689,6 +715,7 @@ func TestAcceptedBlockPublicationResolvesValidatorCertificateSigner(t *testing.T
 
 func TestAcceptedBlockPublicationSkipsObserverSession(t *testing.T) {
 	manager, _, _, observerSpec := testSessionManager(t)
+	observerSpec.role = collator.OverlayRoleObserver
 	if _, err := manager.prepare(context.Background(), observerSpec); err != nil {
 		t.Fatal(err)
 	}
@@ -722,9 +749,9 @@ func TestProtocolOneUsesLegacyRoutesAndCachesInboundCandidate(t *testing.T) {
 	manager.PublishAcceptedBlock(validator.AcceptedBlockPublication{SessionID: validatorSpec.id})
 	publisher.mu.Lock()
 	if len(publisher.accepted) != 1 ||
-		publisher.accepted[0].BlockMode != p2p.BlockBroadcastModeCustom ||
-		publisher.accepted[0].FinalityMode != 0 || publisher.accepted[0].Plumtree ||
-		publisher.accepted[0].CertificateSigner != nil {
+		publisher.accepted[0].BlockMode != 0 ||
+		publisher.accepted[0].FinalityMode != p2p.BlockBroadcastModeFastSync|p2p.BlockBroadcastModeCustom || !publisher.accepted[0].Plumtree ||
+		!signerPublicKeysEqual(publisher.accepted[0].CertificateSigner, validatorSpec.signer) {
 		publisher.mu.Unlock()
 		t.Fatalf("protocol 1 accepted publication = %#v", publisher.accepted)
 	}
@@ -739,28 +766,14 @@ func TestProtocolOneUsesLegacyRoutesAndCachesInboundCandidate(t *testing.T) {
 	}, validator.CandidateArtifact{Candidate: simplex.Candidate{}, BlockBOC: []byte{2}}); err != nil {
 		t.Fatal(err)
 	}
-	waitForCondition(t, func() bool {
-		publisher.mu.Lock()
-		defer publisher.mu.Unlock()
-		return len(publisher.candidates) == 1
-	})
-	publisher.mu.Lock()
-	wantCandidateMode := p2p.BlockBroadcastModeCustom | p2p.BlockBroadcastModeFastSync
-	if publisher.candidates[0].Mode != wantCandidateMode || publisher.candidates[0].Plumtree ||
-		publisher.candidates[0].CertificateSigner != nil {
-		publisher.mu.Unlock()
-		t.Fatalf("protocol 1 local candidate routes = %#v", publisher.candidates[0])
-	}
-	publisher.mu.Unlock()
-
 	receiveTestCandidate(t, opener.overlays[1].callbacks, validatorSpec, 0)
 	publisher.mu.Lock()
 	defer publisher.mu.Unlock()
-	if len(publisher.candidates) != 1 {
+	if len(publisher.candidates) != 0 {
 		t.Fatal("protocol 1 inbound candidate was re-originated on the public/custom relay")
 	}
-	if len(publisher.cachedCandidates) != 1 {
-		t.Fatalf("protocol 1 cached candidates = %d, want 1", len(publisher.cachedCandidates))
+	if len(publisher.cachedCandidates) != 2 {
+		t.Fatalf("protocol 1 cached candidates = %d, want 2", len(publisher.cachedCandidates))
 	}
 }
 
@@ -773,6 +786,7 @@ func TestReceivedCandidateRelayResolvesValidatorCertificateSigner(t *testing.T) 
 	startTestEndpoint(t, validatorEndpoint, &testRelayingReceiver{})
 
 	receiveTestCandidate(t, opener.latest().callbacks, validatorSpec, 1)
+	validatorEndpoint.RelayCertifiedCandidate(validator.CandidateArtifact{Candidate: simplex.Candidate{ID: simplex.CandidateID{Slot: 1}}, BlockBOC: []byte{7}})
 	publisher := manager.broadcasts.(*testBlockPublisher)
 	publisher.mu.Lock()
 	defer publisher.mu.Unlock()
@@ -800,6 +814,7 @@ func TestReceivedCandidateRelayUsesStandaloneCollatorSpec(t *testing.T) {
 	startTestEndpoint(t, endpoint, &testRelayingReceiver{})
 
 	receiveTestCandidate(t, opener.latest().callbacks, observerSpec, 2)
+	endpoint.RelayCertifiedCandidate(validator.CandidateArtifact{Candidate: simplex.Candidate{ID: simplex.CandidateID{Slot: 2}}, BlockBOC: []byte{7}})
 	publisher := manager.broadcasts.(*testBlockPublisher)
 	publisher.mu.Lock()
 	defer publisher.mu.Unlock()
@@ -881,10 +896,10 @@ func TestCandidateRelayDoesNotWaitForPrivateWorkerAndRetireCancels(t *testing.T)
 	}
 	publisher := manager.broadcasts.(*testBlockPublisher)
 	publisher.mu.Lock()
-	publications := len(publisher.candidates)
+	publications := len(publisher.cachedCandidates)
 	publisher.mu.Unlock()
 	if publications != 1 {
-		t.Fatalf("immediate public candidate publications = %d, want 1", publications)
+		t.Fatalf("immediate cached candidates = %d, want 1", publications)
 	}
 	select {
 	case <-started:
@@ -914,10 +929,10 @@ func TestCandidateRelayDoesNotWaitForPrivateWorkerAndRetireCancels(t *testing.T)
 		t.Fatalf("private candidate queue depth = %d, want bounded depth %d", got, candidateOutboundQueueSize)
 	}
 	publisher.mu.Lock()
-	publications = len(publisher.candidates)
+	publications = len(publisher.cachedCandidates)
 	publisher.mu.Unlock()
 	if want := candidateSenderWorkerCount + candidateOutboundQueueSize + extraCandidates; publications != want {
-		t.Fatalf("public candidate publications = %d, want %d", publications, want)
+		t.Fatalf("cached candidates = %d, want %d", publications, want)
 	}
 
 	if err = manager.RetireValidatorSession(context.Background(), validatorSpec.id); err != nil {

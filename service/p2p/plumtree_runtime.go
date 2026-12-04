@@ -54,15 +54,19 @@ func newPlumtreeRuntime(sub *overlaySubscription) (*plumtreeRuntime, error) {
 		nodePlumtreePolicySource{node: sub.node},
 	)
 	if sub.fastSync != nil {
-		policySource = &fixedPlumtreePolicySource{
-			policy: NewPlumtreePolicy(sub.spec.FixedNodes),
-		}
+		policySource = sub.fastSync
 	}
 
-	stats := &plumtreeStats{}
+	public := sub.spec.tracksPlumtreeProducerRole()
+	fanout := 0
+	if public && sub.node.publicRebroadcast {
+		fanout = sub.node.publicRebroadcastFanout
+	}
+	stats := &plumtreeStats{public: public}
 	engine, err := newPlumtreeEngine(
 		plumtreeEngineConfig{
-			LocalID: sub.node.localID,
+			LocalID:           sub.node.localID,
+			RebroadcastFanout: fanout,
 			IsOriginalSender: sub.fastSync != nil &&
 				sub.fastSync.spec.localValidator,
 			CanOriginate: true,
@@ -721,8 +725,13 @@ func (r *plumtreeRuntime) runLoop(ctx context.Context) {
 	defer timer.Stop()
 
 	queue := newPlumtreeOutboundQueue()
+	parallelism := plumtreeOutboundParallelism
+	if r.engine.rebroadcastFanout > 0 {
+		parallelism = max(parallelism, min(r.engine.rebroadcastFanout, 64))
+		queue.limit = parallelism * plumtreeOutboundPerPeerLimit
+	}
 	jobs := make(chan plumtreeOutboundJob)
-	done := make(chan PeerID, plumtreeOutboundParallelism)
+	done := make(chan PeerID, parallelism)
 	var workers sync.WaitGroup
 	workerCount := 0
 	startWorker := func() {
@@ -744,7 +753,7 @@ func (r *plumtreeRuntime) runLoop(ctx context.Context) {
 	var nextDropLogAt time.Time
 
 	for {
-		for activeSends < plumtreeOutboundParallelism {
+		for activeSends < parallelism {
 			peer, sends, ok := queue.take()
 			if !ok {
 				break
@@ -835,7 +844,7 @@ func (r *plumtreeRuntime) tickStats(now time.Time) {
 func (r *plumtreeRuntime) sendStatsForward(
 	forward plumtreeStatsForward,
 ) {
-	if !forward.ready || forward.count == 0 {
+	if !forward.ready || len(forward.to) == 0 {
 		return
 	}
 
@@ -850,9 +859,9 @@ func (r *plumtreeRuntime) sendStatsForward(
 	}
 
 	batch := plumtreeWireBatch{
-		sends: make([]plumtreeWireSend, 0, forward.count),
+		sends: make([]plumtreeWireSend, 0, len(forward.to)),
 	}
-	for i := range int(forward.count) {
+	for i := range len(forward.to) {
 		batch.sends = append(batch.sends, plumtreeWireSend{
 			to:   forward.to[i],
 			wire: payload,
@@ -924,7 +933,9 @@ func (s *overlaySubscription) plumtreePinnedPeers() []PeerID {
 	if s.plumtree == nil {
 		return nil
 	}
-	return s.PlumtreeActivePeers(plumtreeActiveNeighbourLimit)
+	var pinned []PeerID
+	s.plumtree.engine.eagerMembership.Range(func(key, value any) bool { pinned = append(pinned, key.(PeerID)); return true })
+	return pinned
 }
 
 func (s *overlaySubscription) PlumtreePeerReceivesBroadcasts(peer PeerID) bool {

@@ -20,12 +20,10 @@ import (
 type peerPool struct {
 	gateway                   *adnl.Gateway
 	broadcastReceiverResolver overlay.BroadcastReceiverResolver
-	// customMessage receives ADNL messages that carry no overlay envelope.
-	customMessage func(msg *adnl.MessageCustom) error
-	detachedQuery *detachedQueryHandlers
-	routes        *peerroute.Table[PeerID]
-	mx            sync.RWMutex
-	peers         map[PeerID]*pooledPeer
+	detachedQuery             *detachedQueryHandlers
+	routes                    *peerroute.Table[PeerID]
+	mx                        sync.RWMutex
+	peers                     map[PeerID]*pooledPeer
 }
 
 // detachedQueryHandlers serve overlay queries arriving on a transport that has
@@ -97,7 +95,12 @@ func (n *Node) acquirePeerEndpoint(peerID PeerID, endpoint peerEndpoint, key ed2
 		use.queries++
 		n.peerUse[peerID] = use
 		n.peerUseMx.Unlock()
-		return pooled, n.releasePeerEndpoint(peerID, pooled, nil), nil
+		release := n.releasePeerEndpoint(peerID, pooled, nil)
+		if err := n.pool.learnMissingUDP(pooled, endpoint); err != nil {
+			release()
+			return nil, nil, err
+		}
+		return pooled, release, nil
 	}
 	n.pool.mx.Unlock()
 
@@ -139,15 +142,21 @@ func (n *Node) acquirePeerEndpoint(peerID PeerID, endpoint peerEndpoint, key ed2
 // ordinary live query/download accounting. The returned overlay handle has its
 // own lifetime and can therefore be rotated by the archive pool independently
 // from the live overlay roster.
-func (n *Node) acquireArchivePeerEndpoint(peerID PeerID, addr string, key ed25519.PublicKey) (*pooledPeer, func(), error) {
+func (n *Node) acquireArchivePeerEndpoint(peerID PeerID, endpoint peerEndpoint, key ed25519.PublicKey) (*pooledPeer, func(), error) {
 	if err := validatePeerEndpointIdentity(peerID, key); err != nil {
 		return nil, nil, err
 	}
 	if pooled := n.pool.retainByID(peerID); pooled != nil {
-		return pooled, releaseRetainedPeer(n.pool, pooled), nil
+		pooled.route.SetQUICAddress(endpoint.quicAddr)
+		release := releaseRetainedPeer(n.pool, pooled)
+		if err := n.pool.learnMissingUDP(pooled, endpoint); err != nil {
+			release()
+			return nil, nil, err
+		}
+		return pooled, release, nil
 	}
 
-	pooled, err := n.pool.getADNL(addr, key)
+	pooled, err := n.pool.Get(endpoint, key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -236,7 +245,6 @@ func (n *Node) cancelPeerEndpointPending(peerID PeerID, pending chan struct{}) {
 func newPeerPool(
 	gateway *adnl.Gateway,
 	resolver overlay.BroadcastReceiverResolver,
-	customMessage func(msg *adnl.MessageCustom) error,
 	routes *peerroute.Table[PeerID],
 ) *peerPool {
 	if routes == nil {
@@ -245,31 +253,31 @@ func newPeerPool(
 	return &peerPool{
 		gateway:                   gateway,
 		broadcastReceiverResolver: resolver,
-		customMessage:             customMessage,
 		routes:                    routes,
 		peers:                     map[PeerID]*pooledPeer{},
 	}
 }
 
+func (p *peerPool) learnMissingUDP(pooled *pooledPeer, endpoint peerEndpoint) error {
+	if pooled.addr != "" || endpoint.adnlAddr == "" || pooled.adnl.RemoteAddr() != "" {
+		return nil
+	}
+	_, err := p.gateway.RegisterClient(endpoint.adnlAddr, pooled.pub)
+	return err
+}
+
 func (p *peerPool) Get(endpoint peerEndpoint, key ed25519.PublicKey) (*pooledPeer, error) {
-	peer, err := p.gateway.RegisterClient(endpoint.adnlAddr, key)
+	var peer adnl.Peer
+	var err error
+	if endpoint.adnlAddr == "" && endpoint.quicAddr != "" {
+		peer, err = p.gateway.RegisterClientIdentity(key)
+	} else {
+		peer, err = p.gateway.RegisterClient(endpoint.adnlAddr, key)
+	}
 	if err != nil {
 		return nil, err
 	}
 	pooled, _, err := p.wrapEndpoint(peer, endpoint)
-	if err != nil {
-		peer.Close()
-		return nil, err
-	}
-	return pooled, nil
-}
-
-func (p *peerPool) getADNL(addr string, key ed25519.PublicKey) (*pooledPeer, error) {
-	peer, err := p.gateway.RegisterClient(addr, key)
-	if err != nil {
-		return nil, err
-	}
-	pooled, _, err := p.wrap(peer)
 	if err != nil {
 		peer.Close()
 		return nil, err
@@ -323,11 +331,8 @@ func (p *peerPool) wrapPeerLocked(peer adnl.Peer, id PeerID) (*pooledPeer, bool,
 
 	wrapper := overlay.CreateExtendedADNL(peer)
 	wrapper.SetBroadcastReceiverResolver(p.broadcastReceiverResolver)
-	baseRLDP := rldp.NewClientV2(peerRLDPTransport{
-		ADNLWrapper:   wrapper,
-		customMessage: p.customMessage,
-	})
-	rldpClient := overlay.CreateExtendedRLDP(pooledRLDP{RLDP: baseRLDP, adnl: wrapper})
+	baseRLDP := rldp.NewClientV2(wrapper)
+	rldpClient := overlay.CreateExtendedRLDP(baseRLDP)
 
 	pooled := &pooledPeer{
 		id:              id,
@@ -345,11 +350,6 @@ func (p *peerPool) wrapPeerLocked(peer adnl.Peer, id PeerID) (*pooledPeer, bool,
 	// the wrappers drop them as "unregistered overlay", so an unattached peer
 	// gets neither blocks nor Pong and evicts us as unreliable.
 	if p.detachedQuery != nil {
-		// The overlay wrapper recognizes legacy overlay.query only. Certified
-		// FastSync queries carry overlay.queryWithExtra and reach this handler.
-		wrapper.SetQueryHandler(func(msg *adnl.MessageQuery) error {
-			return p.detachedQuery.adnl(pooled, msg)
-		})
 		wrapper.SetOnUnknownOverlayQuery(func(msg *adnl.MessageQuery) error {
 			return p.detachedQuery.adnl(pooled, msg)
 		})
@@ -656,38 +656,4 @@ func (p *peerPool) overlaySnapshot() []*pooledPeer {
 		list = append(list, peer)
 	}
 	return list
-}
-
-// peerRLDPTransport demultiplexes plain ADNL messages at the RLDP boundary.
-// RLDP installs its handler during construction; installing the application's
-// handler on ADNL beforehand would silently replace it and lose certificates.
-type peerRLDPTransport struct {
-	*overlay.ADNLWrapper
-	customMessage func(*adnl.MessageCustom) error
-}
-
-// The overlay library enables RLDP message delivery only when GetADNL returns
-// its concrete ADNL wrapper. Keep that identity while intercepting RLDP's
-// handler installation through peerRLDPTransport above.
-type pooledRLDP struct {
-	*rldp.RLDP
-	adnl *overlay.ADNLWrapper
-}
-
-func (p pooledRLDP) GetADNL() rldp.ADNL {
-	return p.adnl
-}
-
-func (p peerRLDPTransport) SetCustomMessageHandler(handler func(*adnl.MessageCustom) error) {
-	p.ADNLWrapper.SetCustomMessageHandler(func(msg *adnl.MessageCustom) error {
-		switch msg.Data.(type) {
-		case rldp.MessagePart, rldp.MessagePartV2, rldp.Confirm, rldp.ConfirmV2, rldp.Complete, rldp.CompleteV2:
-			return handler(msg)
-		default:
-			if p.customMessage != nil {
-				return p.customMessage(msg)
-			}
-			return nil
-		}
-	})
 }

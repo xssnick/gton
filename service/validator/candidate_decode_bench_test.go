@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"testing"
 
-	"github.com/pierrec/lz4/v4"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -14,8 +13,8 @@ import (
 
 // receiveCompressedCandidate is the exact byte string decodePayload receives
 // for a candidate carrying the mainnet fixture: the block and collated roots
-// serialized in their canonical modes, combined, LZ4-compressed and framed as
-// validatorSession.compressedCandidate by the same serializer the collator
+// compressed together with ImprovedStructureLZ4 and framed as
+// validatorSession.compressedCandidateV2 by the same serializer the collator
 // uses. The bare consensus.block data it sits in is what the private overlay
 // delivers to decodeBroadcast.
 type receiveCompressedCandidate struct {
@@ -23,9 +22,8 @@ type receiveCompressedCandidate struct {
 	broadcast []byte
 	// payload is the compressed candidate inside it, decodePayload's input.
 	payload []byte
-	// compressed is the LZ4 block inside that, decompressedSize its output.
-	compressed       []byte
-	decompressedSize int
+	// compressed holds the algorithm-prefixed wire representation of the roots.
+	compressed []byte
 }
 
 func receiveFixtureCompressed(tb testing.TB, fixture receiveFixture) receiveCompressedCandidate {
@@ -73,16 +71,15 @@ func receiveFixtureCompressed(tb testing.TB, fixture receiveFixture) receiveComp
 	if _, err = tl.ParseNoCopy(&compressed, block.Candidate, true); err != nil {
 		tb.Fatal(err)
 	}
-	frame, ok := compressed.(simplex.ValidatorSessionCompressedCandidate)
+	frame, ok := compressed.(simplex.ValidatorSessionCompressedCandidateV2)
 	if !ok {
 		tb.Fatalf("compressed candidate frame is %T", compressed)
 	}
 
 	return receiveCompressedCandidate{
-		broadcast:        broadcast.Data,
-		payload:          block.Candidate,
-		compressed:       frame.Data,
-		decompressedSize: int(frame.DecompressedSize),
+		broadcast:  broadcast.Data,
+		payload:    block.Candidate,
+		compressed: frame.Data,
 	}
 }
 
@@ -100,11 +97,6 @@ func BenchmarkCandidateDecodePayload(b *testing.B) {
 	}{{"full_collated", fixtureFullCollated}, {"marker_collated", fixtureMarkerCollated}} {
 		fixture := loadReceiveFixture(b, shape.shape)
 		compressed := receiveFixtureCompressed(b, fixture)
-		decompressed := make([]byte, compressed.decompressedSize)
-		if _, err := lz4.UncompressBlock(compressed.compressed, decompressed); err != nil {
-			b.Fatal(err)
-		}
-
 		b.Run(shape.name+"/parse_broadcast_frame", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -122,21 +114,10 @@ func BenchmarkCandidateDecodePayload(b *testing.B) {
 				}
 			}
 		})
-		b.Run(shape.name+"/lz4", func(b *testing.B) {
+		b.Run(shape.name+"/decompress_roots", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				out := make([]byte, compressed.decompressedSize)
-				if _, err := lz4.UncompressBlock(compressed.compressed, out); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-		b.Run(shape.name+"/parse_boc", func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := cell.FromBOCMultiRootWithOptions(decompressed, cell.BOCParseOptions{
-					NoCopyPayload: true,
-				}); err != nil {
+				if _, err := cell.DecompressBOC(compressed.compressed, 16<<20, nil); err != nil {
 					b.Fatal(err)
 				}
 			}

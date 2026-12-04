@@ -9,7 +9,13 @@ import (
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 )
 
-const overlayMemberDoNotReceivePlumtreeBroadcasts = uint32(1)
+const (
+	overlayMemberDoNotReceivePlumtreeBroadcasts = uint32(1)
+	overlayPeerCapabilitiesMaxAnswer            = 1024
+	overlayPeerExchangeMaxAnswer                = 8192
+	overlayAdmissionAttempts                    = 3
+	overlayAdmissionTimeout                     = 5 * time.Second
+)
 
 // V1 and zero-flag V2 descriptors sign the same overlay.node.toSign payload.
 // Keep V2 internally so flags and their signed payload survive peer gossip.

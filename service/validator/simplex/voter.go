@@ -8,6 +8,14 @@ import (
 	"github.com/xssnick/tonutils-go/ton"
 )
 
+type voterParentStatus uint8
+
+const (
+	parentWaiting voterParentStatus = iota
+	parentReady
+	parentInvalid
+)
+
 // voterSlot is the per-slot voting-policy state.
 type voterSlot struct {
 	pending    *Candidate
@@ -19,10 +27,11 @@ type voterSlot struct {
 	// notarization pipeline of the pending candidate: the durable store runs
 	// concurrently with the parent wait and the validation gate, and both must
 	// succeed before the notarize vote is cast.
-	storeInFlight      bool
-	stored             bool
-	validationInFlight bool
-	validated          bool
+	storeInFlight     bool
+	stored            bool
+	validationStarted bool
+	parentStatus      voterParentStatus
+	validated         bool
 }
 
 // voterState is the voting policy: when to notarize, finalize and skip. It
@@ -30,13 +39,14 @@ type voterSlot struct {
 type voterState struct {
 	slots *slotMap[voterSlot]
 
-	timeoutBase           time.Time
-	timeoutSlot           uint32
-	alarmAt               time.Time
-	alarmArmed            bool
-	firstBlockTimeout     time.Duration
-	previousWindowHadSkip bool
-	currentWindow         uint32
+	timeoutBase              time.Time
+	timeoutSlot              uint32
+	alarmAt                  time.Time
+	alarmArmed               bool
+	firstBlockTimeout        time.Duration
+	previousWindowHadSkip    bool
+	currentWindow            uint32
+	validateAfterLocalParent bool
 }
 
 func newVoterState(firstBlockTimeout time.Duration) *voterState {
@@ -240,7 +250,7 @@ func (e *Engine) acceptCandidate(c *Candidate) {
 	slot.storeInFlight = true
 	storeDone := e.candidateDone(c.ID, e.completeStore)
 	e.enqueue(func() { e.hooks.StoreCandidate(c, storeDone) })
-	e.registerParentWait(c)
+	e.registerParentWait(c, slot)
 }
 
 // onParentWaitDone continues the notarization pipeline after the parent
@@ -251,22 +261,43 @@ func (e *Engine) onParentWaitDone(c *Candidate, out parentWaitOutcome) {
 	}
 	if out.misb != nil {
 		e.reportMisbehavior(c.Leader, *out.misb)
-		return
-	}
-	if out.err != nil {
+	} else if out.err != nil {
 		e.log.Debug().Msgf("candidate %s parent wait aborted: %v", c.ID, out.err)
-		return
 	}
-	slot := e.voter.slots.at(c.ID.Slot)
+	slot := e.voter.slots.peek(c.ID.Slot)
 	if slot == nil || slot.pending == nil || slot.pending.ID != c.ID || slot.votedNotar != nil {
 		return
 	}
-	if slot.validationInFlight {
+	if out.misb != nil || out.err != nil {
+		slot.parentStatus = parentInvalid
 		return
 	}
-	slot.validationInFlight = true
+	slot.parentStatus = parentReady
+	e.startSlotValidation(c, slot)
+	e.maybeVoteNotar(c.ID, slot)
+}
+
+func (e *Engine) startSlotValidation(c *Candidate, slot *voterSlot) {
+	if slot.validationStarted {
+		return
+	}
+	slot.validationStarted = true
 	validationDone := e.candidateDone(c.ID, e.completeValidation)
 	e.enqueue(func() { e.hooks.ValidateCandidate(c, validationDone) })
+}
+
+// Start only for the exact preceding candidate in the same live leader window.
+// The ordinary parent wait stays registered and is still required for voting.
+func (e *Engine) tryEarlyValidation(c *Candidate, slot *voterSlot) {
+	i := c.ID.Slot
+	if slot.validationStarted || slot.parentStatus != parentWaiting || i%e.spw == 0 ||
+		i/e.spw < e.voter.currentWindow || !c.Parent.Exists || c.Parent.ID.Slot != i-1 {
+		return
+	}
+	parent := e.voter.slots.peek(i - 1)
+	if parent != nil && parent.validated && parent.pending.ID == c.Parent.ID {
+		e.startSlotValidation(c, slot)
+	}
 }
 
 // completeValidation resumes the pipeline with the validation verdict.
@@ -275,10 +306,9 @@ func (e *Engine) completeValidation(id CandidateID, verdict error) {
 		return
 	}
 	slot := e.voter.slots.at(id.Slot)
-	if slot == nil || slot.pending == nil || slot.pending.ID != id || !slot.validationInFlight {
+	if slot == nil || slot.pending == nil || slot.pending.ID != id {
 		return
 	}
-	slot.validationInFlight = false
 	if verdict != nil {
 		var rejection CandidateRejection
 		if errors.As(verdict, &rejection) {
@@ -291,6 +321,11 @@ func (e *Engine) completeValidation(id CandidateID, verdict error) {
 		return
 	}
 	slot.validated = true
+	if e.voter.validateAfterLocalParent {
+		if next := e.voter.slots.peek(id.Slot + 1); next != nil && next.pending != nil {
+			e.tryEarlyValidation(next.pending, next)
+		}
+	}
 	e.maybeVoteNotar(id, slot)
 }
 
@@ -315,7 +350,7 @@ func (e *Engine) completeStore(id CandidateID, err error) {
 // maybeVoteNotar casts the notarize vote once the candidate is both validated
 // and durably stored.
 func (e *Engine) maybeVoteNotar(id CandidateID, slot *voterSlot) {
-	if !slot.validated || !slot.stored || slot.votedNotar != nil {
+	if slot.parentStatus != parentReady || !slot.validated || !slot.stored || slot.votedNotar != nil {
 		return
 	}
 	cp := id

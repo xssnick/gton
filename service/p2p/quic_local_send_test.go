@@ -295,7 +295,7 @@ func TestLocalTwoStepQUICSendSkipsWaitOnFailingRoute(t *testing.T) {
 	if !route.BeginQUICDial(failedAt) {
 		t.Fatal("claim the dial that is about to fail")
 	}
-	route.FailQUICDial(failedAt)
+	route.FailQUICDial(failedAt, adnlquic.ErrHandshakeFailed)
 	fx := newLocalTwoStepFixture(t, route)
 	if !route.QUICDialFailing() || !route.QUICDialPermitted(time.Now()) {
 		t.Fatal("precondition: the route failed and its retry gate expired")
@@ -356,7 +356,7 @@ func TestLocalTwoStepQUICWaitEndsWithSendBudgetWithoutAbortingDial(t *testing.T)
 		route: newTestPeerRoute(""),
 	}
 	overlayID := testPeerID("local-send-budget")
-	envelope, err := newQUICOverlayEnvelope(overlayID[:], nil)
+	envelope, err := newQUICOverlayEnvelope(overlayID[:])
 	if err != nil {
 		t.Fatalf("create envelope: %v", err)
 	}

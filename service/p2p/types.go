@@ -102,7 +102,7 @@ const (
 
 	maxBlockDownloadAnswerSize  = 32 << 20
 	maxKeyBlockLookupAnswerSize = 1 << 20
-	maxDecompressedBlockSize    = 32 << 20
+	maxDecompressedBlockSize    = maxOverlayPayloadSize
 	maxRandomPeerReply          = 4
 	// maxAdvertisedPeersPerQuery bounds how many nodes one peer-gossip exchange
 	// may teach us. An honest peer sends maxRandomPeerReply of them (C++ answers
@@ -112,9 +112,9 @@ const (
 	maxAdvertisedPeersPerQuery = 16
 
 	masterchainProtoVersionMajor   = 3
-	masterchainProtoVersionMinor   = 2
+	masterchainProtoVersionMinor   = 4
 	shardchainProtoVersionMajor    = 3
-	shardchainProtoVersionMinor    = 2
+	shardchainProtoVersionMinor    = 4
 	ordinarySimpleBroadcastMaxSize = 768
 
 	peerStopUnreliability = 5.0
@@ -137,7 +137,6 @@ const (
 	fastSyncPingMinDelay      = time.Second
 	fastSyncPingJitter        = time.Second
 	fastSyncPingFanout        = 5
-	fastSyncPingMaxAnswer     = 1024
 )
 
 // inboundQUICQueryParallelism bounds project-local concurrent QUIC query work.
@@ -166,6 +165,8 @@ type BroadcastEvent struct {
 	Trusted              bool
 	Block                ton.BlockIDExt
 	Downloaded           *DownloadedBlock
+	ShardFinalSignatures *cell.Cell
+	ShardCatchainSeqno   uint32
 	ShardDescription     *ShardBlockDescription
 	ShardDescriptionRoot *cell.Cell
 	SourcePeerID         PeerID
@@ -215,13 +216,20 @@ type Options struct {
 	AllowDuplicateExternals   bool
 	// DisablePublicExternalMessages isolates configured validators and collators.
 	DisablePublicExternalMessages bool
+	PublicRebroadcast             bool
+	PublicRebroadcastFanout       int
+	PlumtreeStatsFile             string
+	// Certificates are keyed by the public overlay short ID. Values are boxed TL.
+	PublicRebroadcastCertificates map[PeerID][]byte
+	ValidatorOrCollator           bool
 	LocalExternalFanout           int
 	// RelayEgressBitsPerSecond bounds the FEC parts this node forwards on the
 	// public overlays; zero takes the default, a negative value disables the
 	// bound. See relay_budget.go.
-	RelayEgressBitsPerSecond   int64
-	CustomOverlays             []CustomOverlayConfig
-	PeerCache                  storage.OverlayPeerCache
+	RelayEgressBitsPerSecond int64
+	CustomOverlays           []CustomOverlayConfig
+	PeerCache                storage.OverlayPeerCache
+	// Deprecated: protected membership comes from the masterchain. Legacy snapshots are left untouched.
 	FastSyncCertificateStorage storage.FastSyncCertificateStorage
 }
 
@@ -379,7 +387,8 @@ type DownloadedBlock struct {
 	StateUpdate  *cell.Cell
 	SourcePeerID PeerID
 
-	IsLink bool
+	IsLink        bool
+	NotarizedOnly bool
 
 	VerifiedRootHash bool
 	// SignaturesVerifiedKey identifies the exact signature evidence already

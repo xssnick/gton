@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"sync/atomic"
 
 	adnloverlay "github.com/xssnick/tonutils-go/adnl/overlay"
 	"github.com/xssnick/tonutils-go/adnl/rldp"
@@ -17,14 +16,8 @@ type peerQueryTransport interface {
 }
 
 type quicOverlayEnvelope struct {
-	overlayID PeerID
-	state     atomic.Pointer[quicOverlayEnvelopeState]
-}
-
-type quicOverlayEnvelopeState struct {
 	queryPrefix   []byte
 	messagePrefix []byte
-	plain         bool
 }
 
 type rldpPeerQueryTransport struct {
@@ -40,65 +33,27 @@ type quicPeerQueryTransport struct {
 var _ peerQueryTransport = rldpPeerQueryTransport{}
 var _ peerQueryTransport = quicPeerQueryTransport{}
 
-func newQUICOverlayEnvelope(
-	overlayID []byte,
-	certificate *adnloverlay.MemberCertificate,
-) (*quicOverlayEnvelope, error) {
+func newQUICOverlayEnvelope(overlayID []byte) (*quicOverlayEnvelope, error) {
 	id, err := NewPeerID(overlayID)
 	if err != nil {
 		return nil, fmt.Errorf("parse QUIC overlay id: %w", err)
 	}
 
-	envelope := &quicOverlayEnvelope{overlayID: id}
-	state, err := envelope.prepareCertificate(certificate)
+	query, err := tl.Serialize(adnloverlay.Query{Overlay: id[:]}, true)
 	if err != nil {
 		return nil, err
 	}
-	envelope.state.Store(state)
-	return envelope, nil
-}
-
-func (e *quicOverlayEnvelope) prepareCertificate(
-	certificate *adnloverlay.MemberCertificate,
-) (*quicOverlayEnvelopeState, error) {
-	query := tl.Serializable(adnloverlay.Query{Overlay: e.overlayID[:]})
-	message := tl.Serializable(adnloverlay.Message{Overlay: e.overlayID[:]})
-	plain := certificate == nil
-	if certificate != nil {
-		extra := adnloverlay.MessageExtra{
-			Flags:       1,
-			Certificate: *certificate,
-		}
-		query = adnloverlay.QueryWithExtra{
-			Overlay: e.overlayID[:],
-			Extra:   extra,
-		}
-		message = adnloverlay.MessageWithExtra{
-			Overlay: e.overlayID[:],
-			Extra:   extra,
-		}
-	}
-
-	queryPrefix, err := tl.Serialize(query, true)
+	message, err := tl.Serialize(adnloverlay.Message{Overlay: id[:]}, true)
 	if err != nil {
-		return nil, fmt.Errorf("serialize QUIC query envelope: %w", err)
+		return nil, err
 	}
-	messagePrefix, err := tl.Serialize(message, true)
-	if err != nil {
-		return nil, fmt.Errorf("serialize QUIC message envelope: %w", err)
-	}
-	return &quicOverlayEnvelopeState{
-		queryPrefix:   queryPrefix,
-		messagePrefix: messagePrefix,
-		plain:         plain,
-	}, nil
+	return &quicOverlayEnvelope{queryPrefix: query, messagePrefix: message}, nil
 }
 
 func (e *quicOverlayEnvelope) Query(
 	req tl.Serializable,
 ) ([]byte, error) {
-	state := e.state.Load()
-	payload, err := appendQUICOverlayBody(state.queryPrefix, req)
+	payload, err := appendQUICOverlayBody(e.queryPrefix, req)
 	if err != nil {
 		return nil, fmt.Errorf("serialize QUIC overlay query: %w", err)
 	}
@@ -108,7 +63,7 @@ func (e *quicOverlayEnvelope) Query(
 func (e *quicOverlayEnvelope) Message(
 	message tl.Serializable,
 ) ([]byte, error) {
-	wire, err := appendQUICOverlayBody(e.state.Load().messagePrefix, message)
+	wire, err := appendQUICOverlayBody(e.messagePrefix, message)
 	if err != nil {
 		return nil, fmt.Errorf("serialize QUIC overlay message: %w", err)
 	}
@@ -118,7 +73,7 @@ func (e *quicOverlayEnvelope) Message(
 func (e *quicOverlayEnvelope) messageBuffer(
 	bodyCapacity int,
 ) ([]byte, int) {
-	prefix := e.state.Load().messagePrefix
+	prefix := e.messagePrefix
 	wire := make([]byte, len(prefix), len(prefix)+bodyCapacity)
 	copy(wire, prefix)
 	return wire, len(prefix)
@@ -127,20 +82,12 @@ func (e *quicOverlayEnvelope) messageBuffer(
 func (e *quicOverlayEnvelope) WrapMessageBody(
 	body []byte,
 ) ([]byte, []byte) {
-	prefix := e.state.Load().messagePrefix
+	prefix := e.messagePrefix
 	wire := make([]byte, len(prefix)+len(body))
 	copy(wire, prefix)
 	bodyOffset := len(prefix)
 	copy(wire[bodyOffset:], body)
 	return wire, wire[bodyOffset:]
-}
-
-func (e *quicOverlayEnvelope) CanReuseMessage(
-	header quicOverlayHeader,
-) bool {
-	state := e.state.Load()
-	return state.plain &&
-		header.certificateKind == quicMembershipCertificateOmitted
 }
 
 func appendQUICOverlayBody(

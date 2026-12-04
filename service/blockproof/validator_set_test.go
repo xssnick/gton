@@ -9,6 +9,14 @@ import (
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
+func TestPrepareValidatorSetRejectsEmptyPublicKey(t *testing.T) {
+	validators, _ := testValidators(t, 1)
+	validators[0].PublicKey.Key = nil
+	if _, err := PrepareValidatorSet(7, validators); err == nil {
+		t.Fatal("prepared a validator set with an empty public key")
+	}
+}
+
 func TestCurrentValidatorsForBlockIgnoresTemporaryValidators(t *testing.T) {
 	currentSet := testValidatorSetConfigCell(t, 0x11, 100)
 	temporarySet := testValidatorSetConfigCell(t, 0x22, 200)

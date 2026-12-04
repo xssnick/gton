@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/xssnick/gton/service/p2p/internal/fastsync"
 	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 	adnlquic "github.com/xssnick/tonutils-go/adnl/quic"
@@ -198,7 +199,7 @@ func TestHandleQUICQueryChecksPrivateMembershipBeforePing(t *testing.T) {
 	}
 }
 
-func TestHandleQUICQueryChecksFastSyncCertificate(t *testing.T) {
+func TestHandleQUICQueryChecksRegisteredMembership(t *testing.T) {
 	now := time.Now()
 	issuer := newFastSyncMembershipTestIssuer(t, 0x61)
 	permanent := testPeerID("quic-fast-sync-permanent")
@@ -258,8 +259,8 @@ func TestHandleQUICQueryChecksFastSyncCertificate(t *testing.T) {
 		context.Background(),
 		&authenticatedQUICPeer{id: member},
 		memberPayload,
-	); err != nil {
-		t.Fatalf("certified peer query: %v", err)
+	); !errors.Is(err, errQUICOverlayNotFound) {
+		t.Fatalf("certificate alone allowed peer: %v", err)
 	}
 
 	if _, err := node.handleQUICQuery(
@@ -284,6 +285,15 @@ func TestHandleQUICQueryChecksFastSyncCertificate(t *testing.T) {
 	); !errors.Is(err, errQUICOverlayNotFound) {
 		t.Fatalf("empty unknown member certificate error = %v", err)
 	}
+	// An expired certificate is still parseable and carries no authority.
+	membershipWithRegistry := fastsync.NewMembership([]PeerID{permanent}, []fastsync.ID{fastsync.ID(member)}, 0)
+	sub.fastSync.membership = membershipWithRegistry
+	certificate = fastSyncMembershipTestCertificate(t, issuer, member, 0, int32(now.Add(-time.Hour).Unix()))
+	expired := testQUICOverlayQueryWithExtraPayload(t, overlayID, overlay.MessageExtra{Flags: 1, Certificate: certificate}, overlay.Ping{})
+	if _, err := node.handleQUICQuery(t.Context(), &authenticatedQUICPeer{id: member}, expired); err != nil {
+		t.Fatalf("registered peer with expired certificate: %v", err)
+	}
+
 }
 
 func TestParseQUICPlainMessageEnvelope(t *testing.T) {
@@ -372,9 +382,8 @@ func TestParseQUICMessageWithMemberCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse message with extra: %v", err)
 	}
-	if header.certificateKind != quicMembershipCertificateMember ||
-		header.certificate.Slot != certificate.Slot {
-		t.Fatalf("parsed member certificate = %+v", header)
+	if !header.withExtra {
+		t.Fatal("expected legacy message header")
 	}
 	message, err := parseOneQUICOverlayObject(body)
 	if err != nil {
@@ -767,15 +776,8 @@ func testFreeQUICDerivedEndpoint(tb testing.TB) (netip.AddrPort, netip.AddrPort)
 	return netip.AddrPort{}, netip.AddrPort{}
 }
 
-// An inbound query arrives on a connection the peer already holds, so the
-// inactive-overlay notice must go back down that connection. Deriving an
-// outbound sender from the peer id instead dials, and for a peer this node has
-// never dialled itself that dial resolves through the DHT - all while the
-// handler still holds one of the 64 inbound query slots, which is how a handful
-// of unresolvable peers could stall every inbound QUIC query.
-//
-// The DHT stub blocks, so a regression shows up as both a non-zero call count
-// and a handler that only returns once the query deadline expires.
+// An inactive overlay can receive a query from an unknown peer. The
+// best-effort forget notice cannot consume a DHT lookup or dial in its handler.
 func TestHandleQUICQueryDoesNotDialWhenOverlayIsInactive(t *testing.T) {
 	memberPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

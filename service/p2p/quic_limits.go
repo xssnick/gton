@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"github.com/xssnick/gton/service/p2p/internal/fastsync"
 	adnlquic "github.com/xssnick/tonutils-go/adnl/quic"
 )
 
@@ -34,5 +35,57 @@ func nodeQUICLimits() adnlquic.Limits {
 	limits.MaxConnectionsPerIP = nodeMaxQUICConnectionsPerIP
 	limits.MaxPeerPaths = nodeMaxQUICPeerPaths
 	limits.OutboundPathReserve = nodeQUICOutboundPathReserve
+	limits.ReservedIncomingBytes = limits.MaxBufferedIncomingBytes / 2
+	limits.MessageUniStreams = true
+	// The node coalesces DHT lookup and handshake in its per-peer route.
+	limits.ExternalDialBackoff = true
 	return limits
+}
+
+// QUIC classifies by the authenticated transport key. A registry role grants
+// overlay access, while transport trust belongs only to permanent members.
+func (n *Node) trustedOverlayPeerLocked(id PeerID) bool {
+	for _, sub := range n.subscriptions {
+		if sub.fastSync != nil && sub.fastSync.permanent(id) {
+			return true
+		}
+		if sub.spec.membersArePermanent() && sub.spec.usesTwoStepDelivery() {
+			if _, ok := sub.spec.FixedNodeIDs[id]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (n *Node) quicReceiveClass(key [32]byte) adnlquic.ReceiveClass {
+	id := fastsync.ValidatorID[PeerID](key)
+	n.subscriptionsMx.RLock()
+	trusted := n.trustedOverlayPeerLocked(id)
+	n.subscriptionsMx.RUnlock()
+	if trusted {
+		return adnlquic.ReceiveReserved
+	}
+	return adnlquic.ReceiveOrdinary
+}
+
+func (n *Node) peerQUICMTU(key [32]byte) int64 {
+	id := fastsync.ValidatorID[PeerID](key)
+	n.subscriptionsMx.RLock()
+	defer n.subscriptionsMx.RUnlock()
+	mtu := int64(2048)
+	for _, sub := range n.subscriptions {
+		if sub.fastSync != nil && sub.fastSync.permanent(id) {
+			mtu = max(mtu, maxOverlayPayloadSize+1024)
+		} else if sub.spec.membersArePermanent() && sub.spec.usesTwoStepDelivery() {
+			if _, ok := sub.spec.FixedNodeIDs[id]; ok {
+				mtu = max(mtu, sub.permanentQUICMTU)
+			}
+		}
+		if sub.plumtree != nil && !sub.chainBroadcastsPaused() &&
+			(sub.fastSync == nil || !sub.fastSync.declinesPlumtreeBroadcasts()) && sub.plumtree.engine.acceptsEagerMTU(id) {
+			return adnlquic.MaxPlumtreePayloadSize
+		}
+	}
+	return mtu
 }

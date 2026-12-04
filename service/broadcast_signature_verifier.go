@@ -250,11 +250,13 @@ func (s *SyncCoordinator) CheckBlockFinalitySignatures(ctx context.Context, req 
 	}
 
 	var signaturesCell *cell.Cell
-	if req.Block.Workchain == -1 {
+	if req.Signatures.Final() {
 		signaturesCell, err = req.Signatures.FinalitySignaturesCell(validators)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if req.Block.Workchain == -1 {
 		blockSignatures, parseErr := blockproof.ParseBlockSignatureSetCell(signaturesCell)
 		if parseErr != nil {
 			return nil, fmt.Errorf("parse serialized finality signatures: %w", parseErr)

@@ -43,15 +43,16 @@ func (c *shardBroadcastBlockCache) storeAt(downloaded DownloadedBlock, now time.
 
 	key := tnstore.BlockKey(downloaded.ID)
 	entry := &broadcastBlockCacheEntry{
-		key:          key,
-		block:        cloneBlockID(downloaded.ID),
-		kind:         downloaded.Kind,
-		blockBOC:     downloaded.BlockBOC,
-		proofBOC:     downloaded.ProofBOC,
-		isLink:       downloaded.IsLink,
-		sourcePeerID: downloaded.SourcePeerID,
-		bytes:        size,
-		hot:          downloadedHotCacheEntry(downloaded),
+		key:           key,
+		block:         cloneBlockID(downloaded.ID),
+		kind:          downloaded.Kind,
+		blockBOC:      downloaded.BlockBOC,
+		proofBOC:      downloaded.ProofBOC,
+		isLink:        downloaded.IsLink,
+		notarizedOnly: downloaded.NotarizedOnly,
+		sourcePeerID:  downloaded.SourcePeerID,
+		bytes:         size,
+		hot:           downloadedHotCacheEntry(downloaded),
 
 		signaturesVerifiedKey: append([]byte(nil), downloaded.SignaturesVerifiedKey...),
 	}

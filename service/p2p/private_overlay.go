@@ -269,7 +269,7 @@ func (r *PrivateOverlayRegistry) buildSpec(
 		FixedNodes:                      members,
 		FixedNodeIDs:                    memberIDs,
 		AuthorizedKeys:                  authorized,
-		UseQUIC:                         cfg.UseQUIC,
+		UseQUIC:                         true,
 		PrivateAllowLegacyBroadcasts:    cfg.AllowLegacyBroadcasts,
 		PrivateTwoStep:                  cfg.EnableTwoStep,
 		PrivateTwoStepIntermediateIDs:   twoStepIntermediateIDs,
@@ -369,7 +369,7 @@ func (o *PrivateOverlay) SendMessageRaw(
 	if err != nil {
 		return err
 	}
-	prefix := o.sub.quicEnvelope.state.Load().messagePrefix
+	prefix := o.sub.quicEnvelope.messagePrefix
 	if err = quicPeer.SendOutboundMessageParts(ctx, prefix, boxed); err != nil {
 		return fmt.Errorf("send private overlay QUIC message: %w", err)
 	}

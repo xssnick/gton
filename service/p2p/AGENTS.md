@@ -17,7 +17,7 @@ This file supplements the repository root `AGENTS.md` for changes under
 - `internal/peerroute` owns learned QUIC endpoints, retry state, background
   dial single-flight, and route-table eviction. Consumers must use its public
   methods; do not expose its mutexes or atomics through aliases.
-- `internal/fastsync` owns FastSync membership, certificate slot arbitration,
+- `internal/fastsync` owns FastSync roster and registry membership,
   descriptor admission, liveness, and random-peer state. These owners are
   synchronous and concrete: they have no Node, transport, callback, or
   goroutine lifecycle. Keep `ID` concrete on their hot methods; generic
@@ -69,8 +69,7 @@ lock exposure, protocol glue, or copied hot-path data:
   paths and uses public P2P protocol types. Extracting it now would replace
   direct calls with a callback bag or conversion glue.
 - FastSync overlay reconciliation atomically changes subscription membership
-  and receiver generations, while certificate import still uses peer-pool and
-  Node lifecycle. The synchronous core is independent; orchestration is not.
+  and receiver generations across the primary and dedicated ADNL identities. The synchronous core is independent; orchestration is not.
 - ADNL/RLDP/QUIC transport callbacks terminate directly in detached-query,
   subscription, peer-pool, route, and inbound-drain state. Moving transport
   would force P2P protocol types and lifecycle callbacks across the boundary.

@@ -322,8 +322,8 @@ func TestBlockBroadcastsProducerAppliesToSubscriptionCreatedLater(t *testing.T) 
 	}
 }
 
-func TestSerializeBlockCandidateBroadcastUsesModeTwoLZ4(t *testing.T) {
-	root := blockPublicationTestRoot()
+func TestSerializeBlockCandidateBroadcastUsesImprovedStructureV2(t *testing.T) {
+	root := testPeerBlockRoot(t, 0, 17)
 	blockBOC := serializeCompressedBlockRoot(root)
 	block := blockPublicationTestID(root, blockBOC)
 	publication := BlockCandidatePublication{
@@ -337,7 +337,7 @@ func TestSerializeBlockCandidateBroadcastUsesModeTwoLZ4(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize candidate broadcast: %v", err)
 	}
-	var message tonnodeapi.NewBlockCandidateBroadcastCompressed
+	var message tonnodeapi.NewBlockCandidateBroadcastCompressedV2
 	rest, err := tl.Parse(&message, payload, true)
 	if err != nil || len(rest) != 0 {
 		t.Fatalf("parse candidate broadcast: rest=%x err=%v", rest, err)
@@ -353,13 +353,15 @@ func TestSerializeBlockCandidateBroadcastUsesModeTwoLZ4(t *testing.T) {
 		t.Fatalf("collator signature = %+v, want empty", message.CollatorSignature)
 	}
 
-	decompressed, err := decompressLZ4Block(message.Compressed)
-	if err != nil {
-		t.Fatalf("decompress candidate broadcast: %v", err)
+	if len(message.Compressed) == 0 || message.Compressed[0] != byte(cell.CompressionImprovedStructureLZ4) {
+		t.Fatal("expected improved structure LZ4")
 	}
-	wantModeTwo := root.ToBOCWithOptions(cell.BOCSerializeOptions{WithCRC32C: true})
-	if !bytes.Equal(decompressed, wantModeTwo) {
-		t.Fatalf("candidate BOC mode differs: got %x, want %x", decompressed, wantModeTwo)
+	decoded, err := decodeBlockCandidateBroadcast(message)
+	if err != nil {
+		t.Fatalf("decode candidate broadcast: %v", err)
+	}
+	if !bytes.Equal(decoded.BlockBOC, blockBOC) {
+		t.Fatal("candidate block BOC differs after network round-trip")
 	}
 }
 
@@ -506,7 +508,7 @@ func TestBlockBroadcastsCandidateCustomPathIsDeduplicated(t *testing.T) {
 	node.BlockBroadcasts().publishCandidate(publication)
 	queue := blockPublicationTestLegacyFECQueue(t, sub, peer)
 	request, ok := queue.TryPop()
-	if !ok || request.kind != blockCandidateBroadcastCompressedKind {
+	if !ok || request.kind != blockCandidateBroadcastCompressedV2Kind {
 		t.Fatalf("custom candidate request = %+v, ok=%v", request, ok)
 	}
 	if delivery := sub.rebroadcastDelivery(request); delivery != DeliveryFEC {
@@ -555,7 +557,7 @@ func TestBlockBroadcastsLegacyFastSyncCandidateAndBlockShareDedupe(t *testing.T)
 			}
 			expectedKind := blockBroadcastCompressedV2Kind
 			if candidateFirst {
-				expectedKind = blockCandidateBroadcastCompressedKind
+				expectedKind = blockCandidateBroadcastCompressedV2Kind
 			}
 			if request.kind != expectedKind {
 				t.Fatalf("legacy FastSync publication kind = %q, want %q", request.kind, expectedKind)
@@ -610,7 +612,7 @@ func TestBlockBroadcastsCustomCandidateAndFullBlockShareDedupe(t *testing.T) {
 					break
 				}
 				switch request.kind {
-				case blockCandidateBroadcastCompressedKind, blockBroadcastCompressedV2Kind:
+				case blockCandidateBroadcastCompressedV2Kind, blockBroadcastCompressedV2Kind:
 					blockPublications++
 				case blockFinalityBroadcastKind:
 					finalityPublications++
@@ -649,7 +651,7 @@ func TestBlockBroadcastsPlumtreeCustomCandidateAndBlockStayDistinct(t *testing.T
 
 	queue := blockPublicationTestLegacyFECQueue(t, sub, peer)
 	first, ok := queue.TryPop()
-	if !ok || first.kind != blockCandidateBroadcastCompressedKind {
+	if !ok || first.kind != blockCandidateBroadcastCompressedV2Kind {
 		t.Fatalf("Plumtree custom candidate = %+v, ok=%v", first, ok)
 	}
 	second, ok := queue.TryPop()
@@ -703,9 +705,6 @@ func TestBlockPublicationFanoutDedupeIsLegacyAndRouteScoped(t *testing.T) {
 			legacyBlock := blockPublicationRouteFanoutKey(tt.route, "block", block, false)
 			if legacyCandidate != legacyBlock {
 				t.Fatalf("legacy candidate key %q differs from block key %q", legacyCandidate, legacyBlock)
-			}
-			if genericBlock := blockOverlayRouteFanoutKey(tt.route, "block", block); legacyBlock == genericBlock {
-				t.Fatalf("publication key %q lost the full block hashes", legacyBlock)
 			}
 
 			plumtreeCandidate := blockPublicationRouteFanoutKey(tt.route, "candidate", block, true)
@@ -852,7 +851,7 @@ func TestBlockBroadcastsCandidateSignerDoesNotInferRoutes(t *testing.T) {
 
 	queue := blockPublicationTestLegacyFECQueue(t, customSub, customPeer)
 	request, ok := queue.TryPop()
-	if !ok || request.kind != blockCandidateBroadcastCompressedKind {
+	if !ok || request.kind != blockCandidateBroadcastCompressedV2Kind {
 		t.Fatalf("explicit custom candidate request = %+v, ok=%v", request, ok)
 	}
 	if got := plumtreeFECStateCount(publicSub); got != 0 {
@@ -1079,10 +1078,11 @@ func TestBlockBroadcastsSkipsUnroutableFullBlockCompression(t *testing.T) {
 	publication.Block.Block = nil
 
 	node.BlockBroadcasts().publishAccepted(publication)
-	key := blockOverlayRouteFanoutKey(
+	key := blockPublicationRouteFanoutKey(
 		blockOverlayFanoutRouteCustom,
 		"block",
 		publication.Block.ID,
+		publication.Plumtree,
 	)
 	if !node.overlayFanoutDeduper.Mark(key, time.Now()) {
 		t.Fatal("unroutable full block was compressed and marked as published")

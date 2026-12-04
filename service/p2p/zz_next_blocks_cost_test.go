@@ -7,14 +7,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/pierrec/lz4/v4"
 	tnstore "github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
-
-func lz4BoundForBench(n int) int { return lz4.CompressBlockBound(n) }
-
-func compressForBench(in, out []byte) (int, error) { return lz4.CompressBlock(in, out, nil) }
 
 // benchRealBlock returns a real mainnet block BOC out of the collator's replay
 // fixture, so the BOC and LZ4 costs below are measured on a real cell shape
@@ -62,73 +57,42 @@ func BenchmarkServeNextBlockCompression(b *testing.B) {
 	proof := benchBlockProof(b, block)
 	full := &tnstore.ServedBlockFull{Proof: proof, Block: block}
 
-	compressed, err := compressNextBlockFull(full)
+	compressed, err := compressBlockFull(full)
 	if err != nil {
 		b.Fatal(err)
 	}
-	b.Logf("proof=%dB block=%dB wire=%dB", len(proof), len(block), len(compressed.Compressed))
+	b.Logf("proof=%dB block=%dB wire=%dB", len(proof), len(block), dataFullCompressedV2WireSize(compressed))
 
 	b.Run(fmt.Sprintf("raw%dKiB", (len(proof)+len(block))>>10), func(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(int64(len(proof) + len(block)))
 		for i := 0; i < b.N; i++ {
-			if _, err := compressNextBlockFull(full); err != nil {
+			if _, err := compressBlockFull(full); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
 }
 
-// BenchmarkServeNextBlockParts splits the same work into its three stages, so
-// the answer to "what would caching the compressed form save" is not a guess.
+// BenchmarkServeNextBlockParts measures the two stages of the V2 reply.
 func BenchmarkServeNextBlockParts(b *testing.B) {
 	blockBOC := benchRealBlock(b)
-	proofBOC := benchBlockProof(b, blockBOC)
-
-	blockRoot, err := cell.FromBOC(blockBOC)
+	roots, count, err := parseBlockForCompression(blockBOC)
 	if err != nil {
 		b.Fatal(err)
 	}
-	proofRoot, err := cell.FromBOC(proofBOC)
-	if err != nil {
-		b.Fatal(err)
-	}
-	combined, err := cell.ToBOCWithOptionsErr(
-		[]*cell.Cell{proofRoot, blockRoot},
-		cell.BOCSerializeOptions{WithCRC32C: true},
-	)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Logf("combined=%dB", len(combined))
-
 	b.Run("parse", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if _, err := cell.FromBOC(proofBOC); err != nil {
-				b.Fatal(err)
-			}
-			if _, err := cell.FromBOC(blockBOC); err != nil {
+		for b.Loop() {
+			if _, _, err := parseBlockForCompression(blockBOC); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
-	b.Run("serialize", func(b *testing.B) {
+	b.Run("compress_body", func(b *testing.B) {
 		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			if _, err := cell.ToBOCWithOptionsErr(
-				[]*cell.Cell{proofRoot, blockRoot},
-				cell.BOCSerializeOptions{WithCRC32C: true},
-			); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("lz4", func(b *testing.B) {
-		b.ReportAllocs()
-		out := make([]byte, lz4BoundForBench(len(combined)))
-		for i := 0; i < b.N; i++ {
-			if _, err := compressForBench(combined, out); err != nil {
+		for b.Loop() {
+			if _, err := cell.CompressBOCWithCellHint(roots, cell.CompressionImprovedStructureLZ4, nil, count); err != nil {
 				b.Fatal(err)
 			}
 		}

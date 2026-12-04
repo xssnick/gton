@@ -77,11 +77,19 @@ func (s *overlaySubscription) exchangeRandomPeersEphemeral(ctx context.Context, 
 	}
 	defer release()
 
-	adnlOverlay, _, releaseOverlay, err := s.node.pool.acquireOverlay(pooled, s.broadcastReceiver, false)
+	peer, err := s.newOverlayPeer(pooled, entry.announced, false)
 	if err != nil {
 		return
 	}
-	defer releaseOverlay()
+	defer peer.release()
+
+	if !entry.quicCompatible {
+		capabilities, err := peer.probeCapabilities(ctx, true)
+		if err != nil || !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, 3, 3) {
+			return
+		}
+		s.recordDirectoryCompatibility(entry.id, true)
+	}
 
 	advertised, err := s.randomPeerAdvertisement()
 	if err != nil {
@@ -92,7 +100,7 @@ func (s *overlaySubscription) exchangeRandomPeersEphemeral(ctx context.Context, 
 	defer cancel()
 
 	var res overlay.NodesList
-	if err = adnlOverlay.Query(queryCtx, overlay.GetRandomPeers{List: advertised}, &res); err != nil {
+	if err = peer.queryTransport.Query(queryCtx, overlayPeerExchangeMaxAnswer, overlay.GetRandomPeers{List: advertised}, &res); err != nil {
 		s.log.Debug().
 			Err(err).
 			Str("peer_id", entry.id.String()).

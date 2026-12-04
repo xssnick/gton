@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pierrec/lz4/v4"
 	"github.com/xssnick/gton/service/blockproof"
 	sharddomain "github.com/xssnick/gton/service/shard"
 	"github.com/xssnick/gton/service/storage"
@@ -29,9 +28,9 @@ const (
 	blockPublicationCertificateLifetime = time.Hour
 	blockPublicationCertificateRefresh  = 5 * time.Minute
 
-	blockBroadcastCompressedV2Kind        = "tonNode.blockBroadcastCompressedV2"
-	blockCandidateBroadcastCompressedKind = "tonNode.newBlockCandidateBroadcastCompressed"
-	trustedConsensusCandidateKind         = "consensus.blockSyncCandidate"
+	blockBroadcastCompressedV2Kind          = "tonNode.blockBroadcastCompressedV2"
+	blockCandidateBroadcastCompressedV2Kind = "tonNode.newBlockCandidateBroadcastCompressedV2"
+	trustedConsensusCandidateKind           = "consensus.blockSyncCandidate"
 )
 
 // BlockBroadcastMode selects the full-node overlay routes for one publication.
@@ -124,6 +123,7 @@ const (
 	blockPublicationAccepted blockPublicationKind = iota + 1
 	blockPublicationCandidate
 	blockCacheTrustedCandidate
+	blockPublicRelay
 )
 
 type blockPublicationRequest struct {
@@ -131,6 +131,7 @@ type blockPublicationRequest struct {
 	accepted         AcceptedBlockPublication
 	candidate        BlockCandidatePublication
 	trustedCandidate TrustedBlockCandidate
+	relay            publicBlockRelay
 }
 
 type blockPublicationCertificateKey struct {
@@ -153,9 +154,11 @@ type BlockBroadcasts struct {
 
 	producersMu sync.Mutex
 	producers   uint32
+	signers     map[*blockProducerLease]PeerID
 }
 
 type blockProducerLease struct {
+	signer     overlay.BroadcastSigner
 	broadcasts *BlockBroadcasts
 	once       sync.Once
 }
@@ -178,23 +181,45 @@ func newBlockBroadcasts(node *Node) *BlockBroadcasts {
 // shard assignment. The returned lease must be closed when the session stops;
 // overlapping sessions are reference-counted across rotations.
 func (b *BlockBroadcasts) RegisterPlumtreeProducer() io.Closer {
+	return b.registerProducer(nil)
+}
+
+// RegisterPlumtreeSigner associates an active validator signing key with
+// its producer lease. The public relay checks the current chain policy on
+// each publication, so validator-set rotation takes effect immediately.
+func (b *BlockBroadcasts) RegisterPlumtreeSigner(signer overlay.BroadcastSigner) io.Closer {
+	return b.registerProducer(signer)
+}
+
+func (b *BlockBroadcasts) registerProducer(signer overlay.BroadcastSigner) io.Closer {
+	lease := &blockProducerLease{broadcasts: b, signer: signer}
+	var issuer PeerID
+	if signer != nil {
+		issuer, _ = peerIDFromED25519PublicKey(signer.PublicKey())
+	}
 	b.producersMu.Lock()
 	b.producers++
+	if !issuer.IsZero() {
+		if b.signers == nil {
+			b.signers = make(map[*blockProducerLease]PeerID)
+		}
+		b.signers[lease] = issuer
+	}
 	b.producersMu.Unlock()
 	b.applyProducerRoles()
-
-	return &blockProducerLease{broadcasts: b}
+	return lease
 }
 
 func (l *blockProducerLease) Close() error {
 	l.once.Do(func() {
-		l.broadcasts.releasePlumtreeProducer()
+		l.broadcasts.releasePlumtreeProducer(l)
 	})
 	return nil
 }
 
-func (b *BlockBroadcasts) releasePlumtreeProducer() {
+func (b *BlockBroadcasts) releasePlumtreeProducer(lease *blockProducerLease) {
 	b.producersMu.Lock()
+	delete(b.signers, lease)
 	if b.producers > 0 {
 		b.producers--
 	}
@@ -214,10 +239,8 @@ func (b *BlockBroadcasts) applyProducerRole(sub *overlaySubscription) {
 	}
 
 	b.producersMu.Lock()
-	original := b.producers > 0
+	sub.plumtree.engine.SetOriginalSender(b.producers > 0)
 	b.producersMu.Unlock()
-
-	sub.plumtree.engine.SetOriginalSender(original)
 }
 
 // BlockBroadcasts returns the node-owned block publication capability.
@@ -234,10 +257,8 @@ func (b *BlockBroadcasts) TryPublishAccepted(publication AcceptedBlockPublicatio
 	})
 }
 
-// TryRelayCandidate transfers a locally generated candidate to the publication
-// worker without waiting. Received consensus candidates use TryCacheCandidate
-// instead and are not re-originated into full-node overlays. It returns false
-// when the bounded queue is full or closed.
+// TryRelayCandidate queues a certified candidate for publication on its requested
+// overlays. It returns false when the bounded queue is full or closed.
 func (b *BlockBroadcasts) TryRelayCandidate(publication BlockCandidatePublication) bool {
 	return b.queue.Push(blockPublicationRequest{
 		kind:      blockPublicationCandidate,
@@ -272,6 +293,8 @@ func blockPublicationRequestBytes(request blockPublicationRequest) int64 {
 		return size
 	case blockPublicationCandidate:
 		return overhead + int64(len(request.candidate.BlockBOC))
+	case blockPublicRelay:
+		return overhead + int64(len(request.relay.payload)) + int64(len(request.relay.candidate.BlockBOC))
 	case blockCacheTrustedCandidate:
 		return overhead + int64(len(request.trustedCandidate.blockBOC))
 	default:
@@ -291,6 +314,8 @@ func (b *BlockBroadcasts) run(ctx context.Context) {
 			b.publishAccepted(request.accepted)
 		case blockPublicationCandidate:
 			b.publishCandidate(request.candidate)
+		case blockPublicRelay:
+			b.runPublicRelay(request.relay)
 		case blockCacheTrustedCandidate:
 			b.cacheTrustedCandidate(request.trustedCandidate)
 		}
@@ -319,6 +344,10 @@ func (b *BlockBroadcasts) publishAccepted(publication AcceptedBlockPublication) 
 		customTargets = b.customTargets(block)
 	}
 	if publication.FinalityMode != 0 {
+		class := "finality"
+		if !publication.Signatures.Final() {
+			class = "notarization"
+		}
 		finalityPayload, finalityErr := tl.Serialize(BlockFinalityBroadcast{
 			ID:           block,
 			SignatureSet: signatureSet,
@@ -326,9 +355,16 @@ func (b *BlockBroadcasts) publishAccepted(publication AcceptedBlockPublication) 
 		if finalityErr != nil {
 			b.logDrop(block, "finality", fmt.Errorf("serialize finality broadcast: %w", finalityErr))
 		} else if b.node.overlayFanoutDeduper.Mark(
-			blockPublicationFanoutKey("finality", block),
+			blockPublicationFanoutKey(class, block),
 			time.Now(),
 		) {
+			if len(customTargets) != 0 && !b.node.overlayFanoutDeduper.Mark(
+				blockPublicationRouteFanoutKey(blockOverlayFanoutRouteCustom, class, block, true), time.Now(),
+			) {
+				// An incoming copy was already relayed to custom overlays. Other
+				// routes still need the finality this session produced.
+				publication.FinalityMode &^= BlockBroadcastModeCustom
+			}
 			b.publishFinality(
 				block,
 				finalityPayload,
@@ -445,7 +481,7 @@ func (b *BlockBroadcasts) publishCandidate(publication BlockCandidatePublication
 			now,
 		) {
 			for _, sub := range customTargets {
-				enqueueLocalBlockFEC(sub, blockCandidateBroadcastCompressedKind, payload)
+				enqueueLocalBlockFEC(sub, blockCandidateBroadcastCompressedV2Kind, payload)
 			}
 		}
 	}
@@ -469,7 +505,7 @@ func (b *BlockBroadcasts) publishCandidate(publication BlockCandidatePublication
 			),
 			now,
 		) {
-			b.originatePlumtreeFEC(public, blockCandidateBroadcastCompressedKind, payload, certificate)
+			b.originatePlumtreeFEC(public, blockCandidateBroadcastCompressedV2Kind, payload, certificate)
 		}
 	}
 
@@ -495,7 +531,7 @@ func (b *BlockBroadcasts) publishCandidate(publication BlockCandidatePublication
 			) {
 				return
 			}
-			enqueueLocalBlockFEC(fastSync, blockCandidateBroadcastCompressedKind, payload)
+			enqueueLocalBlockFEC(fastSync, blockCandidateBroadcastCompressedV2Kind, payload)
 			return
 		}
 
@@ -519,7 +555,7 @@ func (b *BlockBroadcasts) publishCandidate(publication BlockCandidatePublication
 		) {
 			return
 		}
-		b.originatePlumtreeFEC(fastSync, blockCandidateBroadcastCompressedKind, payload, certificate)
+		b.originatePlumtreeFEC(fastSync, blockCandidateBroadcastCompressedV2Kind, payload, certificate)
 	}
 }
 
@@ -538,7 +574,7 @@ func blockPublicationRouteFanoutKey(
 }
 
 func blockPublicationFanoutKey(class string, block ton.BlockIDExt) string {
-	return blockOverlayFanoutKey(class, block) + ":" +
+	return class + ":" + storage.FormatBlockRef(block) + ":" +
 		string(block.RootHash) + string(block.FileHash)
 }
 
@@ -710,30 +746,20 @@ func serializeBlockCandidateBroadcast(publication BlockCandidatePublication) ([]
 		return nil, errors.New("candidate block file hash does not match block ID")
 	}
 
-	roots, modeTwoBOC, err := cell.ReserializeBOC(
-		publication.BlockBOC,
-		cell.BOCSerializeOptions{WithCRC32C: true},
-	)
+	roots, count, err := parseBlockForCompression(publication.BlockBOC)
 	if err != nil {
-		return nil, fmt.Errorf("reserialize candidate block in mode 2: %w", err)
+		return nil, fmt.Errorf("parse candidate block: %w", err)
 	}
-	if len(roots) != 1 {
-		return nil, fmt.Errorf("candidate block BOC has %d roots, want 1", len(roots))
-	}
-	if !bytes.Equal(roots[0].Hash(), publication.Block.RootHash) {
+	rootHash := roots[0].HashKey()
+	if !bytes.Equal(rootHash[:], publication.Block.RootHash) {
 		return nil, errors.New("candidate block root hash does not match block ID")
 	}
 
-	compressed := make([]byte, lz4.CompressBlockBound(len(modeTwoBOC)))
-	compressedSize, err := lz4.CompressBlock(modeTwoBOC, compressed, nil)
+	compressed, err := cell.CompressBOCWithCellHint(roots, cell.CompressionImprovedStructureLZ4, nil, count)
 	if err != nil {
 		return nil, fmt.Errorf("compress candidate block: %w", err)
 	}
-	if compressedSize == 0 {
-		return nil, errors.New("compress candidate block: empty result")
-	}
-
-	payload, err := tl.Serialize(tonnodeapi.NewBlockCandidateBroadcastCompressed{
+	payload, err := tl.Serialize(tonnodeapi.NewBlockCandidateBroadcastCompressedV2{
 		ID:               publication.Block,
 		CatchainSeqno:    int32(publication.CatchainSeqno),
 		ValidatorSetHash: int32(publication.ValidatorSetHash),
@@ -741,7 +767,7 @@ func serializeBlockCandidateBroadcast(publication BlockCandidatePublication) ([]
 			Who: make([]byte, sha256.Size),
 		},
 		Flags:      0,
-		Compressed: compressed[:compressedSize],
+		Compressed: compressed,
 	}, true)
 	if err != nil {
 		return nil, fmt.Errorf("serialize candidate broadcast: %w", err)

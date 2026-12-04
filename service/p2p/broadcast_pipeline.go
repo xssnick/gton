@@ -42,6 +42,8 @@ type acceptedBroadcast struct {
 	rebroadcast         *rebroadcastRequest
 	skipAcceptedMetric  bool
 	processedDecodeKind string
+	relayCandidate      *BlockCandidatePublication
+	notarizedOnly       bool
 }
 
 type broadcastDisposition uint8
@@ -236,6 +238,12 @@ func (s *overlaySubscription) classifyBroadcastPayload(peer *overlayPeer, msg an
 	}
 
 	switch data := msg.(type) {
+	case PlumtreeStatsExchange:
+		if s.fastSync != nil && trusted && s.spec.Workchain == -1 && data.valid() {
+			s.node.chainNode().enqueuePlumtreeStatsDump(data, sourcePeerID)
+			return acceptedBroadcastResult(acceptedBroadcast{}), nil
+		}
+		return ignoredBroadcastResult(), nil
 	case tonnodeapi.BlockBroadcast:
 		return s.classifyFullBlockBroadcast(
 			"tonNode.blockBroadcast",
@@ -356,6 +364,10 @@ func (s *overlaySubscription) classifyBroadcastPayload(peer *overlayPeer, msg an
 			return ignoredBroadcastResult(), nil
 		}
 
+		if s.spec.servesPublicIngress() && s.node.chainNode().publicRebroadcast {
+			s.node.chainNode().relayPublicExternal(addrKey, data.Message.Data, payload, now)
+		}
+
 		rebroadcast, err := s.inboundRebroadcastPayload(kind, payload, peer, delivery)
 		if err != nil {
 			s.node.chainNode().externalMessageLimiter.Remove(addrKey, now)
@@ -374,21 +386,21 @@ func (s *overlaySubscription) classifyBroadcastPayload(peer *overlayPeer, msg an
 	case tonnodeapi.NewBlockCandidateBroadcast:
 		return s.classifyBlockCandidateBroadcast(
 			"tonNode.newBlockCandidateBroadcast",
-			data.ID,
+			BlockCandidatePublication{Block: data.ID, CatchainSeqno: uint32(data.CatchainSeqno), ValidatorSetHash: uint32(data.ValidatorSetHash)},
 			validBlockCandidateBroadcast(data.ID, data.Data),
 			peer, msg, payload, delivery, trusted, sourcePeerID,
 		)
 	case tonnodeapi.NewBlockCandidateBroadcastCompressed:
 		return s.classifyBlockCandidateBroadcast(
 			"tonNode.newBlockCandidateBroadcastCompressed",
-			data.ID,
+			BlockCandidatePublication{Block: data.ID, CatchainSeqno: uint32(data.CatchainSeqno), ValidatorSetHash: uint32(data.ValidatorSetHash)},
 			validCompressedBroadcast(data.ID, data.Compressed),
 			peer, msg, payload, delivery, trusted, sourcePeerID,
 		)
 	case tonnodeapi.NewBlockCandidateBroadcastCompressedV2:
 		return s.classifyBlockCandidateBroadcast(
 			"tonNode.newBlockCandidateBroadcastCompressedV2",
-			data.ID,
+			BlockCandidatePublication{Block: data.ID, CatchainSeqno: uint32(data.CatchainSeqno), ValidatorSetHash: uint32(data.ValidatorSetHash)},
 			validCompressedBroadcast(data.ID, data.Compressed),
 			peer, msg, payload, delivery, trusted, sourcePeerID,
 		)
@@ -487,9 +499,13 @@ func (s *overlaySubscription) acceptedHeldBlockBroadcast(fingerprint string, del
 	return result, nil
 }
 
+func (s *overlaySubscription) feedsPublicBlockRelay() bool {
+	return s.node.chainNode().publicRebroadcast && (s.fastSync != nil || s.spec.originatesLocalBroadcasts())
+}
+
 func (s *overlaySubscription) classifyBlockCandidateBroadcast(
 	kind string,
-	block ton.BlockIDExt,
+	candidate BlockCandidatePublication,
 	valid bool,
 	peer *overlayPeer,
 	msg any,
@@ -505,7 +521,8 @@ func (s *overlaySubscription) classifyBlockCandidateBroadcast(
 		s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "invalid_payload")
 		return ignoredBroadcastResult(), nil
 	}
-	if s.node.chainNode().alreadyAppliedBroadcast(block) {
+	applied := s.node.chainNode().alreadyAppliedBroadcast(candidate.Block)
+	if applied && !s.feedsPublicBlockRelay() && len(s.customBlockRelayTargets(candidate.Block)) == 0 {
 		s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "already_applied")
 		return ignoredBroadcastResult(), nil
 	}
@@ -514,7 +531,7 @@ func (s *overlaySubscription) classifyBlockCandidateBroadcast(
 	if err != nil {
 		return broadcastResult{}, err
 	}
-	return s.acceptedBlockCandidateBroadcast(fingerprint, delivery, trusted, kind, block, msg, payload, peer, sourcePeerID)
+	return s.acceptedBlockCandidateBroadcast(fingerprint, delivery, trusted, kind, candidate, applied, msg, payload, peer, sourcePeerID)
 }
 
 func (s *overlaySubscription) classifyBlockFinalityBroadcast(
@@ -534,7 +551,8 @@ func (s *overlaySubscription) classifyBlockFinalityBroadcast(
 		s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "invalid_payload")
 		return ignoredBroadcastResult(), nil
 	}
-	if s.node.chainNode().alreadyAppliedBroadcast(block) {
+	applied := s.node.chainNode().alreadyAppliedBroadcast(block)
+	if applied && !s.feedsPublicBlockRelay() && len(s.customBlockRelayTargets(block)) == 0 {
 		s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "already_applied")
 		return ignoredBroadcastResult(), nil
 	}
@@ -588,10 +606,20 @@ func (s *overlaySubscription) classifyBlockFinalityBroadcast(
 		return broadcastResult{}, err
 	}
 
+	accepted := s.acceptedBlockBroadcast(fingerprint, delivery, trusted, kind, block, sourcePeerID)
+	accepted.deduped = true
+	accepted.rebroadcast = rebroadcast
+	accepted.notarizedOnly = !signatures.Final()
+	if applied {
+		accepted.event = nil
+		return acceptedBroadcastResult(accepted), nil
+	}
+
 	payloadLen := rebroadcast.payloadLen()
 	assembleStarted := s.node.chainNode().startBroadcastPipelineStage()
 	assembled, assembleErr := s.node.chainNode().rememberBlockFinality(checkedBlockFinality{
 		block:                 block,
+		notarizedOnly:         !signatures.Final(),
 		signaturesCell:        signatureCheck.SignaturesCell,
 		signaturesVerifiedKey: signatureCheck.SignaturesVerifiedKey,
 		sourcePeerID:          sourcePeerID,
@@ -605,9 +633,21 @@ func (s *overlaySubscription) classifyBlockFinalityBroadcast(
 	}
 	s.node.chainNode().observeBroadcastPipelineStageSince(assembleStarted, broadcastPipelineStageFinalityAssemble, kind, delivery, assembleResult)
 
-	accepted := s.acceptedBlockBroadcast(fingerprint, delivery, trusted, kind, block, sourcePeerID)
-	accepted.deduped = true
-	accepted.rebroadcast = rebroadcast
+	if !isMasterchainBlock(block) && signatures.Final() {
+		accepted.event.ShardFinalSignatures = signatureCheck.SignaturesCell
+		accepted.event.ShardCatchainSeqno = signatures.CatchainSeqno()
+		if len(assembled) == 0 {
+			// A notarized copy may already have crossed ingress. Upgrade that
+			// exact body and notify signed-block subscribers on this delivery.
+			cached, cacheErr := s.node.chainNode().shardBroadcastCache.Block(block)
+			if cacheErr == nil && cached.NotarizedOnly && cached.ID.Equals(&block) {
+				cached.NotarizedOnly = false
+				cached.SourcePeerID = sourcePeerID
+				cached.SignaturesVerifiedKey = signatureCheck.SignaturesVerifiedKey
+				accepted.event.Downloaded = cached
+			}
+		}
+	}
 	if len(assembled) > 0 {
 		accepted.event.Downloaded = &assembled[0]
 	}
@@ -1006,6 +1046,7 @@ func (s *overlaySubscription) acceptedFullBlockBroadcast(fingerprint string, del
 	// the proven content so the apply path can skip an equal proof-signature
 	// re-check.
 	if sigSet != nil {
+		downloaded.NotarizedOnly = !sigSet.Final()
 		downloaded.SignaturesVerifiedKey = sigSet.ContentKey(block)
 	}
 	accepted.event.Downloaded = downloaded
@@ -1044,19 +1085,23 @@ func (n *Node) forgetBroadcastFingerprintIfRetryable(fingerprint string, err err
 	n.deduper.Forget(fingerprint)
 }
 
-func (s *overlaySubscription) acceptedBlockCandidateBroadcast(fingerprint string, delivery Delivery, trusted bool, kind string, block ton.BlockIDExt, msg any, payload *broadcastPayload, peer *overlayPeer, sourcePeerID PeerID) (broadcastResult, error) {
+func (s *overlaySubscription) acceptedBlockCandidateBroadcast(fingerprint string, delivery Delivery, trusted bool, kind string, candidate BlockCandidatePublication, applied bool, msg any, payload *broadcastPayload, peer *overlayPeer, sourcePeerID PeerID) (broadcastResult, error) {
 	if !s.node.chainNode().deduper.Mark(fingerprint, time.Now()) {
 		s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "seen")
 		return ignoredBroadcastResult(), nil
 	}
 
+	block := candidate.Block
 	downloaded, _, cacheErr := s.node.chainNode().decodedBroadcasts.get(kind, block)
-	if errors.Is(cacheErr, errDecodedBroadcastProcessed) {
+	processed := errors.Is(cacheErr, errDecodedBroadcastProcessed)
+	relaySource := s.feedsPublicBlockRelay() || len(s.customBlockRelayTargets(block)) != 0
+	if processed && !relaySource {
 		s.node.chainNode().noteBroadcast("decode_reused", s.spec.Name, kind, delivery)
 		return s.acceptedProcessedBlockBroadcast(fingerprint, delivery, kind, payload, peer)
 	}
-	cached := cacheErr == nil
-	if cached {
+	// An overlay relay originates new authenticated traffic. Decode the bytes of
+	// this delivery even if a different overlay already supplied the block ID.
+	if cacheErr == nil && !relaySource {
 		s.node.chainNode().noteBroadcast("decode_reused", s.spec.Name, kind, delivery)
 	} else {
 		decodeStarted := s.node.chainNode().startBroadcastPipelineStage()
@@ -1076,7 +1121,9 @@ func (s *overlaySubscription) acceptedBlockCandidateBroadcast(fingerprint string
 			s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "decode_failed")
 			return ignoredBroadcastResult(), nil
 		}
-		s.node.chainNode().decodedBroadcasts.put(kind, block, downloaded, nil)
+		if !processed && !applied {
+			s.node.chainNode().decodedBroadcasts.put(kind, block, downloaded, nil)
+		}
 	}
 
 	rebroadcast, err := s.inboundRebroadcastPayload(kind, payload, peer, delivery)
@@ -1085,6 +1132,17 @@ func (s *overlaySubscription) acceptedBlockCandidateBroadcast(fingerprint string
 		return broadcastResult{}, err
 	}
 
+	accepted := acceptedBroadcast{
+		fingerprint: fingerprint, deduped: true, delivery: delivery,
+		block: block.Copy(), rebroadcast: rebroadcast,
+	}
+	if relaySource {
+		candidate.BlockBOC = downloaded.BlockBOC
+		accepted.relayCandidate = &candidate
+	}
+	if processed || applied {
+		return acceptedBroadcastResult(accepted), nil
+	}
 	downloaded.SourcePeerID = sourcePeerID
 	assembleStarted := s.node.chainNode().startBroadcastPipelineStage()
 	assembled, assembleErr := s.node.chainNode().rememberBlockFinalityCandidate(downloaded)
@@ -1101,14 +1159,7 @@ func (s *overlaySubscription) acceptedBlockCandidateBroadcast(fingerprint string
 		s.node.chainNode().observeBlockReceived(s.node.chainNode().runCtx, downloaded, false)
 	}
 
-	accepted := acceptedBroadcast{
-		fingerprint:         fingerprint,
-		deduped:             true,
-		delivery:            delivery,
-		block:               block.Copy(),
-		rebroadcast:         rebroadcast,
-		processedDecodeKind: kind,
-	}
+	accepted.processedDecodeKind = kind
 	accepted.extraEvents = s.blockFinalityBroadcastEvents(delivery, trusted, assembled)
 
 	return acceptedBroadcastResult(accepted), nil
@@ -1149,12 +1200,7 @@ func (n *Node) acceptBroadcast(accepted acceptedBroadcast) {
 		}
 	}
 
-	if err := n.enqueueBlockOverlayFanout(accepted); err != nil {
-		n.log.Warn().
-			Err(err).
-			Str("block", storage.FormatBlockRef(*accepted.block)).
-			Msg("dropping block overlay fanout with invalid shard")
-	}
+	n.enqueueBlockOverlayFanout(accepted)
 	// A rejected application event remains retryable through another delivery, so
 	// only a successfully queued event may release the reusable decoded payload.
 	// An event-free accept (the candidate path, which carries only extraEvents)
@@ -1179,8 +1225,10 @@ func (n *Node) acceptBroadcastEvent(event BroadcastEvent, skipAcceptedMetric boo
 			cacheResult = broadcastPipelineResultSuccess
 		}
 		n.observeBroadcastPipelineStageSince(cacheStarted, broadcastPipelineStageHotCacheNotify, event.Kind, event.Delivery, cacheResult)
-		n.publishNonfinalDownloadedBlock(event.Downloaded, storage.LiveBlockNonfinalSigned)
-		n.observeBroadcastBlockReceived(n.runCtx, event.Downloaded, true)
+		if !event.Downloaded.NotarizedOnly {
+			n.publishNonfinalDownloadedBlock(event.Downloaded, storage.LiveBlockNonfinalSigned)
+		}
+		n.observeBroadcastBlockReceived(n.runCtx, event.Downloaded, !event.Downloaded.NotarizedOnly)
 	}
 	if !n.eventQueue.Push(event) {
 		return false
@@ -1202,243 +1250,74 @@ func (n *Node) acceptBroadcastEvent(event BroadcastEvent, skipAcceptedMetric boo
 	return true
 }
 
-func (n *Node) enqueueBlockOverlayFanout(accepted acceptedBroadcast) error {
-	if accepted.rebroadcast == nil || accepted.block == nil {
-		return nil
+func (s *overlaySubscription) customBlockRelayTargets(block ton.BlockIDExt) []*overlaySubscription {
+	// A protected overlay supplies custom overlays. A custom overlay can
+	// supply others only when this node receives as a non-sender there.
+	if s.fastSync == nil {
+		if !s.spec.originatesLocalBroadcasts() {
+			return nil
+		}
+		if _, sender := s.spec.BlockSenders[s.node.localID]; sender {
+			return nil
+		}
 	}
+	return s.node.chainNode().BlockBroadcasts().customTargets(block)
+}
 
+func (n *Node) enqueueBlockOverlayFanout(accepted acceptedBroadcast) {
+	if accepted.rebroadcast == nil || accepted.block == nil {
+		return
+	}
 	class, ok := blockOverlayFanoutClass(accepted.rebroadcast.kind)
 	if !ok {
-		return nil
+		return
 	}
 
-	customTargets := n.customOverlayFanoutTargets(accepted)
-	fastSyncTarget, err := n.fastSyncFanoutTarget(accepted)
-	if err != nil {
-		return err
+	if n.publicRebroadcast {
+		n.queuePublicBlockRelay(accepted, class)
 	}
-	if len(customTargets) == 0 && fastSyncTarget == nil {
-		return nil
+
+	block := *accepted.block
+	targets := accepted.rebroadcast.subscription.customBlockRelayTargets(block)
+	if len(targets) == 0 {
+		return
 	}
 
 	source := *accepted.rebroadcast
-	if err := source.materializePayload(); err != nil {
-		n.log.Debug().
-			Err(err).
-			Str("kind", source.kind).
-			Msg("dropping overlay fanout because payload cannot be serialized")
-		return nil
-	}
-	if len(source.payload) == 0 {
-		return nil
-	}
-
 	now := time.Now()
-	if class == "finality" {
-		if n.overlayFanoutDeduper.Seen(blockPublicationFanoutKey(class, *accepted.block), now) ||
-			!n.overlayFanoutDeduper.Mark(blockOverlayFanoutKey(class, *accepted.block), now) {
-			return nil
-		}
-
-		n.enqueueCustomOverlayFanout(customTargets, source)
-		if fastSyncTarget != nil {
-			n.sendFastSyncFanout(
-				fastSyncTarget,
-				source.kind,
-				source.payload,
-				*accepted.block,
-			)
-		}
-		return nil
-	}
-
-	if len(customTargets) > 0 && n.markBlockOverlayRouteFanout(blockOverlayFanoutRouteCustom, class, *accepted.block, now) {
-		n.enqueueCustomOverlayFanout(customTargets, source)
-	}
-	if fastSyncTarget != nil && n.markBlockOverlayRouteFanout(blockOverlayFanoutRouteFastSync, class, *accepted.block, now) {
-		n.sendFastSyncFanout(
-			fastSyncTarget,
-			source.kind,
-			source.payload,
-			*accepted.block,
-		)
-	}
-	return nil
-}
-
-// markBlockOverlayRouteFanout claims the chain-position fanout key of an
-// accepted broadcast unless this node already published the same block on the
-// route itself: the reference node keeps one sent cache by full block id for its
-// own sends and the relay (custom_overlays_sent_broadcasts_). Whether that
-// publication ran under Plumtree decides if a candidate took the block key, and
-// the receive path cannot tell, so both publication spellings are checked.
-func (n *Node) markBlockOverlayRouteFanout(route string, class string, block ton.BlockIDExt, now time.Time) bool {
-	if n.overlayFanoutDeduper.Seen(blockPublicationRouteFanoutKey(route, class, block, false), now) ||
-		n.overlayFanoutDeduper.Seen(blockPublicationRouteFanoutKey(route, class, block, true), now) {
-		return false
-	}
-	return n.overlayFanoutDeduper.Mark(blockOverlayRouteFanoutKey(route, class, block), now)
-}
-
-func (n *Node) enqueueCustomOverlayFanout(
-	targets []*overlaySubscription,
-	source rebroadcastRequest,
-) {
-	for _, sub := range targets {
-		req := rebroadcastRequest{
-			subscription: sub,
-			kind:         source.kind,
-			payload:      source.payload,
-			local:        true,
-		}
-		sub.enqueueRebroadcast(req)
-	}
-}
-
-func (n *Node) customOverlayFanoutTargets(accepted acceptedBroadcast) []*overlaySubscription {
-	targets := make([]*overlaySubscription, 0)
-	for _, sub := range n.subscriptionsSnapshot() {
-		if sub == nil || sub == accepted.rebroadcast.subscription {
-			continue
-		}
-		if !sub.spec.originatesLocalBroadcasts() || !sub.isActive() {
-			continue
-		}
-		if _, ok := sub.spec.BlockSenders[n.localID]; !ok {
-			continue
-		}
-		if !sub.spec.sendsShard(accepted.block.Workchain, accepted.block.Shard) {
-			continue
-		}
-		targets = append(targets, sub)
-	}
-	return targets
-}
-
-// fastSyncFanoutTarget picks the FastSync overlay to re-originate an accepted
-// broadcast into. This is deliberately NOT what the reference node does: its
-// receive path relays into custom overlays only, and its FastSync sends come
-// exclusively from blocks the node produced itself. We have no block-origination
-// API yet, so the only way this node can feed a FastSync overlay is to forward
-// what it accepted elsewhere — a public-to-FastSync gateway. Revisit when a
-// send API exists: with one, a validator should originate its own blocks here
-// instead of re-emitting observed ones, which the FastSync relay already carries.
-func (n *Node) fastSyncFanoutTarget(
-	accepted acceptedBroadcast,
-) (*overlaySubscription, error) {
-	var sub *overlaySubscription
-	var err error
-	if accepted.rebroadcast.kind == "tonNode.newShardBlockBroadcast" {
-		sub, err = n.fastSyncSubscriptionForBlock(ton.BlockIDExt{
-			Workchain: -1,
-			Shard:     topShard,
-		})
-	} else {
-		sub, err = n.fastSyncSubscriptionForBlock(*accepted.block)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if sub == nil ||
-		sub == accepted.rebroadcast.subscription ||
-		!sub.isActive() ||
-		!sub.fastSync.spec.localValidator {
-		return nil, nil
-	}
-	return sub, nil
-}
-
-func (n *Node) sendFastSyncFanout(
-	sub *overlaySubscription,
-	kind string,
-	payload []byte,
-	block ton.BlockIDExt,
-) {
-	switch kind {
-	case "tonNode.newBlockCandidateBroadcast",
-		"tonNode.newBlockCandidateBroadcastCompressed",
-		"tonNode.newBlockCandidateBroadcastCompressedV2":
-		if sub.fastSync.spec.plumtreeEnabled {
-			n.originateFastSyncPlumtreeFEC(sub, kind, payload)
+	switch class {
+	case "candidate":
+		if accepted.relayCandidate == nil ||
+			n.overlayFanoutDeduper.Seen(blockPublicationRouteFanoutKey(blockOverlayFanoutRouteCustom, class, block, false), now) ||
+			n.overlayFanoutDeduper.Seen(blockPublicationRouteFanoutKey(blockOverlayFanoutRouteCustom, class, block, true), now) {
 			return
 		}
-	case blockFinalityBroadcastKind:
-		if !sub.fastSync.spec.plumtreeEnabled {
-			return
-		}
-
-		broadcastID, err := finalityPlumtreeBroadcastID(block)
+		var err error
+		source.payload, err = serializeBlockCandidateBroadcast(*accepted.relayCandidate)
 		if err != nil {
-			sub.log.Debug().
-				Err(err).
-				Str("kind", kind).
-				Msg("dropping FastSync finality fanout")
+			n.log.Debug().Err(err).Msg("failed to serialize candidate for custom overlays")
 			return
 		}
-		n.originateFastSyncPlumtreeSimple(
-			sub,
-			kind,
-			broadcastID,
-			payload,
-		)
-		return
+		source.kind = blockCandidateBroadcastCompressedV2Kind
+		if !n.overlayFanoutDeduper.Mark(blockPublicationRouteFanoutKey(blockOverlayFanoutRouteCustom, class, block, true), now) {
+			return
+		}
+	case "finality":
+		dedupeClass := class
+		if accepted.notarizedOnly {
+			dedupeClass = "notarization"
+		}
+		if err := source.materializePayload(); err != nil {
+			n.log.Debug().Err(err).Msg("failed to serialize finality for custom overlays")
+			return
+		}
+		if !n.overlayFanoutDeduper.Mark(blockPublicationRouteFanoutKey(blockOverlayFanoutRouteCustom, dedupeClass, block, true), now) {
+			return
+		}
 	}
 
-	sub.enqueueRebroadcast(rebroadcastRequest{
-		subscription: sub,
-		kind:         kind,
-		payload:      payload,
-		local:        true,
-	})
-}
-
-func (n *Node) originateFastSyncPlumtreeFEC(
-	sub *overlaySubscription,
-	kind string,
-	payload []byte,
-) {
-	if !n.canAcceptBroadcast(kind, true) {
-		n.noteBroadcastDrop(
-			sub.spec.Name,
-			kind,
-			"broadcast_admission_closed",
-		)
-		return
-	}
-	if err := sub.plumtree.OriginateFEC(
-		overlay.BroadcastFlagAnySender,
-		payload,
-	); err != nil {
-		sub.log.Debug().
-			Err(err).
-			Str("kind", kind).
-			Msg("failed to originate FastSync Plumtree FEC broadcast")
-	}
-}
-
-func (n *Node) originateFastSyncPlumtreeSimple(
-	sub *overlaySubscription,
-	kind string,
-	broadcastID [sha256.Size]byte,
-	payload []byte,
-) {
-	if !n.canAcceptBroadcast(kind, true) {
-		n.noteBroadcastDrop(
-			sub.spec.Name,
-			kind,
-			"broadcast_admission_closed",
-		)
-		return
-	}
-	if err := sub.plumtree.OriginateSimple(
-		overlay.BroadcastFlagAnySender,
-		broadcastID,
-		payload,
-	); err != nil {
-		sub.log.Debug().
-			Err(err).
-			Str("kind", kind).
-			Msg("failed to originate FastSync Plumtree broadcast")
+	for _, sub := range targets {
+		enqueueLocalBlockFEC(sub, source.kind, source.payload)
 	}
 }
 
@@ -1457,25 +1336,15 @@ func finalityPlumtreeBroadcastID(
 
 func blockOverlayFanoutClass(kind string) (string, bool) {
 	switch kind {
-	case "tonNode.blockBroadcast",
-		"tonNode.blockBroadcastCompressed",
-		"tonNode.blockBroadcastCompressedV2":
-		return "block", true
 	case "tonNode.newBlockCandidateBroadcast",
 		"tonNode.newBlockCandidateBroadcastCompressed",
 		"tonNode.newBlockCandidateBroadcastCompressedV2":
 		return "candidate", true
 	case blockFinalityBroadcastKind:
 		return "finality", true
-	case "tonNode.newShardBlockBroadcast":
-		return "shard-desc", true
 	default:
 		return "", false
 	}
-}
-
-func blockOverlayFanoutKey(class string, block ton.BlockIDExt) string {
-	return class + ":" + storage.FormatBlockRef(block)
 }
 
 const (
@@ -1484,17 +1353,9 @@ const (
 	blockOverlayFanoutRouteFastSync = "fast-sync"
 )
 
-func blockOverlayRouteFanoutKey(
-	route string,
-	class string,
-	block ton.BlockIDExt,
-) string {
-	return blockOverlayFanoutKey(route+":"+class, block)
-}
-
 func fastSyncBroadcastSupported(msg any) bool {
 	switch msg.(type) {
-	case tonnodeapi.BlockBroadcast,
+	case PlumtreeStatsExchange, tonnodeapi.BlockBroadcast,
 		tonnodeapi.BlockBroadcastCompressed,
 		tonnodeapi.BlockBroadcastCompressedV2,
 		tonnodeapi.NewShardBlockBroadcast,
@@ -1512,6 +1373,8 @@ func fastSyncBroadcastSupported(msg any) bool {
 
 func broadcastKindLabel(msg any) string {
 	switch msg.(type) {
+	case PlumtreeStatsExchange:
+		return plumtreeStatsExchangeKind
 	case tonnodeapi.BlockBroadcast:
 		return "tonNode.blockBroadcast"
 	case tonnodeapi.BlockBroadcastCompressed:
@@ -1579,7 +1442,7 @@ func validCompressedBroadcast(block ton.BlockIDExt, data []byte) bool {
 }
 
 func validBlockCandidateBroadcast(block ton.BlockIDExt, data []byte) bool {
-	if !storage.BlockIDHashesKnown(block) || len(data) == 0 || len(data) > maxOverlayPayloadSize {
+	if !storage.BlockIDHashesKnown(block) || len(data) == 0 || len(data) > maxBroadcastBlockBytes {
 		return false
 	}
 	return bytes.Equal(hashSimpleBroadcastPayload(data), block.FileHash)

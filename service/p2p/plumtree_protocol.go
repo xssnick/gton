@@ -171,7 +171,7 @@ type PlumtreeStatsRecord struct {
 }
 
 type PlumtreeStatsPush struct {
-	Record PlumtreeStatsRecord `tl:"struct boxed"`
+	Record PlumtreeStatsRecord `tl:"struct"`
 }
 
 type PlumtreeFECID struct {
