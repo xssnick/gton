@@ -166,7 +166,11 @@ func selectPeerCacheEntries(candidates []peerCacheEntry) []peerCacheEntry {
 	perIP := map[string]int{}
 	perSubnet := map[string]int{}
 	admit := func(entry peerCacheEntry) bool {
-		ip, subnet := peerCacheSubnet(entry.addr)
+		addr := entry.addr
+		if addr == "" {
+			addr = entry.quicAddr
+		}
+		ip, subnet := peerCacheSubnet(addr)
 		if perIP[ip] >= peerCacheMaxPerIP || perSubnet[subnet] >= peerCacheMaxPerSubnet {
 			return false
 		}
@@ -217,7 +221,7 @@ func selectPeerCacheEntries(candidates []peerCacheEntry) []peerCacheEntry {
 }
 
 func peerCacheEntryUsable(entry peerCacheEntry, now time.Time) bool {
-	if len(entry.pub) != ed25519.PublicKeySize || entry.addr == "" {
+	if len(entry.pub) != ed25519.PublicKeySize || (entry.addr == "" && entry.quicAddr == "") {
 		return false
 	}
 	age := now.Sub(time.Unix(int64(entry.lastSeen), 0))
@@ -239,20 +243,25 @@ func (s *overlaySubscription) savePeerCacheSnapshot() {
 	current := make([]peerCacheEntry, 0, len(s.peers))
 	seen := make(map[PeerID]struct{}, len(s.peers))
 	for id, peer := range s.peers {
-		if !peer.outboundOK.Load() || len(peer.pub) != ed25519.PublicKeySize || peer.addr == "" {
+		if !peer.outboundOK.Load() || len(peer.pub) != ed25519.PublicKeySize {
 			continue
 		}
-		if !peer.isAliveKnownOverlayPeer(now) || !peer.hasOpenConnection() {
+		if !s.isAliveKnownOverlayPeer(peer, now) {
+			continue
+		}
+		var quicAddr string
+		if peer.route != nil && !peer.route.QUICAddressStale() {
+			quicAddr = peer.route.QUICAddress()
+		}
+		if peer.adnlAddr == "" && quicAddr == "" {
 			continue
 		}
 		entry := peerCacheEntry{
 			pub:      append(ed25519.PublicKey(nil), peer.pub...),
-			addr:     peer.addr,
+			addr:     peer.adnlAddr,
+			quicAddr: quicAddr,
 			lastSeen: lastSeen,
 			srcScore: decayedPeerCacheScore(peer.srcScore.Load(), 0),
-		}
-		if peer.route != nil {
-			entry.quicAddr = peer.route.QUICAddress()
 		}
 		current = append(current, entry)
 		seen[id] = struct{}{}

@@ -403,6 +403,18 @@ func TestPriorityWriteLowersLatchOnSuccessAndFailure(t *testing.T) {
 	}
 }
 
+// Signals when the relay enters the select waiting for the candidate.
+type relayWaitContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *relayWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 // The candidate write never consults the latch: with another candidate still
 // in flight to the peer it goes out at once while a relay write to the same
 // peer keeps waiting, and relay writes never raise the latch themselves.
@@ -428,9 +440,15 @@ func TestPriorityWriteIsNotDelayedByLatchOrRelays(t *testing.T) {
 	// Another candidate to the same peer is still being written.
 	fx.peer.prioritySend.raise()
 	relayDone := make(chan error, 1)
+	relayCtx := &relayWaitContext{Context: ctx, waiting: make(chan struct{})}
 	go func() {
-		relayDone <- relay.SendPreparedCustomMessage(ctx, relayBody)
+		relayDone <- relay.SendPreparedCustomMessage(relayCtx, relayBody)
 	}()
+	select {
+	case <-relayCtx.waiting:
+	case <-ctx.Done():
+		t.Fatal("relay did not enter the priority wait")
+	}
 
 	started := time.Now()
 	if err := priority.SendPreparedCustomMessage(ctx, candidateBody); err != nil {

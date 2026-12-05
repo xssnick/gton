@@ -316,7 +316,7 @@ func (p *archivePeerPool) bootstrapLivePeers() {
 	}
 
 	for _, peer := range p.sub.peersSnapshot() {
-		if peer.id.IsZero() || !peer.hasOpenConnection() || len(peer.pub) != ed25519.PublicKeySize {
+		if peer.id.IsZero() || p.sub.queryConnectionClosed(peer, nil) || len(peer.pub) != ed25519.PublicKeySize {
 			continue
 		}
 		p.offerArchiveLivePeer(peer)
@@ -381,7 +381,7 @@ func (p *archivePeerPool) candidates(shard archive.ShardID) []*overlayPeer {
 	state := p.shards[stateKey]
 	peers := make([]*overlayPeer, 0, len(p.peers))
 	for peerID, entry := range p.peers {
-		if !archivePeerUsable(entry, now) {
+		if !p.archivePeerUsable(entry, now) {
 			continue
 		}
 		if p.sub.fastSync != nil {
@@ -473,7 +473,7 @@ func (p *archivePeerPool) selectedPeerCanStayFirst(shard archive.ShardID, peer *
 	selected := archivePeerPerformanceFromState(state, peerID)
 	selectedRate := selected.bytesPerSecond()
 	for candidateID, candidateEntry := range p.peers {
-		if candidateID == peerID || !archivePeerUsable(candidateEntry, time.Now()) {
+		if candidateID == peerID || !p.archivePeerUsable(candidateEntry, time.Now()) {
 			continue
 		}
 		if archivePeerCoolingDownLocked(state, candidateID, time.Now()) {
@@ -535,10 +535,10 @@ func (p *archivePeerPool) peerIfAvailable(shard archive.ShardID, peerID PeerID, 
 		return nil, "missing"
 	}
 	peer := entry.peer
-	if !peer.hasOpenConnection() {
+	if p.sub.queryConnectionClosed(peer, nil) {
 		return peer, "closed"
 	}
-	if !peer.isAliveKnownOverlayPeer(now) && entry.archiveDownloads == 0 {
+	if !p.sub.isAliveKnownOverlayPeer(peer, now) && entry.archiveDownloads == 0 {
 		return peer, "not_alive"
 	}
 	if p.transportBlockedLocked(peerID, now) {
@@ -616,7 +616,7 @@ func (p *archivePeerPool) acquire(peer *overlayPeer) (func(), bool) {
 
 	p.mx.Lock()
 	entry := p.peers[peerID]
-	if p.closed || entry == nil || entry.peer != peer || !peer.hasOpenConnection() {
+	if p.closed || entry == nil || entry.peer != peer || p.sub.queryConnectionClosed(peer, nil) {
 		p.mx.Unlock()
 		return nil, false
 	}
@@ -1292,7 +1292,7 @@ func (p *archivePeerPool) provenUsableSizeLocked(now time.Time) int {
 
 	count := 0
 	for peerID, entry := range p.peers {
-		if !archivePeerUsable(entry, now) {
+		if !p.archivePeerUsable(entry, now) {
 			continue
 		}
 		if p.peerHasArchiveBytesLocked(peerID) {
@@ -1331,7 +1331,7 @@ func (p *archivePeerPool) pruneClosedPeers() {
 		if entry.leases > 0 {
 			continue
 		}
-		if entry.peer != nil && entry.peer.hasOpenConnection() {
+		if entry.peer != nil && !p.sub.queryConnectionClosed(entry.peer, nil) {
 			continue
 		}
 
@@ -1355,7 +1355,7 @@ func (p *archivePeerPool) pruneUnprovenDeadArchiveOnlyPeers(now time.Time) {
 
 	var archiveOnly []*overlayPeer
 	for peerID, entry := range p.peers {
-		if !archivePeerUnprovenDeadArchiveOnly(entry, now) {
+		if !p.archivePeerUnprovenDeadArchiveOnly(entry, now) {
 			continue
 		}
 		if peer, _ := p.removePeerLocked(peerID); peer != nil {
@@ -1641,7 +1641,7 @@ func (p *archivePeerPool) probeSnapshots(limit int) []archivePeerProbe {
 func (p *archivePeerPool) demandPositiveRosterPeersLocked(demand *archivePeerDemand, now time.Time) int {
 	positive := 0
 	for peerID, state := range demand.peers {
-		if state.evidence < archivePeerDemandAvailable || !archivePeerUsable(p.peers[peerID], now) {
+		if state.evidence < archivePeerDemandAvailable || !p.archivePeerUsable(p.peers[peerID], now) {
 			continue
 		}
 		positive++
@@ -1863,22 +1863,22 @@ func archiveShardPeerStateEmpty(state *archiveShardPeerState) bool {
 	return state == nil || len(state.peers) == 0
 }
 
-func archivePeerUsable(entry *archivePeer, now time.Time) bool {
-	if entry == nil || entry.peer == nil || !entry.peer.hasOpenConnection() {
+func (p *archivePeerPool) archivePeerUsable(entry *archivePeer, now time.Time) bool {
+	if entry == nil || entry.peer == nil || p.sub.queryConnectionClosed(entry.peer, nil) {
 		return false
 	}
 	if entry.archiveDownloads > 0 {
 		return true
 	}
-	return entry.peer.isAliveKnownOverlayPeer(now)
+	return p.sub.isAliveKnownOverlayPeer(entry.peer, now)
 }
 
-func archivePeerUnprovenDeadArchiveOnly(entry *archivePeer, now time.Time) bool {
+func (p *archivePeerPool) archivePeerUnprovenDeadArchiveOnly(entry *archivePeer, now time.Time) bool {
 	if entry == nil || entry.leases > 0 || entry.archiveDownloads > 0 {
 		return false
 	}
 	peer := entry.peer
-	return peer != nil && peer.hasOpenConnection() && !peer.isAliveKnownOverlayPeer(now)
+	return peer != nil && !p.sub.queryConnectionClosed(peer, nil) && !p.sub.isAliveKnownOverlayPeer(peer, now)
 }
 
 func archivePeerCoolingDownLocked(state *archiveShardPeerState, peerID PeerID, now time.Time) bool {

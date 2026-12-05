@@ -279,7 +279,8 @@ type liveNextPeerState struct {
 type overlayPeer struct {
 	node           *Node
 	id             PeerID
-	addr           string
+	addr           string // display address; may be QUIC-only
+	adnlAddr       string // UDP dial address, if advertised
 	route          *peerroute.Route
 	pub            ed25519.PublicKey
 	overlayID      []byte

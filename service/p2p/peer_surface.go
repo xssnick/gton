@@ -90,6 +90,16 @@ func (n *Node) handleInboundPeer(peer adnl.Peer) error {
 	for _, sub := range n.subscriptionsSnapshot() {
 		if sub.adoptsInboundPeer(pooled.id) {
 			sub.attachPooledPeer(pooled, nil)
+		} else if sub.spec.UseQUIC {
+			sub.mx.Lock()
+			var release func()
+			if existing := sub.peers[pooled.id]; existing != nil {
+				release = sub.refreshQUICPeerADNLLocked(existing, pooled)
+			}
+			sub.mx.Unlock()
+			if release != nil {
+				release()
+			}
 		}
 	}
 	return nil
@@ -98,6 +108,31 @@ func (n *Node) handleInboundPeer(peer adnl.Peer) error {
 func (n *Node) attachSubscriptionPeers(sub *overlaySubscription) {
 	for _, peer := range n.pool.overlaySnapshot() {
 		sub.attachPooledPeer(peer, nil)
+	}
+	if !sub.spec.UseQUIC || !sub.spec.seedsFromFixedNodes() || n.quicGateway == nil {
+		return
+	}
+
+	// A newly opened validator overlay can inherit an already authenticated
+	// outbound QUIC path even when its previous ADNL generation has expired.
+	for _, id := range sub.fixedNodeIDs() {
+		if id == n.localID || sub.hasPeer(id) {
+			continue
+		}
+		path, err := n.quicGateway.OutboundPeerDefaultID(id[:])
+		if err != nil {
+			continue
+		}
+		endpoint := peerEndpoint{quicAddr: n.peerRoutes.KnownQUICAddress(id)}
+		if endpoint.quicAddr == "" {
+			continue
+		}
+		pooled, release, err := n.acquirePeerEndpoint(id, endpoint, path.PeerKey())
+		if err != nil {
+			continue
+		}
+		sub.attachPooledPeer(pooled, nil)
+		release()
 	}
 }
 

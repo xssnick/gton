@@ -136,6 +136,12 @@ func (n *Node) historicalOverlayBlockForDownload(block ton.BlockIDExt) (ton.Bloc
 	return block, nil
 }
 
+// QUIC queries dial or reuse their own authenticated connection. The ADNL
+// closer only describes query availability for transports carried by ADNL.
+func (s *overlaySubscription) queryConnectionClosed(peer *overlayPeer, err error) bool {
+	return !s.spec.UseQUIC && (errors.Is(err, adnl.ErrPeerConnClosed) || !peer.hasOpenADNLConnection())
+}
+
 func (s *overlaySubscription) hasReadyQueryPeer(now time.Time) bool {
 	s.mx.Lock()
 	defer s.mx.Unlock()
@@ -148,7 +154,7 @@ func (s *overlaySubscription) hasReadyQueryPeer(now time.Time) bool {
 			continue
 		}
 		peer := s.peers[id]
-		if peer != nil && peer.hasOpenConnection() && peer.queryReady(now, 0, 0) {
+		if peer != nil && !s.queryConnectionClosed(peer, nil) && peer.queryReady(now, 0, 0) {
 			return true
 		}
 	}
@@ -179,7 +185,7 @@ func (s *overlaySubscription) customQueryCandidates(
 
 	candidates := peers[:0]
 	for _, peer := range peers {
-		if peer.hasOpenConnection() &&
+		if !s.queryConnectionClosed(peer, nil) &&
 			peer.queryReady(now, requiredVersionMajor, requiredVersionMinor) {
 			candidates = append(candidates, peer)
 		}
@@ -217,7 +223,7 @@ func (s *overlaySubscription) publicRandomQueryFallbackPeer(
 
 	s.mx.Lock()
 	for _, peer := range s.peers {
-		if !peer.hasOpenConnection() ||
+		if s.queryConnectionClosed(peer, nil) ||
 			!peer.publicRandomQueryFallbackReady(now, requiredVersionMajor, requiredVersionMinor) {
 			continue
 		}
@@ -327,7 +333,7 @@ func (s *overlaySubscription) probeCustomQueryPeer(ctx context.Context, peer *ov
 	)
 	if err != nil {
 		changed := peer.queryProbeFailed()
-		if errors.Is(err, adnl.ErrPeerConnClosed) || !peer.hasOpenConnection() {
+		if s.queryConnectionClosed(peer, err) {
 			s.removePeerIfCurrent(peer)
 			return
 		}

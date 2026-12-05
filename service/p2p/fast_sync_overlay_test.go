@@ -591,7 +591,7 @@ func TestFastSyncLivenessIsNotSeededWithoutTransports(t *testing.T) {
 	}, nil)
 
 	sub := testOverlaySubscription(&overlaySubscription{
-		spec:  overlaySpec{Kind: overlayKindFastSync},
+		spec:  overlaySpec{Kind: overlayKindFastSync, UseQUIC: true},
 		peers: make(map[PeerID]*overlayPeer),
 		fastSync: &fastSyncOverlayRuntime{
 			spec:           fastSyncOverlaySpec{roster: roster},
@@ -608,9 +608,12 @@ func TestFastSyncLivenessIsNotSeededWithoutTransports(t *testing.T) {
 		t.Fatal("overlay reported ready with no attached peers")
 	}
 
-	// With a transport attached the same seed does take effect.
+	// A QUIC member stays eligible after its underlying ADNL generation closes.
 	peer := testReadyQueryPeer("fast-sync-liveness-peer")
 	peer.id = validatorID
+	wire, conn := newTestOverlayWrapper()
+	peer.overlay = wire
+	conn.Close()
 	sub.mx.Lock()
 	sub.peers[validatorID] = peer
 	sub.mx.Unlock()
@@ -618,6 +621,9 @@ func TestFastSyncLivenessIsNotSeededWithoutTransports(t *testing.T) {
 	sub.seedFastSyncLiveness([]PeerID{validatorID})
 	if len(sub.fastSync.aliveRoots) != 1 {
 		t.Fatalf("connected validator was not seeded: %d alive", len(sub.fastSync.aliveRoots))
+	}
+	if got := sub.fastSyncQueryCandidates(0, 0); len(got) != 1 || got[0] != peer {
+		t.Fatalf("validator with a retained QUIC path lost query eligibility: %v", got)
 	}
 }
 

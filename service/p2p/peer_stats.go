@@ -30,7 +30,7 @@ type peerStats struct {
 	queryIgnoreUntil  time.Time
 }
 
-func (p *overlayPeer) hasOpenConnection() bool {
+func (p *overlayPeer) hasOpenADNLConnection() bool {
 	if p.overlay.ADNLWrapper == nil || p.overlay.ADNL == nil {
 		return true
 	}
@@ -54,22 +54,16 @@ func (p *overlayPeer) isKnownOverlayPeer(now time.Time) bool {
 	return !p.pending && p.announced != nil && announcedNodeIsFresh(p.announced, now)
 }
 
-func (p *overlayPeer) isAliveKnownOverlayPeer(now time.Time) bool {
-	if p.fixedMember {
-		if !p.hasOpenConnection() {
-			return false
-		}
-
-		p.statsMx.Lock()
-		defer p.statsMx.Unlock()
-
-		return p.alive && (!p.lastReceiveAt.IsZero() || !p.lastSuccessAt.IsZero())
-	}
-
+func (s *overlaySubscription) isAliveKnownOverlayPeer(p *overlayPeer, now time.Time) bool {
 	p.statsMx.Lock()
-	defer p.statsMx.Unlock()
-
-	return !p.pending && p.announced != nil && announcedNodeIsFresh(p.announced, now) && p.alive
+	var alive bool
+	if p.fixedMember {
+		alive = p.alive && (!p.lastReceiveAt.IsZero() || !p.lastSuccessAt.IsZero())
+	} else {
+		alive = p.alive && !p.pending && p.announced != nil && announcedNodeIsFresh(p.announced, now)
+	}
+	p.statsMx.Unlock()
+	return alive && !s.queryConnectionClosed(p, nil)
 }
 
 func (p *overlayPeer) advertisedNodeSnapshot(now time.Time) *overlay.NodeV2 {

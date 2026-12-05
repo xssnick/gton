@@ -122,6 +122,13 @@ func TestPeerCacheEntryUsableFilters(t *testing.T) {
 		t.Fatalf("fresh entry must be usable")
 	}
 
+	quicOnly := good
+	quicOnly.quicAddr, quicOnly.addr = good.addr, ""
+	roundtrip, err := decodePeerCacheSnapshot(encodePeerCacheSnapshot([]peerCacheEntry{quicOnly}))
+	if err != nil || len(roundtrip) != 1 || roundtrip[0].addr != "" || !peerCacheEntryUsable(roundtrip[0], now) {
+		t.Fatalf("QUIC-only cache entry: %+v, %v", roundtrip, err)
+	}
+
 	old := good
 	old.lastSeen = uint32(now.Add(-peerCacheMaxEntryAge - time.Hour).Unix())
 	if peerCacheEntryUsable(old, now) {

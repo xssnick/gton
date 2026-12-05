@@ -98,7 +98,7 @@ func (s *overlaySubscription) peerReplacementCandidateLocked(candidateID PeerID,
 			continue
 		}
 
-		score := peerReplacementScore(peer, now)
+		score := s.peerReplacementScore(peer, now)
 		if evictID.IsZero() || score > evictScore {
 			evictID = id
 			evictScore = score
@@ -110,10 +110,10 @@ func (s *overlaySubscription) peerReplacementCandidateLocked(candidateID PeerID,
 	return evictID
 }
 
-func peerReplacementScore(peer *overlayPeer, now time.Time) float64 {
+func (s *overlaySubscription) peerReplacementScore(peer *overlayPeer, now time.Time) float64 {
 	stats := peer.statsSnapshot()
 	score := stats.unreliability
-	if !peer.hasOpenConnection() {
+	if s.queryConnectionClosed(peer, nil) {
 		score += peerFailUnreliability * 4
 	}
 	if !peer.isKnownOverlayPeer(now) {
@@ -188,7 +188,7 @@ func (s *overlaySubscription) aliveKnownPeerCount() int {
 	count := 0
 	now := time.Now()
 	for _, peer := range s.peers {
-		if !peer.isAliveKnownOverlayPeer(now) {
+		if !s.isAliveKnownOverlayPeer(peer, now) {
 			continue
 		}
 		count++
@@ -239,7 +239,7 @@ func (s *overlaySubscription) knownPeersSnapshot() []*overlayPeer {
 	peers := make([]*overlayPeer, 0, len(s.peers))
 	now := time.Now()
 	for _, peer := range s.peers {
-		if !peer.isKnownOverlayPeer(now) || !peer.hasOpenConnection() {
+		if !peer.isKnownOverlayPeer(now) || s.queryConnectionClosed(peer, nil) {
 			continue
 		}
 		peers = append(peers, peer)
@@ -254,7 +254,7 @@ func (s *overlaySubscription) aliveKnownPeersSnapshot() []*overlayPeer {
 	peers := make([]*overlayPeer, 0, len(s.peers))
 	now := time.Now()
 	for _, peer := range s.peers {
-		if !peer.isAliveKnownOverlayPeer(now) || !peer.hasOpenConnection() {
+		if !s.isAliveKnownOverlayPeer(peer, now) {
 			continue
 		}
 		peers = append(peers, peer)

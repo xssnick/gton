@@ -223,7 +223,7 @@ func (p *archivePeerPool) usableSize(now time.Time) int {
 
 	count := 0
 	for _, entry := range p.peers {
-		if archivePeerUsable(entry, now) {
+		if p.archivePeerUsable(entry, now) {
 			count++
 		}
 	}
@@ -258,7 +258,7 @@ func (s *overlaySubscription) aliveNeighbourPeers(requiredVersionMajor, required
 	now := time.Now()
 	alive := candidates[:0]
 	for _, peer := range candidates {
-		if !peer.isAliveKnownOverlayPeer(now) {
+		if !s.isAliveKnownOverlayPeer(peer, now) {
 			continue
 		}
 		if !peerEligible(peer.statsSnapshot(), requiredVersionMajor, requiredVersionMinor) {

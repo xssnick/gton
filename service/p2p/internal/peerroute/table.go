@@ -103,6 +103,18 @@ func (t *Table[ID]) Sweep(held map[ID]struct{}, maxRoutes int) int {
 	return over
 }
 
+// KnownQUICAddress returns a previously learned dial address without creating
+// a route for an unknown identity or reviving an address marked stale.
+func (t *Table[ID]) KnownQUICAddress(id ID) string {
+	t.mu.RLock()
+	route := t.routes[id]
+	t.mu.RUnlock()
+	if route == nil || route.QUICAddressStale() {
+		return ""
+	}
+	return route.QUICAddress()
+}
+
 func (t *Table[ID]) Size() int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

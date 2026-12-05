@@ -590,7 +590,7 @@ func (s *overlaySubscription) statusSnapshot() OverlayStatusSnapshot {
 			continue
 		}
 		snapshot.KnownPeers++
-		if peer.isAliveKnownOverlayPeer(now) {
+		if s.isAliveKnownOverlayPeer(peer, now) {
 			snapshot.AliveKnownPeers++
 		}
 	}

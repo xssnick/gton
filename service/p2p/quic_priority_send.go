@@ -85,7 +85,7 @@ func prioritySendWaitResultLabel(result prioritySendWaitResult) string {
 // connection, everyone still receives everything.
 //
 // The node has one QUIC connection per peer for all of its overlays, so the
-// latch lives on the peer's pooled transport and every overlay attachment of
+// latch is shared across ADNL generations and every overlay attachment of
 // the peer points at it: the masterchain session's relays defer to a shard
 // session's candidate written to the same peer.
 //

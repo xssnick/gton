@@ -540,9 +540,15 @@ func (p *archivePeerPool) scoutExistingArchivePeer(peer *overlayPeer) {
 }
 
 func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
-	endpoint := offer.endpoint
-	routes := peerEndpoint{adnlAddr: endpoint}
-	if endpoint == "" || p.sub.spec.UseQUIC {
+	routes := peerEndpoint{adnlAddr: offer.endpoint}
+	endpoint := routes.adnlAddr
+	if p.sub.spec.UseQUIC {
+		// Offers carry a display address which may belong to ADNL. Only a
+		// learned QUIC route is evidence of a usable QUIC dial address.
+		endpoint = p.sub.node.peerRoutes.KnownQUICAddress(offer.identity.peerID)
+		routes = peerEndpoint{quicAddr: endpoint}
+	}
+	if endpoint == "" {
 		addressCtx, cancel := context.WithTimeout(p.ctx, archiveDHTAddressTimeout)
 		addrList, _, err := p.sub.node.resolvePeerAddresses(addressCtx, offer.identity.peerID)
 		cancel()
@@ -567,12 +573,15 @@ func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 			p.scoutStats.transportFailure.Add(1)
 			return
 		}
+
+		// This key scopes the scout retry delay. The transport itself is
+		// acquired by identity and can reuse an existing UDP binding.
+		endpoint = routes.adnlAddr
+		if p.sub.spec.UseQUIC || endpoint == "" {
+			endpoint = routes.quicAddr
+		}
 	}
 
-	endpoint = routes.adnlAddr
-	if endpoint == "" {
-		endpoint = routes.quicAddr
-	}
 	probes := p.probeSnapshots(4)
 	if p.scout.retry.endpointBlocked(endpoint, time.Now()) {
 		p.scout.rememberPeer(offer.identity.peerID)
@@ -644,7 +653,7 @@ func (p *archivePeerPool) scoutConnectedTransientArchivePeer(peer *overlayPeer, 
 			p.rememberTransportBlocked(peer.id)
 			return
 		}
-		p.scout.rememberEndpoint(peer.addr, archivePeerUnreachableTTL)
+		p.scout.rememberEndpoint(p.scoutEndpoint(peer), archivePeerUnreachableTTL)
 		p.scout.rememberPeer(peer.id)
 	}()
 	if p.transportBlocked(peer.id, time.Now()) {
@@ -675,7 +684,7 @@ func (p *archivePeerPool) scoutConnectedTransientArchivePeer(peer *overlayPeer, 
 			break
 		}
 
-		p.scout.retry.clearEndpoint(peer.addr)
+		p.scout.retry.clearEndpoint(p.scoutEndpoint(peer))
 		waitRandomPeers()
 		admission := p.admitArchiveOnlyPeer(peer, result)
 		if admission.evicted != nil {
@@ -770,7 +779,7 @@ func (p *archivePeerPool) expandArchiveRandomPeers(ctx context.Context, limit in
 		if len(peers) == limit {
 			break
 		}
-		if entry == nil || entry.peer == nil || !entry.peer.hasOpenConnection() || now.Before(p.randomExpandedUntil[peerID]) {
+		if entry == nil || entry.peer == nil || p.sub.queryConnectionClosed(entry.peer, nil) || now.Before(p.randomExpandedUntil[peerID]) {
 			continue
 		}
 		if _, scouting := p.scouting[peerID]; scouting {
@@ -938,7 +947,7 @@ func (p *archivePeerPool) noteScoutFailure(probe archivePeerProbe, peer *overlay
 }
 
 func (p *archivePeerPool) admitArchiveOnlyPeer(peer *overlayPeer, result archivePeerProbeResult) archivePeerAdmissionResult {
-	if peer.id.IsZero() || !peer.hasOpenConnection() || result.evidence == archivePeerEvidenceUnknown {
+	if peer.id.IsZero() || p.sub.queryConnectionClosed(peer, nil) || result.evidence == archivePeerEvidenceUnknown {
 		return archivePeerAdmissionResult{}
 	}
 
@@ -958,7 +967,7 @@ func (p *archivePeerPool) admitArchiveOnlyPeer(peer *overlayPeer, result archive
 		p.mx.Unlock()
 		return archivePeerAdmissionResult{stale: true}
 	}
-	if !peer.hasOpenConnection() || p.peers[peer.id] != nil || p.archivePeerByAddressLocked(peer.addr) != nil {
+	if p.sub.queryConnectionClosed(peer, nil) || p.peers[peer.id] != nil || p.archivePeerByAddressLocked(p.scoutEndpoint(peer)) != nil {
 		p.mx.Unlock()
 		return archivePeerAdmissionResult{}
 	}
@@ -1051,7 +1060,7 @@ func (p *archivePeerPool) archivePeerEvictionCandidateForDemandLocked(candidateD
 			countBefore := before[demandID]
 			countAfter := countBefore
 			state := demand.peers[peerID]
-			if state.evidence >= archivePeerDemandAvailable && archivePeerUsable(entry, now) {
+			if state.evidence >= archivePeerDemandAvailable && p.archivePeerUsable(entry, now) {
 				countAfter--
 			}
 			if demand == candidateDemand {
@@ -1090,12 +1099,19 @@ func archiveDemandCoverageScore(peers int) int {
 	}
 }
 
+func (p *archivePeerPool) scoutEndpoint(peer *overlayPeer) string {
+	if !p.sub.spec.UseQUIC {
+		return peer.addr
+	}
+	return peer.route.QUICAddress()
+}
+
 func (p *archivePeerPool) archivePeerByAddressLocked(addr string) *archivePeer {
 	if addr == "" {
 		return nil
 	}
 	for _, entry := range p.peers {
-		if entry != nil && entry.peer != nil && entry.peer.addr == addr {
+		if entry != nil && entry.peer != nil && p.scoutEndpoint(entry.peer) == addr {
 			return entry
 		}
 	}
@@ -1118,8 +1134,8 @@ func (p *archivePeerPool) archivePeerEvictionCandidateLocked() (PeerID, *archive
 }
 
 func (p *archivePeerPool) archivePeerLessUsefulLocked(leftID PeerID, left *archivePeer, rightID PeerID, right *archivePeer) bool {
-	leftClosed := left.peer == nil || !left.peer.hasOpenConnection()
-	rightClosed := right.peer == nil || !right.peer.hasOpenConnection()
+	leftClosed := left.peer == nil || p.sub.queryConnectionClosed(left.peer, nil)
+	rightClosed := right.peer == nil || p.sub.queryConnectionClosed(right.peer, nil)
 	if leftClosed != rightClosed {
 		return leftClosed
 	}
@@ -1187,7 +1203,7 @@ func (p *archivePeerPool) archivePeerHardFailuresLocked(peerID PeerID) int {
 }
 
 func (p *archivePeerPool) archivePeerShouldReplaceLocked(worstID PeerID, worst *archivePeer, candidateID PeerID, candidate archivePeerProbeResult) bool {
-	if worst.peer == nil || !worst.peer.hasOpenConnection() || worst.archiveDownloads == 0 && !p.peerHasArchiveBytesLocked(worstID) {
+	if worst.peer == nil || p.sub.queryConnectionClosed(worst.peer, nil) || worst.archiveDownloads == 0 && !p.peerHasArchiveBytesLocked(worstID) {
 		return true
 	}
 	if candidate.evidence != archivePeerEvidenceProven || candidate.bytesPerSecond <= 0 {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xssnick/gton/service/archive"
+	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 	"github.com/xssnick/tonutils-go/tl"
@@ -1207,5 +1208,27 @@ func TestArchiveFullLeasedRosterDefersCandidateWithoutCachingNoBenefit(t *testin
 	}
 	if pool.demandPeerBlocked(result.probe, candidate.id, time.Now()) {
 		t.Fatal("deferred candidate was cached as no-benefit")
+	}
+}
+
+func TestArchiveScoutUsesKnownQUICRouteBeforeDHT(t *testing.T) {
+	node := newTestNode(t)
+	resolver := &outboundRouteDHT{addresses: &adnladdr.List{}}
+	node.dht = resolver
+	pool := testArchiveOfferPool(t, &overlaySubscription{node: node, spec: overlaySpec{UseQUIC: true}})
+	offer := archivePeerOffer{identity: overlayNodeIdentity{peerID: testPeerID("archive scout")}, endpoint: "127.0.0.1:21000"}
+	const quicAddr = "127.0.0.1:22000"
+	route := node.peerRoutes.Get(offer.identity.peerID)
+	route.SetQUICAddress(quicAddr)
+	pool.scout.rememberEndpoint(quicAddr, time.Minute)
+	pool.scoutTransientArchivePeer(offer)
+	if resolver.calls.Load() != 0 || !pool.scout.retry.peerBlocked(offer.identity.peerID, time.Now()) {
+		t.Fatal("archive scout did not use the known QUIC endpoint and its connection backoff")
+	}
+
+	route.MarkQUICAddressStale()
+	pool.scoutTransientArchivePeer(offer)
+	if got := resolver.calls.Load(); got != 1 {
+		t.Fatalf("stale QUIC route produced %d DHT lookups, want 1", got)
 	}
 }

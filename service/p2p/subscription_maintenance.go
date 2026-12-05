@@ -200,7 +200,7 @@ func (s *overlaySubscription) exchangeRandomPeers(ctx context.Context, peer *ove
 		s.peerPromoted(peer)
 	}
 
-	s.noteDirectoryActivity(peer.id, peer.addr)
+	s.noteDirectoryActivity(peer.id, peer.adnlAddr)
 	s.learnAdvertisedNodes(ctx, overlayNodesFromV1(res.List))
 }
 
@@ -348,13 +348,12 @@ loop:
 }
 
 func (s *overlaySubscription) peerReadyForMaintenance(ctx context.Context, peer *overlayPeer) bool {
-	select {
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return false
-	case <-peer.overlay.GetCloserCtx().Done():
+	}
+	if s.queryConnectionClosed(peer, nil) {
 		s.removePeerIfCurrent(peer)
 		return false
-	default:
-		return true
 	}
+	return true
 }

@@ -229,26 +229,26 @@ func (s *overlaySubscription) rosterRow(id PeerID) *overlayPeer {
 	return s.peers[id]
 }
 
-func (s *overlaySubscription) answerADNLQuery(peer *overlayPeer, msg *adnl.MessageQuery) error {
+func (s *overlaySubscription) answerADNLQuery(peer *overlayPeer, wire *overlay.ADNLOverlayWrapper, msg *adnl.MessageQuery) error {
 	return s.serveInboundQuery(inboundQuery{
 		source: peer.id,
 		addr:   peer.addr,
 		row:    peer,
 		forget: func(ctx context.Context) { s.sendForgetPeer(ctx, peer) },
 		answer: func(ctx context.Context, resp tl.Serializable) error {
-			return peer.overlay.Answer(ctx, msg.ID, resp)
+			return wire.Answer(ctx, msg.ID, resp)
 		},
 	}, msg.Data)
 }
 
-func (s *overlaySubscription) answerRLDPQuery(peer *overlayPeer, transferID []byte, query *rldp.Query) error {
+func (s *overlaySubscription) answerRLDPQuery(peer *overlayPeer, wire *overlay.RLDPOverlayWrapper, transferID []byte, query *rldp.Query) error {
 	return s.serveInboundQuery(inboundQuery{
 		source: peer.id,
 		addr:   peer.addr,
 		row:    peer,
 		forget: func(ctx context.Context) { s.sendForgetPeer(ctx, peer) },
 		answer: func(ctx context.Context, resp tl.Serializable) error {
-			return peer.rldpOverlay.SendAnswer(
+			return wire.SendAnswer(
 				ctx,
 				query.MaxAnswerSize,
 				query.Timeout,

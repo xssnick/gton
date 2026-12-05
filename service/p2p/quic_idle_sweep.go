@@ -150,10 +150,7 @@ func (n *Node) pinnedQUICPeers() map[PeerID]struct{} {
 const maxPeerRoutes = 20000
 
 // sweepPeerRoutes drops routes no live transport holds, once the table is over
-// its bound. Liveness is derived from the transports themselves rather than
-// reference-counted: routes are handed out in two places and released in a
-// dozen, and a single missed release would pin a route forever while a double
-// release would drop one out from under a live peer.
+// its bound. Active overlay attachments keep their route across ADNL reconnects.
 func (n *Node) sweepPeerRoutes() int {
 	if n.peerRoutes.Size() <= maxPeerRoutes {
 		return 0
@@ -168,6 +165,9 @@ func (n *Node) sweepPeerRoutes() int {
 func (n *Node) routesHeldByTransports() map[PeerID]struct{} {
 	n.pool.mx.RLock()
 	held := make(map[PeerID]struct{}, len(n.pool.peers))
+	for id := range n.pool.attachments {
+		held[id] = struct{}{}
+	}
 	for id := range n.pool.peers {
 		held[id] = struct{}{}
 	}

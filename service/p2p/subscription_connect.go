@@ -276,7 +276,11 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 	}
 	if peer := s.peers[pooled.id]; peer != nil {
 		peer.mergeAnnouncement(announced)
+		release := s.refreshQUICPeerADNLLocked(peer, pooled)
 		s.mx.Unlock()
+		if release != nil {
+			release()
+		}
 		s.prewarmQUICPeer(peer)
 		return false
 	}
@@ -330,12 +334,12 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 	)
 	s.markDirectoryLiveLocked(pooled.id, true)
 	s.notifyPeersChangedLocked()
+	s.installHandlers(state)
 	s.mx.Unlock()
 
 	if evicted != nil {
 		evicted.close()
 	}
-	s.installHandlers(state)
 	s.startPeerRebroadcastWorker(state)
 	s.reloadNeighbours()
 	s.startPeerWarmup(state)
@@ -357,6 +361,7 @@ func (s *overlaySubscription) newOverlayPeer(pooled *pooledPeer, announced *over
 		node:         s.node,
 		id:           pooled.id,
 		addr:         addr,
+		adnlAddr:     pooled.addr,
 		route:        pooled.route,
 		pub:          pooled.pub,
 		overlayID:    s.spec.ShortID,
@@ -368,7 +373,7 @@ func (s *overlaySubscription) newOverlayPeer(pooled *pooledPeer, announced *over
 		release:      release,
 		alive:        !fixedMember,
 		attachedAt:   time.Now(),
-		prioritySend: &pooled.prioritySend,
+		prioritySend: &pooled.attached.prioritySend,
 	}
 	if s.spec.UseQUIC {
 		peer.queryTransport = quicPeerQueryTransport{
@@ -392,8 +397,26 @@ func (s *overlaySubscription) newOverlayPeer(pooled *pooledPeer, announced *over
 	return peer, nil
 }
 
+// Rebind compatibility handlers to the new ADNL generation without resetting
+// QUIC queries, peer statistics, or broadcast queues. The caller holds s.mx
+// and releases the superseded attachment after dropping it.
+func (s *overlaySubscription) refreshQUICPeerADNLLocked(peer *overlayPeer, pooled *pooledPeer) func() {
+	if !s.spec.UseQUIC || peer.overlay.ADNLWrapper == pooled.adnl || peer.hasOpenADNLConnection() {
+		return nil
+	}
+	adnlOverlay, rldpOverlay, release, err := s.node.pool.acquireOverlay(pooled, s.broadcastReceiver, peer.fixedMember)
+	if err != nil {
+		return nil
+	}
+	oldRelease := peer.release
+	peer.overlay, peer.rldp, peer.rldpOverlay, peer.release = adnlOverlay, pooled.rldp, rldpOverlay, release
+	s.installHandlers(peer)
+	return oldRelease
+}
+
 func (s *overlaySubscription) installHandlers(peer *overlayPeer) {
-	peer.overlay.SetCustomMessageHandler(func(msg *adnl.MessageCustom) error {
+	adnlOverlay, rldpOverlay := peer.overlay, peer.rldpOverlay
+	adnlOverlay.SetCustomMessageHandler(func(msg *adnl.MessageCustom) error {
 		switch msg.Data.(type) {
 		case ForgetPeer:
 			s.removePeerIfCurrent(peer)
@@ -402,13 +425,16 @@ func (s *overlaySubscription) installHandlers(peer *overlayPeer) {
 			return s.handlePrivateOverlayMessage(s.node.runCtx, peer.id, msg.Data)
 		}
 	})
-	peer.overlay.SetQueryHandler(func(msg *adnl.MessageQuery) error {
-		return s.answerADNLQuery(peer, msg)
+	adnlOverlay.SetQueryHandler(func(msg *adnl.MessageQuery) error {
+		return s.answerADNLQuery(peer, adnlOverlay, msg)
 	})
-	peer.rldpOverlay.SetOnQuery(func(transferID []byte, query *rldp.Query) error {
-		return s.answerRLDPQuery(peer, transferID, query)
+	rldpOverlay.SetOnQuery(func(transferID []byte, query *rldp.Query) error {
+		return s.answerRLDPQuery(peer, rldpOverlay, transferID, query)
 	})
-	peer.overlay.SetDisconnectHandler(func(_ string, _ ed25519.PublicKey) {
+	if s.spec.UseQUIC {
+		return
+	}
+	adnlOverlay.SetDisconnectHandler(func(_ string, _ ed25519.PublicKey) {
 		// Remove by pointer, not by id: the disconnect cascade runs
 		// asynchronously and a recovery path may have already re-attached a
 		// fresh peer object for the same id, which must survive this

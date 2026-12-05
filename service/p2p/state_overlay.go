@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sort"
 	"sync"
@@ -178,23 +179,29 @@ func (d persistentStateSnapshotDownloader) download(ctx context.Context, splitDe
 		}
 	}
 
-	if err := d.sub.ensurePeers(ctx); err != nil {
-		return nil, fmt.Errorf("bootstrap overlay peers: %w", err)
-	}
+	if d.sub.spec.UseQUIC {
+		d.providers = &snapshotQUICProviders{}
+	} else {
+		if err := d.sub.ensurePeers(ctx); err != nil {
+			return nil, fmt.Errorf("bootstrap overlay peers: %w", err)
+		}
 
-	peers := d.sub.queryCandidates(0, 0)
-	if len(peers) == 0 {
-		return nil, errors.New("overlay has no connected peers")
-	}
+		peers := d.sub.queryCandidates(0, 0)
+		if len(peers) == 0 {
+			return nil, errors.New("overlay has no connected peers")
+		}
 
-	n.log.Info().
-		Str("block", storage.FormatBlockRef(d.block)).
+		d.peers = peers
+	}
+	searchLog := n.log.Info()
+	if len(d.peers) != 0 {
+		searchLog.Int("peers", len(d.peers))
+	}
+	searchLog.Str("block", storage.FormatBlockRef(d.block)).
 		Str("masterchain", storage.FormatBlockRef(d.master)).
 		Uint32("split_depth", splitDepth).
-		Int("peers", len(peers)).
 		Msg("trying peers for persistent state snapshot")
 
-	d.peers = peers
 	if d.block.Workchain != -1 && splitDepth > prefixLen {
 		return d.downloadSplit(ctx, splitDepth)
 	}
@@ -301,10 +308,11 @@ type persistentStateSnapshotDownloader struct {
 	master        ton.BlockIDExt
 	stateRootHash []byte
 	peers         []*overlayPeer
+	providers     *snapshotQUICProviders
 }
 
 func (d persistentStateSnapshotDownloader) preparePersistentStateCandidate(ctx context.Context, peer *overlayPeer, effectiveShard int64) (candidate *persistentStateCandidate, err error) {
-	if !peer.hasOpenConnection() {
+	if d.sub.queryConnectionClosed(peer, nil) {
 		return nil, adnl.ErrPeerConnClosed
 	}
 
@@ -535,6 +543,10 @@ func (d persistentStateSnapshotDownloader) downloadStagedFromCandidates(ctx cont
 }
 
 func (d persistentStateSnapshotDownloader) downloadStagedValidated(ctx context.Context, effectiveShard int64, chunkLimiter chan struct{}) (*stagedStateFile, error) {
+	if d.providers != nil {
+		return d.downloadQUICStateFile(ctx, effectiveShard, chunkLimiter)
+	}
+
 	var unavailableErrs []error
 	var failedErrs []error
 
@@ -850,18 +862,22 @@ func (d persistentStateSnapshotDownloader) downloadSplitParts(ctx context.Contex
 			return downloaded, nil
 		}
 
-		currentPeers := d.sub.queryCandidates(0, 0)
-		if len(currentPeers) == 0 {
-			if err := d.sub.ensurePeers(ctx); err != nil {
-				return nil, fmt.Errorf("bootstrap overlay peers: %w", err)
+		pass := d
+		if d.providers == nil {
+			currentPeers := d.sub.queryCandidates(0, 0)
+			if len(currentPeers) == 0 {
+				if err := d.sub.ensurePeers(ctx); err != nil {
+					return nil, fmt.Errorf("bootstrap overlay peers: %w", err)
+				}
+				currentPeers = d.sub.queryCandidates(0, 0)
 			}
-			currentPeers = d.sub.queryCandidates(0, 0)
-		}
-		if len(currentPeers) == 0 {
-			currentPeers = d.peers
-		}
-		if len(currentPeers) == 0 {
-			return nil, errors.New("overlay has no connected peers")
+			if len(currentPeers) == 0 {
+				currentPeers = d.peers
+			}
+			if len(currentPeers) == 0 {
+				return nil, errors.New("overlay has no connected peers")
+			}
+			pass.peers = currentPeers
 		}
 
 		backlog := persistentStateSplitPartBacklog
@@ -873,8 +889,11 @@ func (d persistentStateSnapshotDownloader) downloadSplitParts(ctx context.Contex
 			importWorkers = missing
 		}
 
-		n.log.Info().
-			Str("block", storage.FormatBlockRef(d.block)).
+		passLog := n.log.Info()
+		if d.providers == nil {
+			passLog.Int("peers", len(pass.peers))
+		}
+		passLog.Str("block", storage.FormatBlockRef(d.block)).
 			Str("masterchain", storage.FormatBlockRef(d.master)).
 			Int("missing_parts", missing).
 			Int("parts", len(parts)).
@@ -882,16 +901,13 @@ func (d persistentStateSnapshotDownloader) downloadSplitParts(ctx context.Contex
 			Int("staged_backlog", backlog).
 			Int("import_workers", importWorkers).
 			Int("chunk_parallelism", cap(chunkLimiter)).
-			Int("peers", len(currentPeers)).
 			Msg("downloading split persistent state parts")
 
-		pass := d
-		pass.peers = currentPeers
 		progress, err := pass.downloadSplitPartsPass(ctx, parts, downloaded, backlog, importWorkers, chunkLimiter)
 		if missingSplitStateParts(downloaded) == 0 {
 			continue
 		}
-		if errors.Is(err, errPersistentStateDownloadDiskBudget) {
+		if errors.Is(err, errPersistentStateDownloadDiskBudget) || errors.Is(err, errOverlayInactive) {
 			return nil, err
 		}
 
@@ -1074,6 +1090,10 @@ func (d persistentStateSnapshotDownloader) importSplitPart(ctx context.Context, 
 	_, err := n.decodeAndImportSplitPartStagedStateCellTree(ctx, d.block, partBlock, staged, part.rootHash)
 	if err != nil {
 		if errors.Is(err, errStateSnapshotInvalid) {
+			var fileErr *os.PathError
+			if d.providers != nil && !staged.sourceID.IsZero() && !errors.As(err, &fileErr) {
+				d.providers.reject(staged.sourceID)
+			}
 			path := staged.path
 			staged.keep = false
 			if cleanupErr := staged.cleanup(); cleanupErr != nil {

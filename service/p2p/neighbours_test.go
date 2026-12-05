@@ -66,12 +66,13 @@ func TestFixedOverlayPeerNeedsTrafficBeforeAlive(t *testing.T) {
 		alive:       true,
 	}
 
-	if peer.isAliveKnownOverlayPeer(time.Now()) {
+	sub := &overlaySubscription{}
+	if sub.isAliveKnownOverlayPeer(peer, time.Now()) {
 		t.Fatal("fixed overlay peer without receive or success should not be alive known")
 	}
 
 	peer.noteReceive()
-	if !peer.isAliveKnownOverlayPeer(time.Now()) {
+	if !sub.isAliveKnownOverlayPeer(peer, time.Now()) {
 		t.Fatal("fixed overlay peer should become alive known after inbound traffic")
 	}
 }

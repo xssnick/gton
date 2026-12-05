@@ -202,6 +202,12 @@ func (s *overlaySubscription) directoryEntryReachableLocked(entry *directoryEntr
 	if entry.adnlAddr != "" || entry.quicAddr != "" {
 		return true
 	}
+	if s.spec.UseQUIC && s.node.peerRoutes != nil {
+		entry.quicAddr = s.node.peerRoutes.KnownQUICAddress(entry.id)
+		if entry.quicAddr != "" {
+			return true
+		}
+	}
 	return s.node != nil && s.node.pool != nil && s.node.pool.hasTransport(entry.id)
 }
 

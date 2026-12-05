@@ -24,6 +24,7 @@ type peerPool struct {
 	routes                    *peerroute.Table[PeerID]
 	mx                        sync.RWMutex
 	peers                     map[PeerID]*pooledPeer
+	attachments               map[PeerID]*peerOverlayRefs
 }
 
 // detachedQueryHandlers serve overlay queries arriving on a transport that has
@@ -52,8 +53,13 @@ type pooledPeer struct {
 	rldpOverlayRefs map[*overlay.RLDPOverlayWrapper]int
 	lastUsedAt      atomic.Int64
 
-	// prioritySend is the candidate latch of the node's one QUIC connection to
-	// this peer, shared by the peer's attachments to every overlay.
+	attached *peerOverlayRefs
+}
+
+// Overlay handles can outlive their ADNL generation. Keep their QUIC route
+// and candidate send priority shared until the last handle is released.
+type peerOverlayRefs struct {
+	count        int
 	prioritySend quicPrioritySendLatch
 }
 
@@ -407,6 +413,19 @@ func (p *peerPool) acquireOverlay(pooled *pooledPeer, receiver *overlay.Broadcas
 
 	pooled.refs++
 	pooled.adnlOverlayRefs[adnlOverlay]++
+	if pooled.attached == nil {
+		pooled.attached = p.attachments[pooled.id]
+		if pooled.attached == nil {
+			pooled.attached = &peerOverlayRefs{}
+		}
+	}
+	if pooled.attached.count == 0 {
+		if p.attachments == nil {
+			p.attachments = make(map[PeerID]*peerOverlayRefs)
+		}
+		p.attachments[pooled.id] = pooled.attached
+	}
+	pooled.attached.count++
 	pooled.rldpOverlayRefs[rldpOverlay]++
 	if fixedMember {
 		pooled.fixedMemberRefs++
@@ -432,6 +451,10 @@ func (p *peerPool) releaseOverlay(pooled *pooledPeer, adnlOverlay *overlay.ADNLO
 	// Detach zero-ref wrappers before releasing the pool lock. Otherwise a
 	// concurrent acquire can reuse the same wrapper in the gap and a stale
 	// Close would detach the live generation.
+	pooled.attached.count--
+	if pooled.attached.count == 0 {
+		delete(p.attachments, pooled.id)
+	}
 	if refs := pooled.adnlOverlayRefs[adnlOverlay]; refs <= 1 {
 		delete(pooled.adnlOverlayRefs, adnlOverlay)
 		adnlOverlay.Close()

@@ -2191,3 +2191,35 @@ func TestArchivePeerZeroStateProbeRecordsAvailabilityOnly(t *testing.T) {
 		t.Fatalf("missing zero-state probe error = %v, want not available", err)
 	}
 }
+
+func TestArchiveQUICPeerSurvivesADNLDisconnect(t *testing.T) {
+	sub := testOverlaySubscription(&overlaySubscription{spec: overlaySpec{UseQUIC: true}, log: discardLogger()})
+	pool := testArchiveOfferPool(t, sub)
+	shard := archive.ShardID{Workchain: -1, Shard: topShard}
+	peer := testArchiveCandidate("archive with closed ADNL")
+	peer.route = newTestPeerRoute("127.0.0.1:22000")
+	wire, conn := newTestOverlayWrapper()
+	peer.overlay = wire
+	result := provenArchiveScoutResult(t, pool, shard, testArchiveHealthyBytesPerSecond)
+	conn.Close()
+	if !pool.admitArchiveOnlyPeer(peer, result).admitted {
+		t.Fatal("discarded a successful QUIC probe after ADNL closed")
+	}
+	pool.noteArchiveDownload(shard, peer, 1<<20, time.Second)
+	pool.pruneClosedPeers()
+	if got := pool.candidates(shard); len(got) != 1 || got[0] != peer {
+		t.Fatalf("missing archive source after pruning: %v", got)
+	}
+	if got, reason := pool.peerIfAvailable(shard, peer.id, time.Now()); reason != "" || got != peer {
+		t.Fatalf("lost selected archive source: %q", reason)
+	}
+	release, ok := pool.acquire(peer)
+	if !ok {
+		t.Fatal("could not lease archive source for the next package")
+	}
+	release()
+	pool.rememberTransportBlocked(peer.id)
+	if got := pool.candidates(shard); len(got) != 0 {
+		t.Fatal("archive source in transport backoff still selected")
+	}
+}

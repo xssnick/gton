@@ -73,6 +73,7 @@ func (a *zeroStateSnapshotArtifact) Cleanup() error {
 }
 
 type stagedStateFile struct {
+	sourceID       PeerID
 	effectiveShard int64
 	peerAddr       string
 	path           string
@@ -1156,6 +1157,9 @@ func (d persistentStateSnapshotDownloader) stagePersistentStateFile(
 	}
 
 	success = true
+	if d.providers != nil {
+		d.providers.remember(candidate.peer)
+	}
 	n.log.Info().
 		Str("peer", candidate.peer.addr).
 		Str("block", formatPersistentStateBlockRef(d.block, candidate.id.EffectiveShard)).
@@ -1165,6 +1169,7 @@ func (d persistentStateSnapshotDownloader) stagePersistentStateFile(
 		Msg("state snapshot stored to states file")
 
 	return &stagedStateFile{
+		sourceID:       candidate.peer.id,
 		effectiveShard: candidate.id.EffectiveShard,
 		peerAddr:       candidate.peer.addr,
 		path:           path,

@@ -480,3 +480,67 @@ func assertPrivateNetworkDelivery(
 		t.Fatalf("wait for private network delivery: %v", ctx.Err())
 	}
 }
+
+func TestQUICOverlaySurvivesADNLDisconnect(t *testing.T) {
+	harness := startPrivateNetworkLoopback(t)
+	local, remote := harness.node, harness.remote
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	cfg := PrivateOverlayConfig{
+		FullID:  []byte("quic peer lifetime"),
+		Members: []PeerID{local.LocalID(), remote.LocalID()},
+		UseQUIC: true,
+	}
+	messages := make(chan privateNetworkDelivery, 1)
+	remoteHandle := openPrivateNetworkLoopbackOverlay(t, remote.privateOverlays, cfg, messages, nil)
+	localHandle := openPrivateNetworkLoopbackOverlay(t, local.privateOverlays, cfg, nil, nil)
+	connectPrivateNetworkLoopbackPeer(t, remoteHandle, local)
+	connectPrivateNetworkLoopbackPeer(t, localHandle, remote)
+
+	checkQuery := func() {
+		t.Helper()
+		var answer Capabilities
+		if err := localHandle.Query(ctx, remote.LocalID(), 1024, GetCapabilities{}, &answer); err != nil || answer.VersionMajor != 17 {
+			t.Fatalf("QUIC query returned %+v, err = %v", answer, err)
+		}
+	}
+	checkQuery()
+	peer, err := localHandle.peer(remote.LocalID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	localHandle.sub.mx.Lock()
+	base := peer.overlay.ADNL
+	localHandle.sub.mx.Unlock()
+	base.Close()
+	if !localHandle.sub.peerReadyForMaintenance(ctx, peer) || localHandle.sub.peerByID(peer.id) != peer {
+		t.Fatal("closing ADNL dropped a working QUIC member")
+	}
+	checkQuery()
+
+	cfg.FullID = []byte("new roster on retained QUIC path")
+	openPrivateNetworkLoopbackOverlay(t, remote.privateOverlays, cfg, nil, nil)
+	second := openPrivateNetworkLoopbackOverlay(t, local.privateOverlays, cfg, nil, nil)
+	inherited, err := second.peer(peer.id)
+	if err != nil || inherited.prioritySend != peer.prioritySend {
+		t.Fatalf("new overlay did not share the established QUIC path and its send priority: %v", err)
+	}
+	var answer Capabilities
+	if err := second.Query(ctx, peer.id, 1024, GetCapabilities{}, &answer); err != nil || answer.VersionMajor != 17 {
+		t.Fatalf("query on inherited QUIC path: %+v, %v", answer, err)
+	}
+
+	if err := localHandle.SendRLDPMessage(ctx, peer.id, GetCapabilities{}); err != nil {
+		t.Fatalf("send on renewed ADNL generation: %v", err)
+	}
+	boxed, err := tl.Serialize(GetCapabilities{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPrivateNetworkDelivery(t, ctx, messages, local.LocalID(), boxed)
+	if got := localHandle.sub.peerByID(peer.id); got != peer {
+		t.Fatal("renewing ADNL replaced the QUIC member")
+	}
+	checkQuery()
+}

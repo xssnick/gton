@@ -43,9 +43,17 @@ func TestTableSurvivesTransportChurn(t *testing.T) {
 
 	var id testPeerID
 	id[0] = 0x11
-	table.Get(id).SetQUICAddress("10.0.0.7:31303")
-	if got := table.Get(id).QUICAddress(); got != "10.0.0.7:31303" {
+	if got := table.KnownQUICAddress(id); got != "" || table.Size() != 0 {
+		t.Fatal("an unrecognised peer acquired a route on lookup")
+	}
+	route := table.Get(id)
+	route.SetQUICAddress("10.0.0.7:31303")
+	if got := table.KnownQUICAddress(id); got != "10.0.0.7:31303" {
 		t.Fatalf("quic address = %q, want it to survive transport churn", got)
+	}
+	route.MarkQUICAddressStale()
+	if got := table.KnownQUICAddress(id); got != "" {
+		t.Fatalf("stale QUIC endpoint returned for dialing: %q", got)
 	}
 }
 

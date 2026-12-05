@@ -204,7 +204,7 @@ func (s *overlaySubscription) seedFastSyncLiveness(ids []PeerID) {
 	connected := make([]PeerID, 0, len(ids))
 	for _, id := range ids {
 		peer := s.peerByID(id)
-		if peer == nil || !peer.hasOpenConnection() {
+		if peer == nil || s.queryConnectionClosed(peer, nil) {
 			continue
 		}
 		connected = append(connected, id)
@@ -554,7 +554,7 @@ func (s *overlaySubscription) fastSyncQueryCandidates(
 			return nil
 		}
 		peer := s.peerByID(id)
-		if peer == nil || !peer.hasOpenConnection() {
+		if peer == nil || s.queryConnectionClosed(peer, nil) {
 			s.fastSync.setPeerAlive(id, false)
 			continue
 		}

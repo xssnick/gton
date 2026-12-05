@@ -10,7 +10,6 @@ import (
 
 	tnstore "github.com/xssnick/gton/service/storage"
 
-	"github.com/xssnick/tonutils-go/adnl"
 	tonnodeapi "github.com/xssnick/tonutils-go/adnl/node"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton"
@@ -70,7 +69,7 @@ func (s *overlaySubscription) finishPeerQueryOperation(peer *overlayPeer, err er
 		if err == nil {
 			return
 		}
-		if errors.Is(err, adnl.ErrPeerConnClosed) || !peer.hasOpenConnection() {
+		if s.queryConnectionClosed(peer, err) {
 			s.removePeerIfCurrent(peer)
 			return
 		}
@@ -601,7 +600,7 @@ func (s *overlaySubscription) handlePeerQueryFailure(peer *overlayPeer, err erro
 		return
 	}
 
-	if errors.Is(err, adnl.ErrPeerConnClosed) || !peer.hasOpenConnection() {
+	if s.queryConnectionClosed(peer, err) {
 		s.removePeerIfCurrent(peer)
 		return
 	}

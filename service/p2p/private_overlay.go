@@ -385,7 +385,52 @@ func (o *PrivateOverlay) SendRLDPMessage(
 	if err != nil {
 		return err
 	}
-	return peer.rldpOverlay.SendCustomMessage(ctx, message)
+	if !o.sub.spec.UseQUIC {
+		return peer.rldpOverlay.SendCustomMessage(ctx, message)
+	}
+
+	// A QUIC member stays attached when ADNL closes. Renew the UDP binding
+	// on demand for callers that explicitly choose RLDP.
+	o.sub.mx.Lock()
+	wire := peer.rldpOverlay
+	open := peer.hasOpenADNLConnection()
+	addr := peer.overlay.RemoteAddr()
+	o.sub.mx.Unlock()
+	if open && addr != "" {
+		return wire.SendCustomMessage(ctx, message)
+	}
+
+	if addr == "" {
+		addr = peer.adnlAddr
+	}
+	endpoint := peerEndpoint{adnlAddr: addr, quicAddr: peer.route.QUICAddress()}
+	if endpoint.adnlAddr == "" {
+		endpoint, err = o.sub.resolvePeerEndpoint(ctx, peerID)
+		if err != nil {
+			return err
+		}
+		if endpoint.adnlAddr == "" {
+			return errors.New("private overlay peer has no UDP endpoint for RLDP")
+		}
+	}
+	pooled, release, err := o.sub.node.acquirePeerEndpoint(peerID, endpoint, peer.pub)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	o.sub.mx.Lock()
+	if o.sub.peers[peerID] != peer || o.sub.inactive || o.sub.removed {
+		o.sub.mx.Unlock()
+		return ErrPrivateOverlayPeerNotFound
+	}
+	oldRelease := o.sub.refreshQUICPeerADNLLocked(peer, pooled)
+	wire = peer.rldpOverlay
+	o.sub.mx.Unlock()
+	if oldRelease != nil {
+		oldRelease()
+	}
+	return wire.SendCustomMessage(ctx, message)
 }
 
 func (o *PrivateOverlay) SendRLDPMessageRaw(

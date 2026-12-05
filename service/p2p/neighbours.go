@@ -15,7 +15,7 @@ func (s *overlaySubscription) neighbourPeerSnapshots() []*overlayPeer {
 	peers := make([]*overlayPeer, 0, len(s.neighbours))
 	for _, id := range s.neighbours {
 		peer := s.peers[id]
-		if peer == nil || !peer.hasOpenConnection() {
+		if peer == nil || s.queryConnectionClosed(peer, nil) {
 			continue
 		}
 		peers = append(peers, peer)
@@ -71,7 +71,7 @@ func (s *overlaySubscription) pruneNeighboursLocked() {
 		// A nil peer is a neighbour whose roster entry is gone; every keeper of
 		// the neighbours invariant funnels through this prune, so drop it here
 		// instead of letting later iterations dereference it.
-		if peer == nil || !peer.isAliveKnownOverlayPeer(now) || !peer.hasOpenConnection() {
+		if peer == nil || !s.isAliveKnownOverlayPeer(peer, now) {
 			if s.lastPingedNeighbour == id {
 				s.lastPingedNeighbour = PeerID{}
 			}
