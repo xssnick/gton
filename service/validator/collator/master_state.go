@@ -211,17 +211,10 @@ func (c *collation) buildMasterStateAndBlockParts() (blockParts, error) {
 	if err != nil {
 		return blockParts{}, fmt.Errorf("serialize masterchain state: %w", err)
 	}
-	// One pass produces both the update and the shared, trace-free state; see
-	// buildShardStateAndBlockParts for why the published root comes from here.
-	stateUpdate, stateRoot, memoCells, err := c.usage.CreateMerkleUpdateAppliedSized(
-		stateRoot,
-		c.builder.updateMemoHint(MetricChainMasterchain),
-		collationParallelism,
-	)
+	stateUpdate, stateRoot, err := c.createStateUpdate(stateRoot, MetricChainMasterchain)
 	if err != nil {
 		return blockParts{}, fmt.Errorf("create masterchain state update: %w", err)
 	}
-	c.updateMemoCells = memoCells
 
 	inMessages, err := c.inMessages.ToCell()
 	if err != nil {

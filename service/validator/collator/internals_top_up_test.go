@@ -148,7 +148,7 @@ func TestMediumMarkClearsOnlyALimitLatch(t *testing.T) {
 		collatedData: limitThresholds{1, 1 << 30, 1 << 31, 1 << 32},
 	}
 	newStatus := func() *blockLimitStatus {
-		return newBlockLimitStatus(roomy, 0, nil, 0, 0)
+		return newBlockLimitStatus(roomy, 0, nil, 0, 0, false)
 	}
 
 	byLimit := &collation{limits: newStatus(), blockFull: true}
@@ -177,7 +177,7 @@ func TestTopUpDoesNotTreatTruncatedCutAsPageable(t *testing.T) {
 	c := &collation{
 		ctx:       t.Context(),
 		req:       collationRequest{internals: &msgpool.Cut{More: true}},
-		limits:    newBlockLimitStatus(roomy, 0, nil, 0, 0),
+		limits:    newBlockLimitStatus(roomy, 0, nil, 0, 0, false),
 		queueSize: skipExternalsQueueSize + 1,
 		blockFull: true,
 	}

@@ -249,7 +249,7 @@ func advanceCandidateRequestApplyingUpdate(t *testing.T, req ShardRequest) Shard
 	if err != nil {
 		t.Fatal(err)
 	}
-	stateRoot, err := cell.ApplyMerkleUpdate(req.Previous.State.WithoutTrace(), candidate.StateUpdate)
+	stateRoot, err := cell.ApplyAnyMerkleUpdate(context.Background(), req.Previous.State.WithoutTrace(), candidate.StateUpdate)
 	if err != nil {
 		t.Fatal(err)
 	}

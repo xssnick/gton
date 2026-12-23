@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xssnick/gton/service/validator/collator"
 	"github.com/xssnick/gton/service/validator/simplex"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -303,7 +304,7 @@ func TestValidatedCandidateStateCarriesBackTheLiveSuccessor(t *testing.T) {
 		t.Fatal("the token does not open for the state it was built over, so the fixture is wrong")
 	}
 
-	prepared, err := cell.PrepareMerkleUpdatePlanned(fixture.update)
+	prepared, err := collator.PrepareStateUpdate(fixture.update, true)
 	if err != nil {
 		t.Fatal(err)
 	}

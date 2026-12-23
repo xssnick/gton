@@ -1,6 +1,7 @@
 package collator
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/xssnick/tonutils-go/tlb"
@@ -125,17 +126,18 @@ func provenPredecessorStates(
 // statistics and queue here rather than trusting the earlier decode is the
 // point: the reference validator reads them off the virtualized state too, so a
 // proof that omits one has to fail on this node as well.
-func (p *preparedValidationCandidate) bindProofBackedState(oldRoot *cell.Cell) error {
+func (p *preparedValidationCandidate) bindProofBackedState(ctx context.Context, oldRoot *cell.Cell) error {
 	if p.verified.stateUpdate == nil {
 		return fmt.Errorf("%w: prepared candidate state update is absent", ErrInvalidInput)
 	}
-	stateRoot, err := p.verified.stateUpdate.ApplyTo(oldRoot.WithoutTrace())
+	// For a compact update this apply is the verdict, and it is given over the
+	// proof on purpose: a bitmap bit that descends into a cell the collated proof
+	// pruned fails here with cell.ErrMerkleUpdateSourcePruned, as it fails the
+	// reference with VmVirtError, and rejects the candidate. The proof cells are
+	// resident, so no load can fail locally on this path.
+	stateRoot, err := p.verified.stateUpdate.ApplyTo(ctx, oldRoot.WithoutTrace())
 	if err != nil {
-		return fmt.Errorf(
-			"%w: apply candidate state update to the proven predecessor: %v",
-			ErrInvalidInput,
-			err,
-		)
+		return candidateStateUpdateError("apply candidate state update to the proven predecessor", err)
 	}
 
 	var state tlb.ShardStateUnsplit

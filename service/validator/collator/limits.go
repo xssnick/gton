@@ -98,13 +98,12 @@ type proofEstimatorShard struct {
 	_ [64]byte
 }
 
-// proofEstimatorShardOf picks a shard from the LAST byte of the hash, because
-// proofCellFingerprint reads the first four. Sharding on a byte the fingerprint
-// reads would leave every fingerprint within a shard sharing its low bits, and
-// the slot index is the fingerprint masked: the table would use one slot in
-// sixteen and probe runs would grow without bound. The read set makes the same
-// split the other way round, sharding on byte 0 and fingerprinting bytes 1-4
-// (readset.go readSetFingerprint).
+// proofEstimatorShardOf picks a shard from the LAST byte of the hash, a byte
+// cell.TableFingerprint does not read, so the slot position inside a shard owes
+// nothing to the split. The shard is read from the hash unkeyed, unlike the
+// slot: whoever writes the cells can therefore steer them all into one shard,
+// which costs the lanes that shard's lock and nothing more, because the probes
+// inside it stay keyed.
 func proofEstimatorShardOf(hash cell.Hash) int {
 	return int(hash[len(hash)-1]) & (proofEstimatorShards - 1)
 }
@@ -300,10 +299,16 @@ func (e *proofSizeEstimator) addExecutionRead(loaded *cell.Cell) {
 
 // proofSeenHashSet is the estimator's dedup memo as an open-addressed table
 // rather than a map[cell.Hash]bool: the key is already a cryptographic hash, so
-// a slot carries four of its bytes as a fingerprint and the full 32-byte
+// a slot carries its four-byte cell.TableFingerprint and the full 32-byte
 // compare runs only on a candidate hit. Never a truncated compare — the set
 // decides how many bytes a message is charged, so a collision that passed for
 // equality would change which messages the block admits.
+//
+// The fingerprint is keyed per process, because the hashes are not ours: they
+// are cells of contract storage and message bodies, and a slot read straight
+// from their bytes let a sender chain a transaction's worth of cells into one
+// probe run. Nothing here follows slot order — entries are numbered as they
+// arrive and the byte total is a sum — so the key cannot reach the estimate.
 //
 // Modelled on cell_storage_stat.go's storageSeenSet, not shared with it: that
 // table is keyed by *Cell and compares through the cell's own cached hash,
@@ -320,7 +325,7 @@ func (e *proofSizeEstimator) addExecutionRead(loaded *cell.Cell) {
 // it stores — at 28k entries that churn alone outweighed everything the table
 // saves over the map.
 type proofSeenHashSet struct {
-	// slots hold proofCellFingerprint(hash)<<32 | (index+1)<<3 | flags; zero is
+	// slots hold cell.TableFingerprint(hash)<<32 | (index+1)<<3 | flags; zero is
 	// empty. See the proofSeen* flags for what the three bits mean.
 	slots  []uint64
 	hashes [][]cell.Hash
@@ -401,7 +406,7 @@ func (s *proofSeenHashSet) observe(hash cell.Hash, set, clear uint64) uint64 {
 	if s.slots == nil {
 		s.slots = make([]uint64, 64)
 	}
-	fingerprint := proofCellFingerprint(hash)
+	fingerprint := cell.TableFingerprint(hash)
 	mask := len(s.slots) - 1
 	pos := int(fingerprint) & mask
 	for {
@@ -441,7 +446,7 @@ func (s proofSeenHashSet) flags(hash cell.Hash) uint64 {
 	if len(s.slots) == 0 {
 		return 0
 	}
-	fingerprint := proofCellFingerprint(hash)
+	fingerprint := cell.TableFingerprint(hash)
 	mask := len(s.slots) - 1
 	pos := int(fingerprint) & mask
 	for range s.slots {
@@ -520,6 +525,22 @@ func merkleUpdateSourceShape(update *cell.Cell) (proofSeenHashSet, error) {
 	return shape, nil
 }
 
+// compactUpdateSourceCells is merkleUpdateSourceShape for a compact update: the
+// predecessor cells whose bitmap bit is 1, which applying the update loads.
+// Only the ones the collated proof would not select anyway are kept, so the
+// second lookup of the selection predicate runs against a table that is empty
+// whenever execution read everything the update reuses — the ordinary case.
+func compactUpdateSourceCells(visited []cell.Hash, loaded *proofLoadedHashes) proofSeenHashSet {
+	var extra proofSeenHashSet
+	for i := range visited {
+		if !loaded.loaded(visited[i]) {
+			extra.observe(visited[i], proofSeenSelected, 0)
+		}
+	}
+
+	return extra
+}
+
 // proofLoadedHashes is the estimator's seen set as one lookup across its shards.
 type proofLoadedHashes struct {
 	shards [proofEstimatorShards]proofSeenHashSet
@@ -576,13 +597,6 @@ func (s *proofSeenHashSet) grow() {
 		}
 		s.slots[pos] = slot
 	}
-}
-
-func proofCellFingerprint(hash cell.Hash) uint32 {
-	return uint32(hash[0]) |
-		uint32(hash[1])<<8 |
-		uint32(hash[2])<<16 |
-		uint32(hash[3])<<24
 }
 
 // size is nil-safe: the masterchain path carries no estimator, and reading zero
@@ -1012,10 +1026,18 @@ func (s *blockLimitStatus) applyAttempt(attempt collationAttempt) {
 }
 
 type blockLimitStatus struct {
-	limits           blockLimits
-	startLT          uint64
-	usage            *cell.ReadSet
-	storage          *cell.CellStorageStat
+	limits  blockLimits
+	startLT uint64
+	usage   *cell.ReadSet
+	storage *cell.CellStorageStat
+	// updateRight is set for a block that carries a compact state update, and
+	// only then. It takes every addProof in place of storage.AddProof, exactly
+	// as BlockLimitStatus::add_proof does with compact_merkle_update set
+	// (crypto/block/block.h): the state update's whole contribution to the
+	// estimate is the right side this stat counts, and storage holds only what
+	// AddCell put there. Neither the old-state bitmap nor the update header is
+	// estimated, as in the reference.
+	updateRight      *cell.CompactMerkleUpdateRightStat
 	accountPaths     accountPathSizeEstimator
 	accountPathBytes uint64
 
@@ -1047,19 +1069,32 @@ type blockLimitStatus struct {
 // cells outside the read set — the counts the previous build reported. Both are
 // capacities; zero simply means the tables grow as they fill, which is what the
 // first build of a chain does.
+//
+// compactUpdate says the block will carry a compact state update (global
+// version 19 and later). expectedProofCells then sizes the update's right-side
+// stat, whose cell count is what such a build reports in that slot.
 func newBlockLimitStatus(
 	limits blockLimits,
 	startLT uint64,
 	usage *cell.ReadSet,
 	expectedCells, expectedProofCells int,
+	compactUpdate bool,
 ) *blockLimitStatus {
-	return &blockLimitStatus{
+	status := &blockLimitStatus{
 		limits:  limits,
 		startLT: startLT,
 		endLT:   startLT,
 		usage:   usage,
-		storage: cell.NewCellStorageStatSized(expectedCells, expectedProofCells),
 	}
+	if compactUpdate {
+		status.storage = cell.NewCellStorageStatSized(expectedCells, 0)
+		status.updateRight = cell.NewCompactMerkleUpdateRightStatSized(usage, expectedProofCells)
+		status.accountPaths.compact = true
+	} else {
+		status.storage = cell.NewCellStorageStatSized(expectedCells, expectedProofCells)
+	}
+
+	return status
 }
 
 // estimatedBytes is the canonical block size estimate the limit classes are
@@ -1068,9 +1103,14 @@ func newBlockLimitStatus(
 // weighed in instead.
 func (s *blockLimitStatus) estimatedBytes() uint64 {
 	stat := s.storage.TotalStat()
-	return uint64(2000) + stat.Bits/8 + stat.Cells*12 + stat.InternalRefs*3 +
+	total := uint64(2000) + stat.Bits/8 + stat.Cells*12 + stat.InternalRefs*3 +
 		stat.ExternalRefs*40 + s.accountPathBytes + s.transactions*200 +
 		s.extraOutMsgs*300 + s.publicLibraryDiff*700 + s.pendingDescriptors*160
+	if s.updateRight != nil {
+		total += s.updateRight.EstimateSize()
+	}
+
+	return total
 }
 
 // rebuildEstimate is the estimate a size-limit rebuild must do its arithmetic
@@ -1084,19 +1124,79 @@ func (s *blockLimitStatus) rebuildEstimate() uint64 {
 }
 
 func (s *blockLimitStatus) addProof(root *cell.Cell) error {
+	if s.updateRight != nil {
+		return s.updateRight.AddRoot(root)
+	}
 	return s.storage.AddProof(root, s.usage)
+}
+
+// settleUpdateEstimate brings the compact update's estimate in line with what
+// the generator will emit for the record as it stands now. The right-side stat
+// costs a cell when a walk reaches it and does not walk below a cell it has
+// already seen, while the generator prunes by what the read set holds when the
+// update is built: a cell built equal to a predecessor cell before anything
+// around that predecessor cell was read stays at its body size, which can be
+// below the pruned branch that is emitted for it. So the stat is re-asked
+// before each decision that has to hold for the finished block — the end of
+// admission and the final estimate — and not on every admission check: it is
+// one read-set lookup per body cell, and admission asks hundreds of times a
+// block.
+func (s *blockLimitStatus) settleUpdateEstimate() {
+	if s.updateRight != nil {
+		s.updateRight.Recheck()
+	}
+}
+
+// cellCounts reports how many cells the storage walk and the state-update walk
+// reached, for the next build of the chain to size its tables from. In compact
+// mode the second figure is the right-side stat's.
+func (s *blockLimitStatus) cellCounts() (cells, updateCells int) {
+	storageCells, proofCells := s.storage.CellCounts()
+	if s.updateRight != nil {
+		return int(storageCells), s.updateRight.Cells()
+	}
+
+	return int(storageCells), int(proofCells)
 }
 
 // accountPathSizeEstimator counts the union of predecessor ShardAccounts paths
 // with the same weights estimatedBytes applies to a real proof walk. A child is
-// initially a 40-byte external boundary; if another changed account descends
-// into it, the boundary is replaced by that child's loaded-cell cost.
+// initially an external boundary; if another changed account descends into it,
+// the boundary is replaced by that child's loaded-cell cost.
+//
+// The weights are those of the walk it stands in for. For a classic update that
+// is CellStorageStat.AddProof: 12 bytes and the data of a cell, 3 for an edge
+// onto a cell the proof carries, 40 for an edge that leaves it. For a compact
+// update it is CompactMerkleUpdateRightStat: a rebuilt path cell costs its
+// serialized body and 3 per reference, a predecessor subtree below it costs one
+// pruned branch however many edges lead to it, and a further edge onto a cell
+// already carried costs nothing, because the reference is part of the parent's
+// body.
 type accountPathSizeEstimator struct {
-	seen  proofSeenHashSet
-	bytes uint64
+	seen    proofSeenHashSet
+	bytes   uint64
+	compact bool
+	// named holds every hash a compact window has already paid for, as a
+	// pruned branch or as a body, and outlives the windows. The right-side stat
+	// keeps one entry per hash for the whole collation: a predecessor subtree
+	// named again by a later sample of the dictionary root, or a path cell
+	// rebuilt by an earlier sample and left alone since, adds nothing the
+	// second time. Unused for a classic update, where every sampled proof walk
+	// charges its external edges anew.
+	named proofSeenHashSet
 }
 
+// compactAccountPathBoundaryBytes is the pruned branch a compact update names
+// an untouched predecessor subtree by: 4 + (32 + 2) per hash, and a state cell
+// below ShardAccounts has one.
+const compactAccountPathBoundaryBytes = uint64(4 + 32 + 2)
+
 func (e *accountPathSizeEstimator) addLoadedCell(loaded *cell.Cell) {
+	if e.compact {
+		e.addLoadedCellCompact(loaded)
+		return
+	}
+
 	hash := loaded.HashKey()
 	prior := e.seen.observe(hash, proofSeenLoaded, proofSeenBoundary)
 	if prior&proofSeenLoaded != 0 {
@@ -1127,13 +1227,52 @@ func (e *accountPathSizeEstimator) addLoadedCell(loaded *cell.Cell) {
 	}
 }
 
+// addLoadedCellCompact is addLoadedCell with the weights of
+// CompactMerkleUpdateRightStat. In the window's set proofSeenBoundary marks a
+// child this window paid a pruned branch for — the only kind that is given back
+// when a later path of the same window descends into it — and
+// proofSeenSelected one it met and owed nothing for.
+func (e *accountPathSizeEstimator) addLoadedCellCompact(loaded *cell.Cell) {
+	hash := loaded.HashKey()
+	prior := e.seen.observe(hash, proofSeenLoaded, proofSeenBoundary|proofSeenSelected)
+	if prior&proofSeenLoaded != 0 {
+		return
+	}
+	if prior&proofSeenBoundary != 0 {
+		e.bytes -= compactAccountPathBoundaryBytes
+	}
+	e.named.observe(hash, proofSeenLoaded, 0)
+
+	// The rebuilt cell's serialized body, and 3 bytes for each reference in it.
+	// What a reference points at is carried once, whatever number of edges
+	// reach it.
+	e.bytes += (uint64(loaded.BitsSize())+23)>>3 + uint64(loaded.RefsNum())*3
+	for i := 0; i < int(loaded.RefsNum()); i++ {
+		ref := loaded.MustRefHashAt(i)
+		if e.seen.flags(ref) != 0 {
+			continue
+		}
+		if e.named.observe(ref, proofSeenBoundary, 0) != 0 {
+			e.seen.observe(ref, proofSeenSelected, 0)
+			continue
+		}
+		e.seen.observe(ref, proofSeenBoundary, 0)
+		e.bytes += compactAccountPathBoundaryBytes
+	}
+}
+
 func (e *accountPathSizeEstimator) satisfyReference(hash cell.Hash) {
 	prior := e.seen.flags(hash)
 	if prior == 0 || prior&proofSeenLoaded != 0 {
 		return
 	}
-	e.seen.observe(hash, proofSeenLoaded, proofSeenBoundary)
-	e.bytes -= 40
+	e.seen.observe(hash, proofSeenLoaded, proofSeenBoundary|proofSeenSelected)
+	switch {
+	case !e.compact:
+		e.bytes -= 40
+	case prior&proofSeenBoundary != 0:
+		e.bytes -= compactAccountPathBoundaryBytes
+	}
 }
 
 func (e *accountPathSizeEstimator) reset() {

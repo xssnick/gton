@@ -591,20 +591,15 @@ func parseAcceptedBlock(
 	if parsed.StateUpdate == nil {
 		return nil, nil, fmt.Errorf("validator block acceptance: block %s has no state update", storage.FormatBlockRef(id))
 	}
-	var stateUpdate cell.Slice
-	if err = parsed.StateUpdate.BeginParseInto(&stateUpdate); err != nil {
+	// Either format, by the cell's own kind and never by the global version, as
+	// AcceptBlockQuery::create_new_proof reads it through
+	// AnyMerkleUpdate::unpack_validate_header. For a compact update this loads
+	// the right Merkle proof child and binds the header's new hash to it.
+	if _, err = cell.UnpackMerkleUpdateHeader(parsed.StateUpdate); err != nil {
 		return nil, nil, fmt.Errorf(
-			"validator block acceptance: load state update for %s: %w",
+			"validator block acceptance: invalid Merkle update in block %s: %w",
 			storage.FormatBlockRef(id),
 			err,
-		)
-	}
-	const merkleUpdateBits = 8 + 256 + 256 + 16 + 16
-	if stateUpdate.BaseCell().GetType() != cell.MerkleUpdateCellType ||
-		stateUpdate.BitsLeft() != merkleUpdateBits || stateUpdate.RefsNum() != 2 {
-		return nil, nil, fmt.Errorf(
-			"validator block acceptance: invalid Merkle update shape for %s",
-			storage.FormatBlockRef(id),
 		)
 	}
 	var valueFlow cell.Slice
@@ -763,7 +758,11 @@ func validateAcceptedBlockHeader(id ton.BlockIDExt, block *tlb.Block) error {
 	if header.PrevVertRef != nil {
 		return errors.New("validator block acceptance: ordinary block has a vertical predecessor")
 	}
-	if header.Flags&^uint32(1) != 0 {
+	// block.tlb: flags:(## 8) { flags <= 3 }. Bit 1 selects the block file
+	// serialization without per-cell hashes. Whether it matches the global
+	// version is a candidate validation rule (ValidateQuery) and is deliberately
+	// not repeated for an accepted block, as in AcceptBlockQuery.
+	if header.Flags > 3 {
 		return fmt.Errorf("validator block acceptance: unsupported block header flags %02x", header.Flags)
 	}
 	if (header.Flags&1 != 0) != (header.GenSoftware != nil) {

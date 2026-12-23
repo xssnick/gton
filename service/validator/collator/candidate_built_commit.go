@@ -249,13 +249,15 @@ func newBuiltCandidate(
 		liveParents = append(liveParents, parent.State)
 	}
 
-	source, err := stateUpdate.PeekRef(0)
+	// The root the update applies to, in either format: the predecessor state,
+	// or the synthetic merged root over two of them.
+	updateHeader, err := cell.UnpackMerkleUpdateHeader(stateUpdate)
 	if err != nil {
 		return nil
 	}
 
 	built := &builtCandidate{
-		live:        LiveSuccessorState{root: state, parents: liveParents, source: source.HashKeyAt(0)},
+		live:        LiveSuccessorState{root: state, parents: liveParents, source: updateHeader.OldHash},
 		root:        root,
 		collated:    collated,
 		startLT:     startLT,

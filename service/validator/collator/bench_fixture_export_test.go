@@ -31,7 +31,12 @@ import (
 // It is skipped unless GTON_BENCH_FIXTURE_DIR names an output directory.
 
 type benchFixtureMeta struct {
-	Profile        string   `json:"profile"`
+	Profile string `json:"profile"`
+	// GlobalVersion is the version in the exported masterchain state's
+	// configuration, which decides the format of the block both sides produce:
+	// from 19 on a compact state update in a block written without per-cell
+	// hashes.
+	GlobalVersion  uint32   `json:"global_version"`
 	Shard          string   `json:"shard"`
 	GlobalID       int32    `json:"global_id"`
 	PrevShardBlock blockRef `json:"prev_shard_block"`
@@ -112,7 +117,14 @@ func TestExportBenchFixture(t *testing.T) {
 		t.Fatalf("collate fixture: %v", err)
 	}
 
+	// A fixture moved to another global version is a different fixture: it gets
+	// its own directory, so the one captured at the configuration's own version
+	// stays beside it.
 	out := filepath.Join(dir, name)
+	if version := benchGlobalVersion(t); version != 0 {
+		out = filepath.Join(dir, fmt.Sprintf("%s-gv%d", name, version))
+	}
+	assertCandidateBlockFormat(t, candidate, req.Masterchain.Config.globalVersion)
 	if err = os.MkdirAll(filepath.Join(out, "externals"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +145,7 @@ func TestExportBenchFixture(t *testing.T) {
 
 	meta := benchFixtureMeta{
 		Profile:        name,
+		GlobalVersion:  req.Masterchain.Config.globalVersion,
 		Shard:          fmt.Sprintf("%d:%016x", req.Shard.Workchain, uint64(req.Shard.Shard)),
 		GlobalID:       testConfigGlobalID(t, req.Masterchain.Config),
 		PrevShardBlock: toBlockRef(req.Previous.ID),
@@ -265,7 +278,7 @@ func benchFixtureRequest(tb testing.TB, profile benchProfile) (ShardRequest, *ce
 	// one the request names, and it has to be settled before the workload is
 	// built: the predecessor minted below references the masterchain block, and
 	// changing its identity afterwards puts the two references in conflict.
-	base := emptyCandidateRequest(tb)
+	base := benchAtGlobalVersion(tb, emptyCandidateRequest(tb))
 	mcBlock := benchMasterchainBlock(tb, base)
 	mcHash := mcBlock.HashKey()
 	base.Masterchain.ID.RootHash = mcHash[:]

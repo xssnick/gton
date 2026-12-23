@@ -440,7 +440,7 @@ func dispatchTestCollation(t testing.TB, queue *tlb.DispatchQueueAugDict, policy
 		gas:          loose,
 		ltDelta:      loose,
 		collatedData: loose,
-	}, 1_000, usage, 0, 0)
+	}, 1_000, usage, 0, 0, false)
 	oldQueue := &tlb.DispatchQueueAugDict{AugmentedDictionary: queue.Copy()}
 	c := &collation{
 		ctx:              context.Background(),

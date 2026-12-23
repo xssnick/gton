@@ -906,7 +906,9 @@ func (b *Builder) readSetHint(chain MetricChain) int {
 }
 
 // storageHints sizes the next build's storage stat: how many distinct ordinary
-// cells it walked and how many cells its proofs held outside the read set.
+// cells it walked and how many cells its proofs held outside the read set. For
+// a block with a compact state update the second figure is the cell count of
+// the update's right-side stat, which stands where the proof set does.
 func (b *Builder) storageHints(chain MetricChain) (cells, proofCells int) {
 	return int(b.storageCells[chain].Load()), int(b.storageProofCells[chain].Load())
 }

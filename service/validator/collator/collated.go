@@ -279,15 +279,11 @@ func verifyCollatedBlockState(
 		return root, nil
 	}
 
-	stateUpdate, err := collatedBlockStateUpdate(root)
+	stateHash, err := collatedBlockStateHash(root)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode %s collated block proof: %v", ErrInvalidInput, label, err)
 	}
-	stateProof, err := stateUpdate.PeekRef(1)
-	if err != nil {
-		return nil, fmt.Errorf("%w: load %s collated state hash: %v", ErrInvalidInput, label, err)
-	}
-	stateRoot := data.virtualRoots[stateProof.HashKeyAt(0)]
+	stateRoot := data.virtualRoots[stateHash]
 	if stateRoot == nil {
 		return nil, fmt.Errorf("%w: %s state proof is absent from full collated data", ErrInvalidInput, label)
 	}
@@ -481,15 +477,11 @@ func collatedStateRoot(data *verifiedCollatedData, id ton.BlockIDExt) (*cell.Cel
 		return root, nil
 	}
 
-	stateUpdate, err := collatedBlockStateUpdate(root)
+	stateHash, err := collatedBlockStateHash(root)
 	if err != nil {
 		return nil, fmt.Errorf("decode collated block proof: %w", err)
 	}
-	stateProof, err := stateUpdate.PeekRef(1)
-	if err != nil {
-		return nil, fmt.Errorf("load collated state hash: %w", err)
-	}
-	stateRoot := data.virtualRoots[stateProof.HashKeyAt(0)]
+	stateRoot := data.virtualRoots[stateHash]
 	if stateRoot == nil {
 		return nil, fmt.Errorf("%w: state proof is absent from full collated data", ErrCollatedRootNotFound)
 	}
@@ -497,43 +489,51 @@ func collatedStateRoot(data *verifiedCollatedData, id ton.BlockIDExt) (*cell.Cel
 	return stateRoot, nil
 }
 
-func collatedBlockStateUpdate(root *cell.Cell) (*cell.Cell, error) {
+// collatedBlockStateHash returns the hash of the state the block behind a
+// virtualized collated block proof produces, as unpack_block_state_proof does
+// with AnyMerkleUpdate::get_new_state_hash: read from the update's header, in
+// whichever format the block carries.
+func collatedBlockStateHash(root *cell.Cell) (cell.Hash, error) {
 	var loader cell.Slice
 	err := root.BeginParseInto(&loader)
 	if err != nil {
-		return nil, err
+		return cell.Hash{}, err
 	}
 	tag, err := loader.LoadUInt(32)
 	if err != nil || tag != blockTag {
-		return nil, fmt.Errorf("invalid block tag")
+		return cell.Hash{}, fmt.Errorf("invalid block tag")
 	}
 	if _, err = loader.LoadInt(32); err != nil {
-		return nil, fmt.Errorf("load block global id: %w", err)
+		return cell.Hash{}, fmt.Errorf("load block global id: %w", err)
 	}
 	if loader.BitsLeft() != 0 || loader.RefsNum() != 4 {
-		return nil, fmt.Errorf("invalid block proof shape")
+		return cell.Hash{}, fmt.Errorf("invalid block proof shape")
 	}
 	if _, err = loader.LoadRefCell(); err != nil {
-		return nil, fmt.Errorf("load block info reference: %w", err)
+		return cell.Hash{}, fmt.Errorf("load block info reference: %w", err)
 	}
 	if _, err = loader.LoadRefCell(); err != nil {
-		return nil, fmt.Errorf("load block value flow reference: %w", err)
+		return cell.Hash{}, fmt.Errorf("load block value flow reference: %w", err)
 	}
 	stateUpdate, err := loader.LoadRefCell()
 	if err != nil {
-		return nil, fmt.Errorf("load block state update reference: %w", err)
-	}
-	// Full collated block proofs prune unrelated subtrees, so only the shape is
-	// checked here; a deep Merkle-update validation would incorrectly reject
-	// those virtualized pruned branches.
-	if stateUpdate.GetType() != cell.MerkleUpdateCellType {
-		return nil, fmt.Errorf("invalid block state update")
+		return cell.Hash{}, fmt.Errorf("load block state update reference: %w", err)
 	}
 	if _, err = loader.LoadRefCell(); err != nil {
-		return nil, fmt.Errorf("load block extra reference: %w", err)
+		return cell.Hash{}, fmt.Errorf("load block extra reference: %w", err)
+	}
+	// Full collated block proofs prune unrelated subtrees, so only the header is
+	// validated here; a deep Merkle-update validation would incorrectly reject
+	// those virtualized pruned branches. For a MERKLE_UPDATE the header is the
+	// cell alone. A compact update's header is checked against its right
+	// MERKLE_PROOF child, which the proof therefore has to carry: one that
+	// pruned it is rejected here rather than trusted for a state hash.
+	header, err := cell.UnpackMerkleUpdateHeader(stateUpdate)
+	if err != nil {
+		return cell.Hash{}, fmt.Errorf("invalid block state update: %w", err)
 	}
 
-	return stateUpdate, nil
+	return header.NewHash, nil
 }
 
 func blockIDRootHash(id ton.BlockIDExt) (cell.Hash, error) {

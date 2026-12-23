@@ -34,23 +34,29 @@ type verifiedCandidate struct {
 	// read-only from then on; the candidate's life is its lifetime.
 	accountBlockIndex *accountBlockIndex
 	collated          verifiedCollatedData
-	// stateUpdate is block.StateUpdate with its verdict already decided, and —
-	// on the one path where a plan is replayed — its two update-side walks
-	// recorded once. cell.ValidateMerkleUpdate is never called again for this
-	// candidate: it takes only the update cell, so its verdict is a pure
-	// function of that cell and cannot change with the parent an apply is
-	// measured against.
+	// stateUpdate is block.StateUpdate with its parent-independent part decided.
+	// For a MERKLE_UPDATE that is the whole verdict — cell.ValidateMerkleUpdate
+	// takes only the update cell, so it is never called again for this candidate
+	// — and, on the one path where a plan is replayed, its two update-side walks
+	// recorded once. For a CompactMerkleUpdate it is the header alone: there the
+	// verdict is the apply against a concrete parent and nothing short of it.
 	//
 	// It is filled by bindConfig and is therefore nil until the masterchain
-	// config is known. That is deliberate: the walk that decides it is the most
-	// expensive thing here, it is reached only after the size limits have had
-	// their chance to refuse the candidate, and a node that is behind abandons
-	// whole attempts above this point.
+	// config is known. That is deliberate: the walk that decides a MERKLE_UPDATE
+	// is the most expensive thing here, it is reached only after the size limits
+	// have had their chance to refuse the candidate, a node that is behind
+	// abandons whole attempts above this point, and which of the two formats the
+	// candidate is allowed to carry is itself a function of that config.
 	//
-	// Applying still happens per parent: the source materialization check that
-	// descends the update's source proof against a real tree is exactly what a
-	// narrow parent fails, and the capsule re-runs it on every ApplyTo.
-	stateUpdate *cell.PreparedMerkleUpdate
+	// Applying still happens per parent, in both formats, and in neither is it
+	// a check that the parent is full. The source walk of a MERKLE_UPDATE and
+	// the bitmap walk of a compact one descend only the cells the update opens
+	// and reuse the rest by hash and depth, pruned boundaries included: a parent
+	// pruned where the update needs a cell fails, any other narrow parent
+	// succeeds. That is what lets the apply run over the collated proof, and why
+	// a caller that needs a full successor must supply a full parent rather than
+	// rely on the apply to refuse.
+	stateUpdate *PreparedStateUpdate
 	// shape is filled by the semantic replay from walks it performs anyway, so
 	// a caller that wants to report what it validated does not have to walk the
 	// block again. It is written by the replay's single-threaded phases only.
@@ -174,7 +180,7 @@ func verifyPreparedShardCandidate(
 				}
 				provenRoot = combined
 			}
-			if err := prepared.bindProofBackedState(provenRoot); err != nil {
+			if err := prepared.bindProofBackedState(ctx, provenRoot); err != nil {
 				return err
 			}
 		}
@@ -262,7 +268,7 @@ func verifyPreparedShardCandidate(
 	if err != nil {
 		return fmt.Errorf("prepare effective predecessor: %w", err)
 	}
-	if err = prepared.verifyStateTransition(predecessor.oldRoot); err != nil {
+	if err = prepared.verifyStateTransition(ctx, predecessor.oldRoot); err != nil {
 		return err
 	}
 	if err = verifyShardValueFlow(config, &predecessor, verified); err != nil {
@@ -634,7 +640,7 @@ func verifyPreparedMasterCandidate(
 	if err := verifyBlockLTDelta(config, header, true); err != nil {
 		return err
 	}
-	if err := prepared.verifyStateTransition(previous.State); err != nil {
+	if err := prepared.verifyStateTransition(ctx, previous.State); err != nil {
 		return err
 	}
 	masterState, err := loadMasterCandidateState(config, previousState, verified, req.Groups)
@@ -890,7 +896,10 @@ func verifyHeaderAndID(header *tlb.BlockHeader, candidate *Candidate) error {
 	if header.Version != 0 {
 		return fmt.Errorf("%w: unsupported block header version %d", ErrInvalidInput, header.Version)
 	}
-	if header.Flags&^uint32(1) != 0 {
+	// block.tlb: flags:(## 8) { flags <= 3 }, unconditionally. Whether bit 1 is
+	// the one this block must carry depends on the global version and is decided
+	// in bindConfig, once the reference masterchain config is known.
+	if header.Flags > 3 {
 		return fmt.Errorf("%w: unsupported block header flags %#x", ErrInvalidInput, header.Flags)
 	}
 	if (header.Flags&1 != 0) != (header.GenSoftware != nil) {
@@ -1039,8 +1048,12 @@ func verifyPredecessorState(
 		// not validate a predecessor's update at all — it takes the predecessor
 		// state from the manager, already accepted. On this path the walk was
 		// paid once per candidate we validate.
-		to, refErr := block.StateUpdate.PeekRef(1)
-		if refErr != nil || to.HashKeyAt(0) != previous.State.HashKeyAt(0) {
+		//
+		// The target is read from the update header, which is where both
+		// formats keep it: the second reference of a compact update is a Merkle
+		// proof cell, whose own hash is not the state's.
+		update, updateErr := cell.UnpackMerkleUpdateHeader(block.StateUpdate)
+		if updateErr != nil || update.CheckNewRoot(previous.State) != nil {
 			return tlb.ShardStateUnsplit{}, fmt.Errorf("%w: %s predecessor block does not produce supplied state", ErrInvalidInput, label)
 		}
 	}
@@ -1071,21 +1084,39 @@ func equalBlockReference(left, right *tlb.ExtBlkRef) bool {
 		bytes.Equal(left.RootHash, right.RootHash) && bytes.Equal(left.FileHash, right.FileHash)
 }
 
-func verifyStateTransition(oldRoot, state, update *cell.Cell) error {
-	// ValidateMerkleUpdate already proved the update internally consistent in
-	// verifyCandidate: every destination pruned boundary resolves inside the
+// verifyStateTransition binds a successor the caller supplied to the update and
+// the predecessor, without having applied anything on the way here. It is the
+// exported standalone route only; production applies while it builds the
+// successor and compares the applied source instead.
+func verifyStateTransition(ctx context.Context, oldRoot, state *cell.Cell, update *PreparedStateUpdate) error {
+	header := update.Header()
+	if header.Compact {
+		// A compact update has no parent-independent verdict: its bitmap says
+		// which cells of the predecessor the new state keeps, and only walking
+		// that predecessor shows whether it says so truthfully. Matching the two
+		// header hashes would accept an update no parent satisfies, so this is a
+		// real apply, as CompactMerkleUpdate::apply is in the reference
+		// (ValidateQuery::compute_next_state).
+		applied, err := update.ApplyTo(ctx, oldRoot.WithoutTrace())
+		if err != nil {
+			return candidateStateUpdateError("candidate state update does not apply to predecessor", err)
+		}
+		if applied.HashKeyAt(0) != state.HashKeyAt(0) {
+			return fmt.Errorf("%w: applied candidate state differs from supplied state", ErrInvalidInput)
+		}
+
+		return nil
+	}
+	// ValidateMerkleUpdate already proved a MERKLE_UPDATE internally consistent
+	// in bindConfig: every destination pruned boundary resolves inside the
 	// source proof, so an update whose source hash equals the predecessor root
 	// is applicable by construction and applying it would produce exactly the
 	// destination-proof root. Both endpoint hashes are compared here instead of
 	// materializing the applied tree only to discard it.
-	if err := cell.MayApplyMerkleUpdate(oldRoot.WithoutTrace(), update); err != nil {
+	if err := cell.MayApplyMerkleUpdate(oldRoot.WithoutTrace(), update.Cell()); err != nil {
 		return fmt.Errorf("%w: candidate state update does not apply to predecessor: %v", ErrInvalidInput, err)
 	}
-	target, err := update.PeekRef(1)
-	if err != nil {
-		return fmt.Errorf("%w: load candidate state update target: %v", ErrInvalidInput, err)
-	}
-	if target.HashKeyAt(0) != state.HashKeyAt(0) {
+	if header.NewHash != state.HashKeyAt(0) {
 		return fmt.Errorf("%w: applied candidate state differs from supplied state", ErrInvalidInput)
 	}
 
@@ -1098,9 +1129,9 @@ func verifyStateTransition(oldRoot, state, update *cell.Cell) error {
 // sufficient and avoids a second source-proof walk. The exported standalone
 // route receives a successor from its caller and retains the full applicability
 // check above.
-func (p *preparedValidationCandidate) verifyStateTransition(oldRoot *cell.Cell) error {
+func (p *preparedValidationCandidate) verifyStateTransition(ctx context.Context, oldRoot *cell.Cell) error {
 	if !p.stateApplied {
-		return verifyStateTransition(oldRoot, p.candidate.State, p.verified.block.StateUpdate)
+		return verifyStateTransition(ctx, oldRoot, p.candidate.State, p.verified.stateUpdate)
 	}
 	if oldRoot.HashKeyAt(0) != p.sourceRoot {
 		return fmt.Errorf("%w: prepared state update source differs from effective predecessor", ErrInvalidInput)

@@ -217,6 +217,9 @@ func TestAfterSplitFullCollatedProofCarriesChangedAccount(t *testing.T) {
 		{name: "right GV15", right: true, version: 15},
 		{name: "left GV16", version: 16},
 		{name: "right GV16", right: true, version: 16},
+		{name: "left GV18", version: classicBlockVersion},
+		{name: "left GV19", version: compactStateUpdateVersion},
+		{name: "right GV19", right: true, version: compactStateUpdateVersion},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			parentRequest := emptyCandidateRequest(t)
@@ -298,7 +301,8 @@ func TestAfterSplitFullCollatedProofCarriesChangedAccount(t *testing.T) {
 			if candidate.Stats.Transactions != 1 || candidate.Stats.ExternalIncluded != 1 {
 				t.Fatalf("child transaction stats = %+v", candidate.Stats)
 			}
-			applied, err := cell.ApplyMerkleUpdate(parent.State, candidate.StateUpdate)
+			assertCandidateBlockFormat(t, candidate, test.version)
+			applied, err := cell.ApplyAnyMerkleUpdate(context.Background(), parent.State.WithoutTrace(), candidate.StateUpdate)
 			if err != nil {
 				t.Fatalf("apply child state update to parent: %v", err)
 			}
@@ -314,6 +318,19 @@ func TestAfterSplitFullCollatedProofCarriesChangedAccount(t *testing.T) {
 
 			if provenParent == nil {
 				t.Fatal("collated data carries no parent state proof")
+			}
+			// The update is rooted at the unsplit parent, and a validator applies
+			// it to this proof of the parent and nothing else.
+			assertUpdateAppliesToCollatedProof(t, candidate, provenParent)
+			// After a split the update is rooted at the unsplit parent state.
+			assertBothFamiliesApply(t, candidate, parent.State)
+
+			verification := shardVerificationRequest(childRequest, candidate)
+			verification.NeighborShardEndLT = childRequest.NeighborShardEndLT
+			verification.Semantics = NewSemanticVerifier(tvm.NewTVM())
+			verification.Neighbors = collatedNeighborQueues(t, childRequest, candidate)
+			if err = verifyShardCandidateForTest(context.Background(), verification); err != nil {
+				t.Fatalf("validate the first child block: %v", err)
 			}
 
 			// This mirrors the C++ validator path: split_prev_state first cuts

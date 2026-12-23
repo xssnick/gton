@@ -45,11 +45,12 @@ import (
 // see the caller's full predecessor tree — the proof-backed validation path
 // exists precisely to keep that tree out of its reach.
 //
-// What is handed over is the update with its verdict already decided and its
-// update-side walks already recorded. That is still the update and nothing
+// What is handed over is the update with its parent-independent part decided:
+// for a MERKLE_UPDATE the whole verdict and the recorded update-side walks, for
+// a CompactMerkleUpdate the header alone. That is still the update and nothing
 // else: applying it remains a walk of the caller's own parent, and the capsule
 // answers no question about that parent until it is given one.
-type TransitionAnnouncer func(stateUpdate *cell.PreparedMerkleUpdate)
+type TransitionAnnouncer func(stateUpdate *PreparedStateUpdate)
 
 // ValidationRequest binds an ordinary consensus candidate to the exact,
 // ordered predecessor states resolved by Simplex. Inputs are borrowed and
@@ -164,18 +165,23 @@ type ValidatedSuccessor struct {
 	// BlockRoot is the parsed candidate block; BlockRoot.Hash() equals the
 	// candidate ID's root hash.
 	BlockRoot *cell.Cell
-	// StateUpdate is the block's Merkle update. cell.ValidateMerkleUpdate has
-	// already accepted it, so a caller applying it does not have to repeat that
-	// walk — its verdict is a pure function of this cell and cannot change with
-	// the parent it is applied to.
+	// StateUpdate is the block's state update, in whichever of the two formats
+	// the block carries.
 	StateUpdate *cell.Cell
 	// Prepared is that same update as the capsule this verification decided it
-	// with. It always carries the verdict; it carries the two update-side walks
-	// as replayable plans only on the proof-backed shard path, which is the one
-	// path where the caller applies the update again — the plans are order 32 B
-	// per update node and are not built for a run that would never replay them.
-	// Nil only where nothing here validated the update.
-	Prepared *cell.PreparedMerkleUpdate
+	// with, and what a caller applies to its own parent.
+	//
+	// A MERKLE_UPDATE arrives with its verdict — a pure function of the cell,
+	// which cannot change with the parent it is applied to — and, on the
+	// proof-backed shard path alone, with the two update-side walks as
+	// replayable plans: that is the one path where the caller applies the update
+	// again, the plans are order 32 B per update node, and they are not built
+	// for a run that would never replay them.
+	//
+	// A CompactMerkleUpdate arrives with its header and no more. Verification
+	// did apply it, but to the parent verification ran on, and that says nothing
+	// about any other materialization: applying it is the check, every time.
+	Prepared *PreparedStateUpdate
 	// StateHash is the level-0 hash of the state the verifier actually produced
 	// and replayed against, not the target hash the update claims. The two are
 	// equal — verification asserts it — but only this one makes a comparison
@@ -347,7 +353,7 @@ func (a *LocalAcquisition) ValidateCandidate(
 			Prepared:    prepared.verified.stateUpdate,
 			// The root this call produced and replayed against, which on the
 			// full-collated shard path is the proof-backed one. Reporting its
-			// hash rather than the update's own PeekRef(1) claim is what turns
+			// hash rather than the update header's own claim is what turns
 			// the caller's comparison into a check on work performed here.
 			StateHash: prepared.stateRoot.HashKeyAt(0),
 			Live:      prepared.liveSuccessor(),

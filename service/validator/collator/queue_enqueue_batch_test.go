@@ -258,8 +258,8 @@ func TestQueueAddBatchFlushCadenceAndLimits(t *testing.T) {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			sequentialQueue := newQueueBatchTestQueue(t, nil)
 			batchedQueue := newQueueBatchTestQueue(t, nil)
-			sequentialLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0)
-			batchedLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0)
+			sequentialLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0, false)
+			batchedLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0, false)
 			batched := &collation{outQueue: batchedQueue, limits: batchedLimits}
 
 			for i := range count {
@@ -328,8 +328,8 @@ func TestQueueMutationBatchFlushCadenceAndLimits(t *testing.T) {
 
 			sequentialQueue := newQueueBatchTestQueue(t, initial)
 			batchedQueue := newQueueBatchTestQueue(t, initial)
-			sequentialLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0)
-			batchedLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0)
+			sequentialLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0, false)
+			batchedLimits := newBlockLimitStatus(blockLimits{}, 0, cell.NewReadSet(nil), 0, 0, false)
 			batched := &collation{outQueue: batchedQueue, limits: batchedLimits}
 
 			for i := range operations {

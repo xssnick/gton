@@ -1,6 +1,7 @@
 package collator
 
 import (
+	"errors"
 	"fmt"
 	"math/bits"
 	"time"
@@ -101,24 +102,10 @@ func (c *collation) buildStateAndBlockParts() (blockParts, error) {
 	if err != nil {
 		return blockParts{}, fmt.Errorf("serialize shard state: %w", err)
 	}
-	// The published state comes back from the update rather than from the tree
-	// just serialized: unchanged subtrees are then the predecessor's own cells,
-	// shared instead of duplicated, and free of the collation traversal trace.
-	// Both come out of one pass — applying the update separately would rediscover
-	// the source subtree behind every pruned boundary that the pass already knew.
-	// The memo the destination walk fills is sized from what the previous block's
-	// walk actually filled, and what this one fills is carried back for the next.
-	// The read set is the wrong ruler for it: it is three times this size and
-	// moves for different reasons.
-	stateUpdate, stateRoot, memoCells, err := c.usage.CreateMerkleUpdateAppliedSized(
-		stateRoot,
-		c.builder.updateMemoHint(MetricChainShardchain),
-		collationParallelism,
-	)
+	stateUpdate, stateRoot, err := c.createStateUpdate(stateRoot, MetricChainShardchain)
 	if err != nil {
 		return blockParts{}, fmt.Errorf("create shard state update: %w", err)
 	}
-	c.updateMemoCells = memoCells
 
 	inMessages, err := c.inMessages.ToCell()
 	if err != nil {
@@ -153,6 +140,82 @@ func (c *collation) buildStateAndBlockParts() (blockParts, error) {
 		header:      header,
 		extra:       extra,
 	}, nil
+}
+
+// createStateUpdate builds the block's state update from the collation's read
+// set to the freshly serialized next state, and returns it with the state to
+// publish.
+//
+// The published state comes back from the update rather than from the tree
+// just serialized: unchanged subtrees are then the predecessor's own cells,
+// shared instead of duplicated, and free of the collation traversal trace.
+// Both come out of one pass — applying the update separately would rediscover
+// the source subtree behind every pruned boundary that the pass already knew.
+// The memo the destination walk fills is sized from what the previous block's
+// walk actually filled, and what this one fills is carried back for the next.
+// The read set is the wrong ruler for it: it is three times this size and
+// moves for different reasons.
+//
+// The format follows the global version of the reference masterchain state, as
+// Collator::unpack_last_mc_state decides compact_merkle_update_: a compact
+// update from version 19 on, a MERKLE_UPDATE before. Both builders share the
+// source graph and the destination walk, so the hint and the parallelism mean
+// the same thing to either.
+func (c *collation) createStateUpdate(stateRoot *cell.Cell, chain MetricChain) (*cell.Cell, *cell.Cell, error) {
+	if c.config.globalVersion < compactStateUpdateVersion {
+		stateUpdate, applied, memoCells, err := c.usage.CreateMerkleUpdateAppliedSized(
+			stateRoot,
+			c.builder.updateMemoHint(chain),
+			collationParallelism,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		c.updateMemoCells = memoCells
+
+		return stateUpdate, applied, nil
+	}
+
+	build, err := c.usage.CreateCompactMerkleUpdateApplied(
+		stateRoot,
+		c.builder.updateMemoHint(chain),
+		collationParallelism,
+	)
+	if err != nil {
+		return nil, nil, stateUpdateSizeError(err, c.limits.rebuildEstimate())
+	}
+	c.updateMemoCells = build.MemoCells
+	c.updateSourceCells = build.OldVisited
+
+	return build.Update, build.Applied, nil
+}
+
+// stateUpdateSizeError turns the compact generator's over-cap failure into the
+// size-limit error the attempt loop escalates on, and returns every other error
+// as it came.
+//
+// The old-state bitmap has one bit per predecessor cell the update opens or
+// names, and nothing bounds it while the block is being filled: the generator
+// finds out only after the whole build. The reference treats it as a fatal
+// error of the attempt and repeats the collation with the next attempt index
+// (collator.cpp repeats on any fatal error while attempts remain), so the same
+// escalation applies here: a block that touches less of the predecessor opens
+// fewer cells. estimate is the admission estimate the failed attempt reached;
+// the next attempt's ceiling is scaled from it in the ratio the bitmap overshot
+// by, because the bitmap grows with the amount of state a block touches just as
+// its bytes do.
+func stateUpdateSizeError(err error, estimate uint64) error {
+	var tooBig *cell.CompactMerkleUpdateTooBigError
+	if !errors.As(err, &tooBig) {
+		return err
+	}
+
+	return sizeLimitError{
+		what:     "state update old-state bitmap (in bits)",
+		produced: uint64(tooBig.Bits),
+		limit:    cell.CompactMerkleUpdateMaxOldBits,
+		estimate: estimate,
+	}
 }
 
 func (c *collation) buildQueueInfo() (*cell.Cell, error) {

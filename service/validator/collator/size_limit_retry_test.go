@@ -3,7 +3,10 @@ package collator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+
+	"github.com/xssnick/tonutils-go/tvm"
 )
 
 // A block that overflows the consensus size limit used to end the slot with no
@@ -73,7 +76,22 @@ func TestBuildShardRebuildsUnderBindingSizeLimits(t *testing.T) {
 	// workload and keeps every mutation on its own copy, holds no package-level
 	// counter and derives nothing from wall-clock timing.
 	t.Parallel()
+	// Both block formats: the ceiling is scaled from the admission estimate, and
+	// from global version 19 that estimate is built from a different stat.
+	for _, version := range []uint32{0, compactStateUpdateVersion} {
+		name := "captured version"
+		if version != 0 {
+			name = fmt.Sprintf("GV%d", version)
+		}
+		t.Run(name, func(t *testing.T) { testBuildShardRebuildsUnderBindingSizeLimits(t, version) })
+	}
+}
+
+func testBuildShardRebuildsUnderBindingSizeLimits(t *testing.T, version uint32) {
 	req, _ := benchMainnetRequestRepeated(t, benchMainnetFiller, benchMainnetHeavyRepeat)
+	if version != 0 {
+		req.Masterchain.Config.globalVersion = version
+	}
 	natural, err := testBuilder().BuildShard(context.Background(), req)
 	if err != nil {
 		t.Fatalf("baseline collation: %v", err)
@@ -481,4 +499,44 @@ func TestBuildMasterRebuildsUnderTheSizeLimit(t *testing.T) {
 	if spent != maxCollationAttempts {
 		t.Errorf("the masterchain ladder stopped after %d attempts, want %d", spent, maxCollationAttempts)
 	}
+}
+
+// Every attempt is a collation of its own: the limiter, the right-side stat
+// behind a compact estimate and the set of predecessor cells the update opens
+// all belong to the attempt that produced the block. A rebuilt block whose
+// collated proof was selected with an earlier attempt's set would carry a proof
+// its own update does not apply to.
+func TestBuildShardRebuiltCompactBlockMatchesItsOwnAttempt(t *testing.T) {
+	req := benchMainnetCollatedRequest(t, benchMainnetHeavyRepeat)
+	req.Masterchain.Config.globalVersion = compactStateUpdateVersion
+	natural, err := testBuilder().BuildShard(context.Background(), req)
+	if err != nil {
+		t.Fatalf("baseline collation: %v", err)
+	}
+
+	req.Masterchain.Config.maxBlockBytes = uint32(len(natural.BlockBOC) * 65 / 100)
+	rebuilt, err := testBuilder().BuildShard(context.Background(), req)
+	if err != nil {
+		t.Fatalf("collation did not recover from the size limit: %v", err)
+	}
+	if rebuilt.Stats.CollationAttempts < 2 {
+		t.Fatalf("the limit did not force a rebuild: %d attempt(s)", rebuilt.Stats.CollationAttempts)
+	}
+	if len(rebuilt.BlockBOC) > int(req.Masterchain.Config.maxBlockBytes) || rebuilt.Stats.Transactions == 0 {
+		t.Fatalf("rebuilt block is %d bytes with %d transactions under a %d byte limit",
+			len(rebuilt.BlockBOC), rebuilt.Stats.Transactions, req.Masterchain.Config.maxBlockBytes)
+	}
+
+	assertCandidateBlockFormat(t, rebuilt, compactStateUpdateVersion)
+	assertUpdateAppliesToCollatedProof(t, rebuilt, collatedPreviousStateProof(t, rebuilt, req.Previous.State))
+
+	verification := shardVerificationRequest(req, rebuilt)
+	verification.NeighborShardEndLT = req.NeighborShardEndLT
+	verification.Semantics = NewSemanticVerifier(tvm.NewTVM())
+	if err = verifyShardCandidateForTest(context.Background(), verification); err != nil {
+		t.Fatalf("verify rebuilt compact candidate: %v", err)
+	}
+	t.Logf("natural %d bytes / %d tx, rebuilt %d bytes / %d tx over %d attempts",
+		len(natural.BlockBOC), natural.Stats.Transactions,
+		len(rebuilt.BlockBOC), rebuilt.Stats.Transactions, rebuilt.Stats.CollationAttempts)
 }

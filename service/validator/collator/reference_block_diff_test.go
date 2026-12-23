@@ -57,11 +57,14 @@ func refReport(t *testing.T, who string, blockBOC []byte) {
 	t.Logf("=== %s: %d bytes ===", who, len(blockBOC))
 	refStats(t, who+" whole block", root)
 	refStats(t, who+" state update", blk.StateUpdate)
+	// The update's two references by position: the old-state proof and the
+	// new-state proof of a MERKLE_UPDATE, the old-state bitmap dictionary and
+	// the MERKLE_PROOF of the new state in a compact update.
 	if f, e := blk.StateUpdate.PeekRef(0); e == nil {
-		refStats(t, who+"   update.from", f)
+		refStats(t, who+"   update old side", f)
 	}
 	if to, e := blk.StateUpdate.PeekRef(1); e == nil {
-		refStats(t, who+"   update.to", to)
+		refStats(t, who+"   update new side", to)
 	}
 	if x, e := root.PeekRef(3); e == nil {
 		refStats(t, who+" extra", x)
@@ -189,15 +192,86 @@ func TestReferenceBlockDiff(t *testing.T) {
 	if err = tlb.LoadFromCell(&cppBlk, cppRoot.MustBeginParse()); err != nil {
 		t.Fatal(err)
 	}
-	gf, _ := goBlk.StateUpdate.PeekRef(0)
-	cf, _ := cppBlk.StateUpdate.PeekRef(0)
-	gt, _ := goBlk.StateUpdate.PeekRef(1)
-	ct, _ := cppBlk.StateUpdate.PeekRef(1)
-	t.Logf("GO  update.from root %x", gf.HashKeyAt(0))
-	t.Logf("CPP update.from root %x", cf.HashKeyAt(0))
-	t.Logf("GO  update.to   root %x", gt.HashKeyAt(0))
-	t.Logf("CPP update.to   root %x", ct.HashKeyAt(0))
+	goHeader, err := cell.UnpackMerkleUpdateHeader(goBlk.StateUpdate)
+	if err != nil {
+		t.Fatalf("GO  state update header: %v", err)
+	}
+	cppHeader, err := cell.UnpackMerkleUpdateHeader(cppBlk.StateUpdate)
+	if err != nil {
+		t.Fatalf("CPP state update header: %v", err)
+	}
+	t.Logf("GO  update compact=%v from %x to %x, block flags %d",
+		goHeader.Compact, goHeader.OldHash, goHeader.NewHash, goBlk.BlockInfo.Flags)
+	t.Logf("CPP update compact=%v from %x to %x, block flags %d",
+		cppHeader.Compact, cppHeader.OldHash, cppHeader.NewHash, cppBlk.BlockInfo.Flags)
 	t.Logf("GO  block seqno %d root %x", candidate.ID.SeqNo, candidate.ID.RootHash)
-	refDiffSides(t, "update.from", refCollect(gf), refCollect(cf))
+	if goHeader.Compact != cppHeader.Compact {
+		t.Fatalf("the two blocks carry different state update formats: the fixture and %s disagree on the global version",
+			benchGlobalVersionEnv)
+	}
+
+	// The new-state side is a tree of cells in both formats. The old-state side
+	// is one only in a MERKLE_UPDATE; a compact update carries a bitmap over the
+	// predecessor instead, compared bit for bit.
+	gt, err := cell.MerkleUpdateNewRoot(goBlk.StateUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := cell.MerkleUpdateNewRoot(cppBlk.StateUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if goHeader.Compact {
+		goBits := refCompactOldBitmap(t, goBlk.StateUpdate)
+		cppBits := refCompactOldBitmap(t, cppBlk.StateUpdate)
+		differing := 0
+		for i := 0; i < min(len(goBits), len(cppBits)); i++ {
+			if goBits[i] != cppBits[i] {
+				differing++
+			}
+		}
+		t.Logf("update.old bitmap: GO %d bits (%d set), CPP %d bits (%d set), %d of the common prefix differ",
+			len(goBits), refCountSet(goBits), len(cppBits), refCountSet(cppBits), differing)
+	} else {
+		gf, _ := goBlk.StateUpdate.PeekRef(0)
+		cf, _ := cppBlk.StateUpdate.PeekRef(0)
+		refDiffSides(t, "update.from", refCollect(gf), refCollect(cf))
+	}
 	refDiffSides(t, "update.to  ", refCollect(gt), refCollect(ct))
+}
+
+// refCompactOldBitmap reads the old-state bitmap of a compact update: a
+// Hashmap 32 of chunks, each its own index followed by the bits.
+func refCompactOldBitmap(t *testing.T, update *cell.Cell) []bool {
+	t.Helper()
+
+	dict := update.MustPeekRef(0).AsDict(32)
+	var bitmap []bool
+	for index := uint64(0); ; index++ {
+		value, err := dict.LoadValue(cell.BeginCell().MustStoreUInt(index, 32).EndCell())
+		if err != nil {
+			return bitmap
+		}
+		if _, err = value.LoadUInt(32); err != nil {
+			t.Fatal(err)
+		}
+		for value.BitsLeft() > 0 {
+			bit, bitErr := value.LoadBoolBit()
+			if bitErr != nil {
+				t.Fatal(bitErr)
+			}
+			bitmap = append(bitmap, bit)
+		}
+	}
+}
+
+func refCountSet(bitmap []bool) int {
+	set := 0
+	for _, bit := range bitmap {
+		if bit {
+			set++
+		}
+	}
+
+	return set
 }

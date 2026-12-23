@@ -19,13 +19,8 @@ import (
 func preparedRouteCandidate(t *testing.T, session Session, slot uint32, createdBy [32]byte) *Candidate {
 	t.Helper()
 
-	blockRoot := cell.BeginCell().MustStoreUInt(uint64(slot)+0xb10c, 64).EndCell()
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
+	blockRoot := preparedRouteBlockRoot(cell.BeginCell().MustStoreUInt(uint64(slot)+0xb10c, 64).EndCell())
+	blockBOC, err := cell.ToBlockBOC(blockRoot, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,4 +203,30 @@ func TestSignEmptyArtifactCarriesNoPreparedPayload(t *testing.T) {
 	if artifact.Prepared() != nil {
 		t.Fatal("empty candidate artifact carries a prepared payload")
 	}
+}
+
+// preparedRouteBlockRoot wraps body into the smallest tree
+// cell.BlockBOCOptions accepts as a block. The candidate wire derives the
+// block serialization from the block's own header flags, as the reference
+// block::serialize_block does, so the fixture root has to be one.
+func preparedRouteBlockRoot(body *cell.Cell) *cell.Cell {
+	info := cell.BeginCell().
+		MustStoreUInt(0x9bc7a987, 32). // block_info
+		MustStoreUInt(0, 32).          // version
+		MustStoreUInt(0, 8).           // not_master .. vert_seqno_incr
+		MustStoreUInt(0, 8).           // flags
+		MustStoreUInt(1, 32).          // seq_no
+		MustStoreUInt(0, 32).          // vert_seq_no
+		MustStoreSlice(make([]byte, 49), 392).
+		MustStoreRef(cell.BeginCell().EndCell()). // prev_ref
+		EndCell()
+
+	return cell.BeginCell().
+		MustStoreUInt(0x11ef55aa, 32).
+		MustStoreInt(-239, 32).
+		MustStoreRef(info).
+		MustStoreRef(cell.BeginCell().MustStoreUInt(1, 8).EndCell()).
+		MustStoreRef(cell.BeginCell().MustStoreUInt(2, 8).EndCell()).
+		MustStoreRef(body).
+		EndCell()
 }

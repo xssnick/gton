@@ -44,6 +44,11 @@ type preparedValidationCandidate struct {
 	// stops the trace those cells still carry from propagating or recording.
 	root *cell.Cell
 
+	// updateHeader is the state update's header, read and validated in stage 1
+	// for either format. Every state hash this capsule takes from the update
+	// comes from here.
+	updateHeader cell.MerkleUpdateHeader
+
 	// ---- stage 2: predecessor selection (still no update walk) ----
 
 	// resident is exactly the predecessor list the caller handed in. It is
@@ -151,9 +156,6 @@ func prepareValidationCandidate(
 	}
 
 	p.candidate.StateUpdate = p.verified.block.StateUpdate
-	if p.candidate.StateUpdate == nil {
-		return nil, fmt.Errorf("%w: candidate state update is absent", ErrInvalidInput)
-	}
 
 	return p, nil
 }
@@ -304,6 +306,18 @@ func (p *preparedValidationCandidate) prepareBlock(
 	if err := verifyHeaderAndID(&block.BlockInfo, candidate); err != nil {
 		return err
 	}
+	// Both formats are accepted here: which one this block must carry is a
+	// function of the reference masterchain config, which bindConfig receives.
+	// The reference reads the header at the same point and with the same
+	// verdict (ValidateQuery::init_parse, "invalid Merkle update in block").
+	if block.StateUpdate == nil {
+		return fmt.Errorf("%w: candidate state update is absent", ErrInvalidInput)
+	}
+	updateHeader, err := cell.UnpackMerkleUpdateHeader(block.StateUpdate)
+	if err != nil {
+		return fmt.Errorf("%w: invalid candidate state update: %v", ErrInvalidInput, err)
+	}
+	p.updateHeader = updateHeader
 	if block.Extra == nil {
 		return fmt.Errorf("%w: candidate block extra is absent", ErrInvalidInput)
 	}
@@ -375,9 +389,22 @@ func (p *preparedValidationCandidate) bindConfig(ctx context.Context, config *Co
 	}
 
 	block := &p.verified.block
+	// The serialization flag and the update format are bound to the version of
+	// the reference masterchain config — this config — and only here: the
+	// reference compares both in ValidateQuery alone (try_unpack_mc_state,
+	// "wrong serialize_mode_23 flag in block info"; compute_next_state, which
+	// calls the apply of exactly one format). Both directions are enforced, so
+	// the block that raises the version is itself still in the old form.
+	compact := config.globalVersion >= compactStateUpdateVersion
+	if (block.BlockInfo.Flags&blockInfoFlagNoIntHashes != 0) != compact {
+		return fmt.Errorf(
+			"%w: wrong serialize_mode_23 flag in block info for global version %d",
+			ErrInvalidInput, config.globalVersion,
+		)
+	}
 	// The two expensive halves of this phase are independent read walks over
 	// disjoint subtrees: verifyBlockDictionaries walks the block extra and
-	// ValidateMerkleUpdate walks the state update. They overlap for the same
+	// ValidateMerkleUpdate walks a MERKLE_UPDATE. They overlap for the same
 	// reason finish() overlaps its two serialization tails — BOC parsing has
 	// already computed every cell hash, which is what makes concurrent read
 	// walks safe, so switching this decode to a lazy BOC would break it.
@@ -386,12 +413,47 @@ func (p *preparedValidationCandidate) bindConfig(ctx context.Context, config *Co
 	// order the serial code produced them, so the rejection reason a candidate
 	// gets does not depend on which walk finished first. The cost is that a
 	// candidate rejected by one unit now also pays for the other.
+	//
+	// A compact update has no update-side walk: its parent-independent part is
+	// the header stage 1 already read. What overlaps the dictionaries instead is
+	// its apply, which is the whole state-update verdict and reads the update
+	// and the predecessor only. Everything the serial apply waited for is
+	// already true at this point: this config was selected by the authenticated
+	// master view, its byte limits passed, and the format matches the version.
+	// Its result is consumed below, in the place the serial apply ran, so its
+	// error keeps its position after every other one of this phase.
 	var (
 		merkleErr   error
-		stateUpdate *cell.PreparedMerkleUpdate
+		stateUpdate *PreparedStateUpdate
 		merkle      sync.WaitGroup
+
+		applied       bool
+		appliedRoot   *cell.Cell
+		appliedState  tlb.ShardStateUnsplit
+		appliedSource cell.Hash
+		applyErr      error
 	)
-	if p.verified.stateUpdate == nil {
+	switch {
+	case p.verified.stateUpdate != nil:
+		// Already decided for this capsule; a repeated bind keeps the verdict.
+	case p.updateHeader.Compact != compact:
+		merkleErr = fmt.Errorf(
+			"state update format (compact=%t) does not match global version %d",
+			p.updateHeader.Compact, config.globalVersion,
+		)
+	case compact:
+		stateUpdate, merkleErr = prepareStateUpdate(block.StateUpdate, p.updateHeader, false)
+		// The exported path arrives with the successor already supplied and
+		// applies nothing here.
+		if merkleErr == nil && p.stateRoot == nil {
+			applied = true
+			merkle.Add(1)
+			go func(update *PreparedStateUpdate) {
+				defer merkle.Done()
+				appliedRoot, appliedState, appliedSource, applyErr = applyPreparedCandidateStateUpdate(ctx, p.previous, update)
+			}(stateUpdate)
+		}
+	default:
 		// The plans are recorded only where one is applied, and that is the
 		// proof-backed shard path alone: there the successor this call built
 		// stands on the candidate's own proof, so the caller has to apply the
@@ -405,11 +467,7 @@ func (p *preparedValidationCandidate) bindConfig(ctx context.Context, config *Co
 		merkle.Add(1)
 		go func(update *cell.Cell) {
 			defer merkle.Done()
-			if planned {
-				stateUpdate, merkleErr = cell.PrepareMerkleUpdatePlanned(update)
-				return
-			}
-			stateUpdate, merkleErr = cell.PrepareMerkleUpdate(update)
+			stateUpdate, merkleErr = prepareStateUpdate(update, p.updateHeader, planned)
 		}(block.StateUpdate)
 	}
 
@@ -446,42 +504,49 @@ func (p *preparedValidationCandidate) bindConfig(ctx context.Context, config *Co
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Only now — after the authenticated master view selected this config and
-	// after its cheap byte limits — apply the already-decided update. This reuses
-	// the update-side verdict/plan instead of paying a classic Apply walk before
-	// PrepareMerkleUpdate and then walking the update again here.
+	// The update is applied only after the authenticated master view selected
+	// this config and after its cheap byte limits. For a MERKLE_UPDATE that is
+	// here, reusing the update-side verdict/plan instead of paying a classic
+	// Apply walk before PrepareMerkleUpdate and then walking the update again.
+	// For a compact update the apply is the verdict — against the proven
+	// predecessor on the full-collated shard path, against the resident one
+	// otherwise — and it already ran beside the dictionaries; only a repeated
+	// bind, which holds the capsule from the first one, applies it here.
 	if p.stateRoot == nil {
-		stateRoot, state, sourceRoot, applyErr := applyPreparedCandidateStateUpdate(
-			p.previous,
-			p.verified.stateUpdate,
-		)
+		if !applied {
+			appliedRoot, appliedState, appliedSource, applyErr = applyPreparedCandidateStateUpdate(
+				ctx,
+				p.previous,
+				p.verified.stateUpdate,
+			)
+		}
+		// Unwrapped: the apply already classified its failure as a reject or
+		// an abstain.
 		if applyErr != nil {
 			return applyErr
 		}
 		id := &candidate.ID
-		if state.Seqno != id.SeqNo || state.ShardIdent.WorkchainID != id.Workchain ||
-			int64(state.ShardIdent.GetShardID()) != id.Shard {
+		if appliedState.Seqno != id.SeqNo || appliedState.ShardIdent.WorkchainID != id.Workchain ||
+			int64(appliedState.ShardIdent.GetShardID()) != id.Shard {
 			return fmt.Errorf("%w: recovered state differs from candidate ID", ErrInvalidInput)
 		}
-		p.stateRoot = stateRoot
-		p.sourceRoot = sourceRoot
+		p.stateRoot = appliedRoot
+		p.sourceRoot = appliedSource
 		p.stateApplied = true
-		p.verified.state = state
+		p.verified.state = appliedState
 		p.stateParsed = true
-		candidate.State = stateRoot
-	}
-	newStateProof, err := block.StateUpdate.PeekRef(1)
-	if err != nil {
-		return fmt.Errorf("%w: load candidate state update target: %v", ErrInvalidInput, err)
+		candidate.State = appliedRoot
 	}
 	// Implied by the apply on the session path, where the successor tree was
 	// built from this very update. It stays because the exported path applies
-	// nothing, and because it is the pin that keeps both endpoints of the
-	// transition compared against the state the caller supplied.
-	if newStateProof.HashKeyAt(0) != candidate.State.HashKeyAt(0) {
+	// nothing before the structural pass, and because it is the pin that keeps
+	// both endpoints of the transition compared against the state the caller
+	// supplied. Hash and depth, as the reference check_new_root compares.
+	if err := p.updateHeader.CheckNewRoot(candidate.State.WithoutTrace()); err != nil {
 		return fmt.Errorf("%w: candidate state hash differs from state update", ErrInvalidInput)
 	}
 
+	var err error
 	if !p.stateParsed {
 		var state tlb.ShardStateUnsplit
 		if err = parseExact(&state, candidate.State); err != nil {

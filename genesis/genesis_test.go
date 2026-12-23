@@ -592,7 +592,7 @@ func TestGeneratedStateBuildsFirstMasterchainBlock(t *testing.T) {
 		t.Fatalf("lazy first candidate config account %x differs from state config %x",
 			candidateConfigRoot, lazyCandidateState.ConfigRoot.HashKey())
 	}
-	applied, err := cell.ApplyMerkleUpdate(lazyRoot.WithoutTrace(), lazyCandidate.StateUpdate)
+	applied, err := cell.ApplyAnyMerkleUpdate(context.Background(), lazyRoot.WithoutTrace(), lazyCandidate.StateUpdate)
 	if err != nil {
 		t.Fatalf("apply first masterchain update to persisted zerostate: %v", err)
 	}

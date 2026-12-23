@@ -38,7 +38,7 @@ const (
 	consensusExtraDataTag   = uint64(0x638eb292)
 )
 
-const supportedSoftwareVersion = uint32(18)
+const supportedSoftwareVersion = uint32(19)
 
 // SupportedSoftware reports the block software version and capabilities this
 // builder emits. The list is part of the protocol contract: a capability
@@ -226,6 +226,12 @@ type collation struct {
 	// where the builder's hints are updated — a build that never produced a
 	// candidate must not resize the next one.
 	updateMemoCells int
+	// updateSourceCells are the predecessor cells the compact state update's
+	// bitmap opens, as the generator reported them. Applying the update loads
+	// exactly these, so the collated previous-state proof has to carry every
+	// one of them unpruned. Nil for a MERKLE_UPDATE, whose own source proof
+	// names that set.
+	updateSourceCells []cell.Hash
 
 	// pace carries the wall-clock spans the split decision consults. Only the
 	// live schedule installs one; a zero value disables the heuristic, which is
@@ -588,6 +594,10 @@ func (b *Builder) prepare(ctx context.Context, req ShardRequest) (*collation, er
 		return nil, err
 	}
 	storageCells, storageProofCells := b.storageHints(MetricChainShardchain)
+	// The reference decides the format of the block from the global version of
+	// the masterchain state it refers to (Collator::unpack_last_mc_state): a
+	// compact state update, estimated by its own stat, from version 19 on.
+	compactUpdate := req.Masterchain.Config.globalVersion >= compactStateUpdateVersion
 	fullCollated := req.Masterchain.Config.capabilities&capFullCollatedData != 0
 	var collatedProofEstimate *proofSizeEstimator
 	if fullCollated {
@@ -713,7 +723,7 @@ func (b *Builder) prepare(ctx context.Context, req ShardRequest) (*collation, er
 		dispatchSources:       predecessor.dispatchSources,
 		dispatchSourceCount:   predecessor.dispatchSourceCount,
 		blockCtx:              blockCtx,
-		limits:                newBlockLimitStatus(limits, header.StartLt, usage, storageCells, storageProofCells),
+		limits:                newBlockLimitStatus(limits, header.StartLt, usage, storageCells, storageProofCells, compactUpdate),
 		hardLTDelta:           hardLTDelta,
 		queueInfo:             queueInfo,
 		queueSize:             queueSize,
@@ -849,6 +859,13 @@ func (b *Builder) makeHeader(req ShardRequest, predecessor *preparedPredecessor)
 		header.Flags = 1
 		software := b.software
 		header.GenSoftware = &software
+	}
+	// Bit 1 says the block file carries no per-cell hashes, and it goes with the
+	// compact state update: the reference sets it from the same comparison on
+	// the same masterchain state (Collator::unpack_last_mc_state), and a
+	// validator rejects a block whose flag disagrees with that version.
+	if req.Masterchain.Config.globalVersion >= compactStateUpdateVersion {
+		header.Flags |= blockInfoFlagNoIntHashes
 	}
 	return header, nil
 }
@@ -1089,6 +1106,15 @@ func (c *collation) finish() (*Candidate, error) {
 
 	timer = c.req.assembly.start(CollationStageBuildStateUpdate)
 
+	// Admission is over, so this is the estimate it stopped on: the scale a
+	// size-limit rebuild has to do its arithmetic in, taken before anything below
+	// widens it. Nothing in buildStateAndBlockParts moves the limiter, and the
+	// over-cap failure of the compact update inside it already needs the figure.
+	c.limits.admissionEstimate = c.limits.estimatedBytes()
+	// The record is now what the state update will be built from, so the compact
+	// estimate is brought up to it before the load class is taken for the
+	// split/merge history inside buildStateAndBlockParts.
+	c.limits.settleUpdateEstimate()
 	parts, err := c.buildStateAndBlockParts()
 	if err != nil {
 		return nil, err
@@ -1104,10 +1130,10 @@ func (c *collation) finish() (*Candidate, error) {
 	// The read set prunes the walk at every cell the collation already touched, so
 	// what this adds is the new state's own spine, not a second pass over the
 	// predecessor.
-	c.limits.admissionEstimate = c.limits.estimatedBytes()
 	if err = c.limits.addProof(parts.state); err != nil {
 		return nil, fmt.Errorf("final state proof: %w", err)
 	}
+	c.limits.settleUpdateEstimate()
 	timer.stop()
 	timer = c.req.assembly.start(CollationStageSerializeBlock)
 	// The block root is built before the validation closure rather than after it,
@@ -1135,14 +1161,14 @@ func (c *collation) finish() (*Candidate, error) {
 	// by construction here or re-checked where the value is next used; this one
 	// clause is the only failure that would be silent, and it is the worst kind:
 	// a successor tree nobody else can reach, which forks this node from itself
-	// rather than getting the block rejected. Two cached-hash reads and a 32-byte
-	// compare.
-	target, err := parts.stateUpdate.PeekRef(1)
+	// rather than getting the block rejected. A header read and a hash-and-depth
+	// compare, in either update format.
+	updateHeader, err := cell.UnpackMerkleUpdateHeader(parts.stateUpdate)
 	if err != nil {
-		return nil, fmt.Errorf("load produced state update target: %w", err)
+		return nil, fmt.Errorf("read produced state update header: %w", err)
 	}
-	if target.HashKeyAt(0) != parts.state.HashKeyAt(0) {
-		return nil, fmt.Errorf("produced state differs from the update it was built with")
+	if err = updateHeader.CheckNewRoot(parts.state); err != nil {
+		return nil, fmt.Errorf("produced state differs from the update it was built with: %w", err)
 	}
 	if err = c.ctx.Err(); err != nil {
 		return nil, err
@@ -1150,7 +1176,8 @@ func (c *collation) finish() (*Candidate, error) {
 	// c.limits must stay off every branch, so the hint is taken before the fork
 	// and the collated size is recorded after the join, before classify() reads
 	// it.
-	cellHint := int(c.limits.storage.TotalStat().Cells + candidateBOCHeadroom)
+	storageCells, updateCells := c.limits.cellCounts()
+	cellHint := storageCells + updateCells + int(candidateBOCHeadroom)
 	timer.stop()
 
 	// The block BOC moves to its own branch and everything that follows on this
@@ -1272,12 +1299,11 @@ func (c *collation) finish() (*Candidate, error) {
 	// part-way cannot shrink the next recorder to the size it stopped at. These
 	// are integers describing the scratch structures this build filled — nothing
 	// that holds a cell crosses from one collation to the next.
-	storageCells, storageProofCells := c.limits.storage.CellCounts()
 	c.builder.observeBuildSizes(
 		metricChain(c.master != nil),
 		c.usage.Size(),
-		int(storageCells),
-		int(storageProofCells),
+		storageCells,
+		updateCells,
 		c.updateMemoCells,
 	)
 
@@ -1367,15 +1393,10 @@ func (c *collation) builtPredecessors() []*PreviousBlock {
 }
 
 func (c *collation) serializeBlockBOC(blockRoot *cell.Cell, cellHint int) ([]byte, error) {
-	// Match reference std_boc_serialize(root, 31) byte-for-byte. Its root is
-	// not marked for a top hash, despite bit 4 being present in the mode.
-	boc, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:     true,
-		WithIndex:      true,
-		WithCacheBits:  true,
-		WithIntHashes:  true,
-		CellsCountHint: cellHint,
-	})
+	// The reference block::serialize_block byte-for-byte: std_boc_serialize in
+	// mode 31, or in mode 23 (no per-cell hashes) when the header this
+	// collation wrote carries flag bit 1.
+	boc, err := cell.ToBlockBOC(blockRoot, cellHint)
 	if err != nil {
 		return nil, fmt.Errorf("serialize block BOC: %w", err)
 	}
@@ -1584,9 +1605,24 @@ func (c *collation) buildCollatedRoots(consensusExtra, stateUpdate *cell.Cell) (
 		// the validator still needs the original predecessor occurrence of every
 		// hash read through that view.
 		loaded := c.collatedProofEstimate.loadedHashes()
-		updateSource, err := merkleUpdateSourceShape(stateUpdate)
-		if err != nil {
-			return nil, fmt.Errorf("collect state update source shape: %w", err)
+		// Applying the state update walks predecessor cells no semantic read may
+		// have reached, and a validator applies it to this very proof. Which
+		// cells those are depends on the format: a MERKLE_UPDATE compares the
+		// structure of its own source proof against the predecessor, a compact
+		// update loads every cell its bitmap opens — and the reference
+		// validator throws on one that the proof left pruned
+		// (CompactMerkleUpdate::apply over the virtualized previous state).
+		// The compact generator already walked the bitmap and reported the
+		// set, so nothing is derived again here.
+		var updateSource proofSeenHashSet
+		if c.config.globalVersion >= compactStateUpdateVersion {
+			updateSource = compactUpdateSourceCells(c.updateSourceCells, loaded)
+		} else {
+			var err error
+			updateSource, err = merkleUpdateSourceShape(stateUpdate)
+			if err != nil {
+				return nil, fmt.Errorf("collect state update source shape: %w", err)
+			}
 		}
 		// The read set is handed in as the resolver because it holds the loaded
 		// form of everything this walk keeps that the collation already touched;
@@ -1915,25 +1951,29 @@ func (c *collation) buildPreviousBlockStateProof(previous *PreviousBlock) (*cell
 		int64(block.BlockInfo.Shard.GetShardID()) != previous.ID.Shard {
 		return nil, fmt.Errorf("%w: previous block header differs from its block id", ErrInvalidInput)
 	}
-	// Binding the update to the supplied state is the whole check, and it is one
-	// hash comparison. Walking the update to prove it internally consistent is
-	// work the reference does not do — create_block_state_proof loads the update
-	// cell and nothing more (cppnode/ton/validator/impl/proof.cpp:160-174) — and
-	// it is two full depth-first walks of the predecessor's update on every
-	// collation attempt. A malformed update cannot pass the comparison below:
-	// either it has no second reference, or its "to" side is not the state we
-	// were handed.
-	to, refErr := block.StateUpdate.PeekRef(1)
-	if refErr != nil {
-		return nil, fmt.Errorf("%w: previous block state update has no destination: %v", ErrInvalidInput, refErr)
+	// Binding the update to the supplied state is the whole check, and it is the
+	// header and one hash-and-depth comparison. Walking the update to prove it
+	// internally consistent is work the reference does not do —
+	// create_block_state_proof validates the header and nothing more
+	// (validator/impl/proof.cpp, AnyMerkleUpdate::unpack_validate_header) — and
+	// for a MERKLE_UPDATE it is two full depth-first walks of the predecessor's
+	// update on every collation attempt. A malformed update cannot pass the
+	// comparison below: its header does not unpack, or the state it names is not
+	// the one we were handed.
+	//
+	// The format is the previous block's own and not this collation's: the first
+	// block of a new global version proves a predecessor written in the old one.
+	updateHeader, err := cell.UnpackMerkleUpdateHeader(block.StateUpdate)
+	if err != nil {
+		return nil, fmt.Errorf("%w: previous block state update: %v", ErrInvalidInput, err)
 	}
-	if to.HashKeyAt(0) != previous.State.WithoutTrace().HashKeyAt(0) {
+	if err = updateHeader.CheckNewRoot(previous.State.WithoutTrace()); err != nil {
 		return nil, fmt.Errorf("%w: previous block state update does not produce the supplied state", ErrInvalidInput)
 	}
 
 	usage := cell.NewReadSet(blockRoot.WithoutTrace())
 	var loader cell.Slice
-	err := usage.Root().BeginParseInto(&loader)
+	err = usage.Root().BeginParseInto(&loader)
 	if err != nil {
 		return nil, fmt.Errorf("build previous block proof: %w", err)
 	}
@@ -1959,6 +1999,22 @@ func (c *collation) buildPreviousBlockStateProof(previous *PreviousBlock) (*cell
 	var updateLoader cell.Slice
 	if err = stateUpdate.BeginParseInto(&updateLoader); err != nil {
 		return nil, fmt.Errorf("load previous state update for proof: %w", err)
+	}
+	if updateHeader.Compact {
+		// A compact update's header is plain data, and what vouches for the new
+		// state hash in it is the right MERKLE_PROOF child: a reader of this
+		// proof validates the header against that cell
+		// (unpack_block_state_proof -> AnyMerkleUpdate::get_new_state_hash) and
+		// fails on a proof that left it pruned. Its body and the old-state
+		// bitmap stay out, as in the reference.
+		right, rightErr := updateLoader.PeekRefCellAt(1)
+		if rightErr != nil {
+			return nil, fmt.Errorf("load previous state update proof child: %w", rightErr)
+		}
+		var rightLoader cell.Slice
+		if err = right.BeginParseInto(&rightLoader); err != nil {
+			return nil, fmt.Errorf("load previous state update proof child: %w", err)
+		}
 	}
 
 	proof, err := usage.Proof()

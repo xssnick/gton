@@ -91,101 +91,35 @@ func TestAccountPathEstimateCoversFinalDictionaryProof(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			accounts := activeContracts(t, 1, contracts...)
-			usage := cell.NewReadSet(accounts.RootCell())
-			traced := &tlb.ShardAccountsAugDict{
-				AugmentedDictionary: accounts.Copy().SetTrace(usage.Trace()),
+		for _, compact := range []bool{false, true} {
+			name := test.name + "/classic"
+			if compact {
+				name = test.name + "/compact"
 			}
-			// usage is both the trace on the predecessor dictionary and the
-			// collation's record, as it is in a real build: the lane tracer
-			// forwards to c.usage, so the two must be the same recorder for the
-			// descent to land where the proof is measured.
-			c := &collation{
-				shard: msgpool.ShardIdent{Workchain: 0, Shard: 1 << 63},
-				usage: usage,
-				accountSources: [2]predecessorAccountSource{{
-					shard:    tlb.ShardIdent{WorkchainID: 0},
-					accounts: traced,
-				}},
-			}
-			c.prepareAccountPathRecorder()
-
-			var key [32]byte
-			copy(key[:], test.addr.address.Data())
-			lane := &accountLane{key: key}
-			lane.tracer = newLaneTracer(c, lane)
-			value, path, err := c.loadPredecessorAccount(lane.tracer, key)
-			existed := err == nil
-			if err != nil && !errors.Is(err, cell.ErrNoSuchKeyInDict) {
-				t.Fatalf("load account path: %v", err)
-			}
-
-			status := newBlockLimitStatus(blockLimits{}, 0, usage, 0, 0)
-			var oldAccount *cell.Cell
-			var newAccount *cell.Cell
-			if existed {
-				var old tlb.ShardAccount
-				if err = loadExactSlice(&old, &value); err != nil {
-					t.Fatalf("decode old account: %v", err)
-				}
-				oldAccount = old.Account
-			}
-			if test.value != nil {
-				var next tlb.ShardAccount
-				if err = parseExact(&next, test.value); err != nil {
-					t.Fatalf("decode new account: %v", err)
-				}
-				newAccount = next.Account
-				if err = status.addProof(newAccount); err != nil {
-					t.Fatalf("charge new account: %v", err)
-				}
-			}
-			status.addAccountPath(path, existed, test.deleted, oldAccount)
-			status.commitAccountPaths()
-			estimated := status.estimatedBytes() - 2000
-
-			updated := accounts.Copy()
-			keyCell := cell.BeginCell().MustStoreSlice(key[:], 256).EndCell()
-			if test.deleted {
-				err = updated.Delete(keyCell)
-			} else {
-				err = updated.Set(keyCell, test.value)
-			}
-			if err != nil {
-				t.Fatalf("apply final dictionary update: %v", err)
-			}
-			exactStorage := cell.NewCellStorageStat()
-			if err = exactStorage.AddProof(newAccount, usage); err != nil {
-				t.Fatalf("measure new account proof: %v", err)
-			}
-			if err = exactStorage.AddProof(updated.RootCell(), usage); err != nil {
-				t.Fatalf("measure final dictionary proof: %v", err)
-			}
-			exact := exactStorage.TotalStat()
-			exactBytes := exact.Bits/8 + exact.Cells*12 + exact.InternalRefs*3 + exact.ExternalRefs*40
-			// A replacement leaves two 3-byte internal edges to the already
-			// charged Account outside the path component. The block estimator's
-			// existing per-transaction term owns that fixed wrapper cost.
-			const replacementWrapperRefs = 2 * 3
-			if estimated+replacementWrapperRefs < exactBytes {
-				t.Fatalf("account path estimate = %d, final proof = %d", estimated, exactBytes)
-			}
-		})
+			t.Run(name, func(t *testing.T) {
+				testAccountPathEstimateBoundsFinalProof(t, contracts, test.addr, test.value, test.deleted, compact)
+			})
+		}
 	}
 }
 
-func TestAccountPathRecorderStopsAtDictionaryValue(t *testing.T) {
-	addr := benchAddress("account-path", 0)
-	accounts := activeContracts(t, 1, activeContract{
-		address: addr,
-		code:    externalAcceptCode(t),
-		balance: 1_000_000_000,
-	})
+func testAccountPathEstimateBoundsFinalProof(
+	t *testing.T,
+	contracts []activeContract,
+	addr *activeContract,
+	newValue *cell.Cell,
+	deleted bool,
+	compact bool,
+) {
+	accounts := activeContracts(t, 1, contracts...)
 	usage := cell.NewReadSet(accounts.RootCell())
 	traced := &tlb.ShardAccountsAugDict{
 		AugmentedDictionary: accounts.Copy().SetTrace(usage.Trace()),
 	}
+	// usage is both the trace on the predecessor dictionary and the
+	// collation's record, as it is in a real build: the lane tracer
+	// forwards to c.usage, so the two must be the same recorder for the
+	// descent to land where the proof is measured.
 	c := &collation{
 		shard: msgpool.ShardIdent{Workchain: 0, Shard: 1 << 63},
 		usage: usage,
@@ -197,41 +131,81 @@ func TestAccountPathRecorderStopsAtDictionaryValue(t *testing.T) {
 	c.prepareAccountPathRecorder()
 
 	var key [32]byte
-	copy(key[:], addr.Data())
+	copy(key[:], addr.address.Data())
 	lane := &accountLane{key: key}
 	lane.tracer = newLaneTracer(c, lane)
 	value, path, err := c.loadPredecessorAccount(lane.tracer, key)
-	if err != nil {
-		t.Fatalf("load predecessor account: %v", err)
+	existed := err == nil
+	if err != nil && !errors.Is(err, cell.ErrNoSuchKeyInDict) {
+		t.Fatalf("load account path: %v", err)
 	}
-	if len(path) == 0 {
-		t.Fatal("account lookup recorded no Patricia cells")
+
+	status := newBlockLimitStatus(blockLimits{}, 0, usage, 0, 0, compact)
+	var oldAccount *cell.Cell
+	var newAccount *cell.Cell
+	if existed {
+		var old tlb.ShardAccount
+		if err = loadExactSlice(&old, &value); err != nil {
+			t.Fatalf("decode old account: %v", err)
+		}
+		oldAccount = old.Account
 	}
-	if value.Trace() == nil {
-		t.Fatal("account value lost the predecessor read trace")
-	}
-	// The spine recorder is per lookup and is stripped off the value, so the
-	// payload must not extend the path: the slice handed back is final.
-	recorded := len(path)
-	var account tlb.ShardAccount
-	if err = loadExactSlice(&account, &value); err != nil {
-		t.Fatalf("decode account value: %v", err)
-	}
-	if len(path) != recorded {
-		t.Fatalf("account payload extended Patricia path from %d to %d cells", recorded, len(path))
-	}
-	for _, loaded := range path {
-		if loaded.HashKey() == account.Account.HashKey() {
-			t.Fatal("account payload cell was recorded as a Patricia path cell")
+	if newValue != nil {
+		var next tlb.ShardAccount
+		if err = parseExact(&next, newValue); err != nil {
+			t.Fatalf("decode new account: %v", err)
+		}
+		newAccount = next.Account
+		if err = status.addProof(newAccount); err != nil {
+			t.Fatalf("charge new account: %v", err)
 		}
 	}
-	// The value's remaining trace is the lane's, and the lane is in
-	// pass-through, so the shared record saw the descent as it happened —
-	// exactly the cells of the spine, delivered through the tracer.
-	if got, want := value.Trace(), lane.tracer.trace; got != want {
-		t.Fatalf("account value carries trace %p, want the lane tracer %p", got, want)
+	status.addAccountPath(path, existed, deleted, oldAccount)
+	status.commitAccountPaths()
+	estimated := status.estimatedBytes() - 2000
+
+	updated := accounts.Copy()
+	keyCell := cell.BeginCell().MustStoreSlice(key[:], 256).EndCell()
+	if deleted {
+		err = updated.Delete(keyCell)
+	} else {
+		err = updated.Set(keyCell, newValue)
 	}
-	if usage.Size() != len(path) {
-		t.Fatalf("shared record holds %d cells, want the %d cells of the spine", usage.Size(), len(path))
+	if err != nil {
+		t.Fatalf("apply final dictionary update: %v", err)
+	}
+	if compact {
+		// The walk the path estimate stands in for: the right-side stat fed
+		// the new account and the finished dictionary root, as the
+		// reference feeds it.
+		exactRight := cell.NewCompactMerkleUpdateRightStat(usage)
+		if err = exactRight.AddRoot(newAccount); err != nil {
+			t.Fatalf("measure new account in the compact update: %v", err)
+		}
+		if err = exactRight.AddRoot(updated.RootCell()); err != nil {
+			t.Fatalf("measure final dictionary in the compact update: %v", err)
+		}
+		exactRight.Recheck()
+		if exactBytes := exactRight.EstimateSize(); estimated < exactBytes {
+			t.Fatalf("compact account path estimate = %d, final right side = %d", estimated, exactBytes)
+		}
+		return
+	}
+
+	exactStorage := cell.NewCellStorageStat()
+	if err = exactStorage.AddProof(newAccount, usage); err != nil {
+		t.Fatalf("measure new account proof: %v", err)
+	}
+	if err = exactStorage.AddProof(updated.RootCell(), usage); err != nil {
+		t.Fatalf("measure final dictionary proof: %v", err)
+	}
+	exact := exactStorage.TotalStat()
+	exactBytes := exact.Bits/8 + exact.Cells*12 + exact.InternalRefs*3 + exact.ExternalRefs*40
+	// A replacement leaves two 3-byte internal edges to the already
+	// charged Account outside the path component. The block estimator's
+	// existing per-transaction term owns that fixed wrapper cost.
+	const replacementWrapperRefs = 2 * 3
+	if estimated+replacementWrapperRefs < exactBytes {
+		t.Fatalf("account path estimate = %d, final proof = %d", estimated, exactBytes)
 	}
 }

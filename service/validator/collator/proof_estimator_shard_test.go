@@ -266,23 +266,20 @@ func assertProofEstimatorsAgree(t *testing.T, sharded *proofSizeEstimator, refer
 	}
 }
 
-// The shard is picked from a byte the fingerprint does not read. If it were
-// picked from one of the first four, every fingerprint inside a shard would
-// share its low bits, and since the slot index is the fingerprint masked, the
-// table would use one slot in proofEstimatorShards and its probe runs would grow
-// with the population instead of staying flat.
+// The shard is picked from a byte the fingerprint does not read, so the slot
+// position inside a shard owes nothing to which shard it is.
 func TestProofEstimatorShardKeyIsOutsideTheFingerprint(t *testing.T) {
 	var hash cell.Hash
 	for i := range hash {
 		hash[i] = 0x11
 	}
-	base := proofCellFingerprint(hash)
+	base := cell.TableFingerprint(hash)
 	for shard := range proofEstimatorShards {
 		hash[len(hash)-1] = byte(shard)
 		if proofEstimatorShardOf(hash) != shard {
 			t.Fatalf("shard of a hash ending in %#02x = %d, want %d", shard, proofEstimatorShardOf(hash), shard)
 		}
-		if proofCellFingerprint(hash) != base {
+		if cell.TableFingerprint(hash) != base {
 			t.Fatalf("changing the shard byte moved the fingerprint")
 		}
 	}

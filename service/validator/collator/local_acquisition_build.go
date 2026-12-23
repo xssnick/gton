@@ -1143,9 +1143,14 @@ func applyCandidateStateUpdate(
 	if err != nil {
 		return nil, tlb.ShardStateUnsplit{}, none, err
 	}
-	stateRoot, err := cell.ApplyMerkleUpdate(oldRoot.WithoutTrace(), update)
+	// The block's own format decides the apply, never the global version: this
+	// replays a candidate that was already produced or stored, as the reference
+	// ChainState::apply does through AnyMerkleUpdate::apply. It does so without
+	// a cancellation token, and so does this: the replay belongs to a commit or
+	// a restore, not to the validation of one slot.
+	stateRoot, err := cell.ApplyAnyMerkleUpdate(context.Background(), oldRoot.WithoutTrace(), update)
 	if err != nil {
-		return nil, tlb.ShardStateUnsplit{}, none, fmt.Errorf("%w: apply state update: %v", ErrInvalidInput, err)
+		return nil, tlb.ShardStateUnsplit{}, none, candidateStateUpdateError("apply state update", err)
 	}
 	var state tlb.ShardStateUnsplit
 	if err = parseExact(&state, stateRoot); err != nil {
@@ -1156,8 +1161,9 @@ func applyCandidateStateUpdate(
 }
 
 func applyPreparedCandidateStateUpdate(
+	ctx context.Context,
 	previous []PreviousBlock,
-	update *cell.PreparedMerkleUpdate,
+	update *PreparedStateUpdate,
 ) (*cell.Cell, tlb.ShardStateUnsplit, cell.Hash, error) {
 	var none cell.Hash
 	if update == nil {
@@ -1167,9 +1173,9 @@ func applyPreparedCandidateStateUpdate(
 	if err != nil {
 		return nil, tlb.ShardStateUnsplit{}, none, err
 	}
-	stateRoot, err := update.ApplyTo(oldRoot.WithoutTrace())
+	stateRoot, err := update.ApplyTo(ctx, oldRoot.WithoutTrace())
 	if err != nil {
-		return nil, tlb.ShardStateUnsplit{}, none, fmt.Errorf("%w: apply state update: %v", ErrInvalidInput, err)
+		return nil, tlb.ShardStateUnsplit{}, none, candidateStateUpdateError("apply state update", err)
 	}
 	var state tlb.ShardStateUnsplit
 	if err = parseExact(&state, stateRoot); err != nil {
