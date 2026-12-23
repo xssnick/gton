@@ -18,7 +18,7 @@ const promoteBatchSize = 4
 // what it happens to learn, so without this the node would slowly slide towards
 // an empty live tier while its directory stayed full.
 func (s *overlaySubscription) topUpLiveTier(ctx context.Context) {
-	if !s.isActive() || !s.spec.hasDirectoryTier() {
+	if !s.isActive() || !s.spec.hasDirectoryTier() || s.liveTierRoom() <= 0 {
 		return
 	}
 
@@ -58,20 +58,10 @@ func (s *overlaySubscription) promotionCandidates() []*directoryEntry {
 
 	s.mx.Lock()
 	candidates := make([]*directoryEntry, 0, len(s.directory))
-	for id, entry := range s.directory {
-		if entry.live {
-			continue
+	for _, entry := range s.directory {
+		if s.directoryCandidateLocked(entry, now) {
+			candidates = append(candidates, entry.clone())
 		}
-		if _, attached := s.peers[id]; attached {
-			continue
-		}
-		if entry.announced == nil || !announcedNodeIsFresh(entry.announced, now) {
-			continue
-		}
-		if !s.directoryEntryReachableLocked(entry) {
-			continue
-		}
-		candidates = append(candidates, entry.clone())
 	}
 	s.mx.Unlock()
 

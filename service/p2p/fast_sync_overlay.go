@@ -634,7 +634,7 @@ func (s *overlaySubscription) probeFastSyncPeerCapabilities(
 		return false
 	}
 
-	if !peer.fixedMember && !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, 3, 3) {
+	if !peer.fixedMember && !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor) {
 		s.removePeerIfCurrent(peer)
 		return false
 	}

@@ -573,7 +573,7 @@ func TestAttachPublicAdvertisedPeerWaitsForPromotion(t *testing.T) {
 	if peer.noteReceive() || !peer.isPending() {
 		t.Fatal("inbound traffic promoted a peer before the capabilities probe")
 	}
-	peer.applyCapabilities(Capabilities{VersionMajor: 3, VersionMinor: 3})
+	peer.applyCapabilities(Capabilities{VersionMajor: minPeerProtoVersionMajor, VersionMinor: minPeerProtoVersionMinor})
 	if !peer.querySuccess(time.Millisecond) {
 		t.Fatal("compatible capabilities probe did not promote peer")
 	}

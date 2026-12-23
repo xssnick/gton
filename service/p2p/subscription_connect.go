@@ -74,6 +74,10 @@ func (s *overlaySubscription) connectOverlayNode(ctx context.Context, node overl
 	// live tier may still dial an eligible replacement; attachPooledPeer repeats
 	// the selection under the same lock before it commits the swap.
 	s.mx.Lock()
+	if s.publicIPFullLocked(peerID, endpoint.quicAddr) {
+		s.mx.Unlock()
+		return false, nil
+	}
 	// Proven: the endpoint came from this peer's own signed DHT record and the
 	// dial is our decision, not something a gossip flood can drive.
 	s.rememberDirectoryPeerLocked(
@@ -285,6 +289,11 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 		return false
 	}
 
+	if !pooled.route.QUICAddressStale() && s.publicIPFullLocked(pooled.id, pooled.route.QUICAddress()) {
+		s.mx.Unlock()
+		return false
+	}
+
 	var evicted *overlayPeer
 	var evictID PeerID
 	if len(s.peers) >= s.livePeerLimit() {
@@ -313,9 +322,8 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 		evicted = s.peers[evictID]
 		delete(s.peers, evictID)
 		s.removeNeighbourLocked(evictID)
-		// Demotion, not amnesia: the directory row stays, so the peer is still
-		// advertised, still a promotion candidate, and still served through the
-		// detached query path.
+		// Retain the directory row for rediscovery. It must pass a new probe
+		// before we can advertise it again.
 		s.markDirectoryLiveLocked(evictID, false)
 	}
 	if s.spec.peersStartPending() || (s.fastSync != nil && !fixedMember) {

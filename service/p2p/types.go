@@ -115,11 +115,20 @@ const (
 	// directory write, and one query used to be allowed to carry 300.
 	maxAdvertisedPeersPerQuery = 16
 
+	// The proto versions are answered to tonNode.getCapabilities. They follow
+	// FullNode::PROTO_VERSION_MAJOR and PROTO_VERSION_MINOR of the reference
+	// node (validator/full-node.h).
 	masterchainProtoVersionMajor   = 3
-	masterchainProtoVersionMinor   = 4
+	masterchainProtoVersionMinor   = 5
 	shardchainProtoVersionMajor    = 3
-	shardchainProtoVersionMinor    = 4
+	shardchainProtoVersionMinor    = 5
 	ordinarySimpleBroadcastMaxSize = 768
+
+	// The minimum peer proto version is the lowest tonNode.capabilities answer
+	// with which a probed peer is still admitted to an overlay, as in the
+	// reference OverlayImpl::process_pending_peer (overlay/overlay-peers.cpp).
+	minPeerProtoVersionMajor = 3
+	minPeerProtoVersionMinor = 4
 
 	peerStopUnreliability = 5.0
 	peerFailUnreliability = 10.0

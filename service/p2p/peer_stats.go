@@ -241,7 +241,7 @@ func (p *overlayPeer) downloadSuccess(bytes int64, elapsed time.Duration, slowTh
 }
 
 func (p *overlayPeer) noteSuccessLocked(now time.Time) bool {
-	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, 3, 3)
+	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor)
 	if promoted {
 		p.pending = false
 	}
@@ -267,7 +267,7 @@ func (p *overlayPeer) noteReceive() bool {
 	p.statsMx.Lock()
 	defer p.statsMx.Unlock()
 
-	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, 3, 3)
+	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor)
 	if promoted {
 		p.pending = false
 	}

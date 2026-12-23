@@ -3,6 +3,7 @@ package p2p
 import (
 	"crypto/ed25519"
 	"math/rand/v2"
+	"net/netip"
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl/overlay"
@@ -24,9 +25,8 @@ import (
 // while knowing 300, and a Go node paying ~50 KB and 5 goroutines per live row
 // has even more reason to keep the two apart.
 //
-// Evicting a live row therefore no longer means forgetting the peer: its
-// directory row survives, it is still advertised, and it can be promoted again.
-// Serving it while unattached is handled by the detached query path.
+// Evicting a live row preserves its directory row for promotion and detached
+// queries. Advertising it again requires a fresh capability check.
 type directoryEntry struct {
 	id       PeerID
 	pub      ed25519.PublicKey
@@ -48,6 +48,9 @@ type directoryEntry struct {
 	verified bool
 	// QUIC capability admission is independent of contact over an authenticated path.
 	quicCompatible bool
+	// admissionIPv4 is the address of the authenticated outbound path at
+	// admission. A new announcement or a route refresh cannot move its slot.
+	admissionIPv4 netip.Addr
 }
 
 // directoryTrust says how much a write may displace when the directory is full.
@@ -178,6 +181,7 @@ func (s *overlaySubscription) evictDirectoryLocked(now time.Time, trust director
 	if victim == nil {
 		return false
 	}
+	s.releaseAdmissionLocked(victim)
 	delete(s.directory, victim.id)
 	return true
 }
@@ -189,25 +193,27 @@ func colderDirectoryEntry(current, candidate *directoryEntry) *directoryEntry {
 	return current
 }
 
-// directoryEntryReachableLocked reports whether we can contact a row without a
-// DHT lookup: it either carries an address to dial, or the pool still holds a
-// transport for it, which acquirePeerEndpoint reuses by id.
-//
-// Requiring an address alone silently excluded every peer that reached us
-// first. On a public overlay an inbound peer never joins the roster, and the
-// gossip that files its row carries no address - overlay.node has no address
-// field - so those rows were neither gossip targets nor promotion candidates
-// even while their transport sat in the pool.
-func (s *overlaySubscription) directoryEntryReachableLocked(entry *directoryEntry) bool {
+// Promotion and ephemeral gossip share the same admission and reachability
+// rules. Expired directory-only peers no longer occupy an IPv4 slot.
+func (s *overlaySubscription) directoryCandidateLocked(entry *directoryEntry, now time.Time) bool {
+	if entry.live || s.peers[entry.id] != nil {
+		return false
+	}
+	if !announcedNodeIsFresh(entry.announced, now) {
+		s.releaseAdmissionLocked(entry)
+		return false
+	}
+	if entry.quicAddr == "" && s.spec.UseQUIC && s.node.peerRoutes != nil {
+		entry.quicAddr = s.node.peerRoutes.KnownQUICAddress(entry.id)
+	}
+	if s.publicIPFullLocked(entry.id, entry.quicAddr) {
+		return false
+	}
 	if entry.adnlAddr != "" || entry.quicAddr != "" {
 		return true
 	}
-	if s.spec.UseQUIC && s.node.peerRoutes != nil {
-		entry.quicAddr = s.node.peerRoutes.KnownQUICAddress(entry.id)
-		if entry.quicAddr != "" {
-			return true
-		}
-	}
+	// Gossip announcements carry no address. A peer that reached us first
+	// may still be reachable by id through its pooled transport.
 	return s.node != nil && s.node.pool != nil && s.node.pool.hasTransport(entry.id)
 }
 
@@ -216,6 +222,8 @@ func (s *overlaySubscription) markDirectoryLiveLocked(id PeerID, live bool) {
 		entry.live = live
 		if live {
 			entry.lastSeenAt = time.Now()
+		} else {
+			s.releaseAdmissionLocked(entry)
 		}
 	}
 }
@@ -249,14 +257,6 @@ func (s *overlaySubscription) noteDirectoryActivity(id PeerID, addr string) {
 	if addr != "" {
 		entry.adnlAddr = addr
 	}
-}
-
-func (s *overlaySubscription) recordDirectoryCompatibility(id PeerID, compatible bool) {
-	s.mx.Lock()
-	if entry := s.directory[id]; entry != nil {
-		entry.quicCompatible = compatible
-	}
-	s.mx.Unlock()
 }
 
 // directorySnapshot returns independent copies of the directory rows.

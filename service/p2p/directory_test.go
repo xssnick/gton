@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -55,8 +56,7 @@ func TestDirectoryRemembersAndRefreshes(t *testing.T) {
 	}
 }
 
-// The directory is what makes eviction from the live tier safe: the peer stays
-// known, advertised and promotable.
+// The directory keeps an evicted peer known and promotable.
 func TestDirectorySurvivesLiveEviction(t *testing.T) {
 	sub := testDirectorySubscription(t)
 	pub := testDirectoryPub(t)
@@ -91,6 +91,10 @@ func TestDirectoryEvictionPrefersColdNonLiveRows(t *testing.T) {
 			sub.directory[id].lastSeenAt = base
 		case 1:
 			coldID = id
+			ip := netip.MustParseAddr("192.0.2.1")
+			sub.directory[id].quicCompatible = true
+			sub.directory[id].admissionIPv4 = ip
+			sub.admittedPerIPv4 = map[netip.Addr]uint8{ip: 1}
 		}
 	}
 	// One more row forces an eviction.
@@ -105,6 +109,9 @@ func TestDirectoryEvictionPrefersColdNonLiveRows(t *testing.T) {
 	}
 	if coldKept {
 		t.Fatal("the coldest non-live row must be evicted")
+	}
+	if len(sub.admittedPerIPv4) != 0 {
+		t.Fatal("evicted directory peer retained its IPv4 slot")
 	}
 	if size > maxPeersPerOverlay {
 		t.Fatalf("directory grew past its cap: %d", size)
@@ -230,7 +237,7 @@ func TestAdvertisementDrawsFromDirectory(t *testing.T) {
 		id := testPeerID(fmt.Sprintf("adv-%d", i))
 		sub.rememberDirectoryPeerLocked(id, pub, "", "", node, now, directoryHearsay)
 		sub.mx.Unlock()
-		sub.recordDirectoryCompatibility(id, true)
+		sub.admitPublicPeer(id, nil)
 	}
 
 	if got := len(sub.overlayNodesSnapshot(maxPeersPerOverlay)); got != 5 {
@@ -365,7 +372,7 @@ func TestAdvertisementSamplesOnlyUpToLimit(t *testing.T) {
 		id := testPeerID(fmt.Sprintf("adv-%d", i))
 		sub.rememberDirectoryPeerLocked(id, pub, "", "", node, now, directoryHearsay)
 		sub.mx.Unlock()
-		sub.recordDirectoryCompatibility(id, true)
+		sub.admitPublicPeer(id, nil)
 	}
 
 	const limit = 3
@@ -413,7 +420,7 @@ func TestAdvertisementReturnsDeepCopies(t *testing.T) {
 	if list := sub.overlayNodesSnapshot(4); len(list) != 0 {
 		t.Fatal("gossip advertised a peer before QUIC capability admission")
 	}
-	sub.recordDirectoryCompatibility(id, true)
+	sub.admitPublicPeer(id, nil)
 	list := sub.overlayNodesSnapshot(4)
 	if len(list) != 1 {
 		t.Fatalf("advertised %d nodes, want 1", len(list))
