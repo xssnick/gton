@@ -19,6 +19,10 @@ import (
 
 const quicStartupTimeout = 5 * time.Second
 
+// twoStepRefusalLogPeriod throttles the per-overlay log of two-step private
+// overlay broadcasts refused at the QUIC ingress.
+const twoStepRefusalLogPeriod = 10 * time.Second
+
 const (
 	broadcastTwoStepSimpleSchema = "overlay.broadcastTwostepSimple flags:int date:int src:PublicKey src_adnl_id:int256 certificate:overlay.Certificate data:bytes extra:bytes signature:bytes = overlay.Broadcast"
 	broadcastTwoStepFECSchema    = "overlay.broadcastTwostepFec flags:int date:int src:PublicKey src_adnl_id:int256 certificate:overlay.Certificate data_hash:int256 data_size:int seqno:int part:bytes extra:bytes signature:bytes = overlay.Broadcast"
@@ -362,9 +366,29 @@ func (n *Node) handleQUICMessage(
 			if err != nil {
 				return fmt.Errorf("parse QUIC private overlay broadcast: %w", err)
 			}
-			return sub.broadcastReceiver.HandleMessage(quicBroadcastSource{
+			err = sub.broadcastReceiver.HandleMessage(quicBroadcastSource{
 				id: &peer.id,
 			}, message)
+			if err != nil &&
+				!errors.Is(err, overlay.ErrBroadcastRejected) &&
+				!errors.Is(err, errPrivateOverlayPrecheckRefused) {
+				// The receiver refused the broadcast before delivery, so this
+				// node never sees the candidate it carries. The members of a
+				// consensus overlay that disagree on the signed form
+				// (sign_overlay_id) refuse every candidate of each other here,
+				// and such a network stalls with nothing in the logs above
+				// Debug; hence Warn, sampled per overlay. What the overlay owner
+				// refuses is left out: a session that is not running yet, is
+				// stopping or is past the slot does so in normal operation, and
+				// would use up the sample a real fault needs.
+				sub.twoStepRefusalLog.Warn().
+					Err(err).
+					Str("peer_id", peer.id.String()).
+					Bool("sign_overlay_id", sub.spec.PrivateTwoStepSignOverlayID).
+					Msg("refused two-step private overlay broadcast")
+			}
+
+			return err
 		}
 		if len(body) == 4 && binary.LittleEndian.Uint32(body) == forgetPeerConstructorID {
 			if current := sub.peerByID(peer.id); current != nil {

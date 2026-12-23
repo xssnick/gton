@@ -35,6 +35,12 @@ type PrivateOverlayConfig struct {
 	EnableTwoStep                   bool
 	TwoStepIntermediateMembers      []PeerID
 	BroadcastSigner                 overlay.BroadcastSigner
+
+	// TwoStepSignOverlayID makes two-step broadcast signatures, sent and
+	// verified, cover the overlay short id (the toSignV2 objects), as
+	// OverlayOptions::twostep_sign_overlay_id_ does in the C++ node. Every
+	// member has to agree: the two forms never verify as one another.
+	TwoStepSignOverlayID bool
 }
 
 // PrivateOverlayCallbacks are invoked synchronously on authenticated overlay
@@ -272,6 +278,7 @@ func (r *PrivateOverlayRegistry) buildSpec(
 		UseQUIC:                         true,
 		PrivateAllowLegacyBroadcasts:    cfg.AllowLegacyBroadcasts,
 		PrivateTwoStep:                  cfg.EnableTwoStep,
+		PrivateTwoStepSignOverlayID:     cfg.TwoStepSignOverlayID,
 		PrivateTwoStepIntermediateIDs:   twoStepIntermediateIDs,
 		PrivateUnauthenticatedBroadcast: cfg.MaxUnauthenticatedBroadcastSize,
 	}, signer, nil
@@ -503,7 +510,10 @@ func (o *PrivateOverlay) BroadcastTwoStep(
 	// (cppnode/ton/overlay/broadcast-twostep.cpp:263-265). The caller's context
 	// is the only bound, and it belongs to a background sender rather than to
 	// the slot that produced the candidate.
-	result, err := overlay.SendBroadcastTwoStep(
+	//
+	// Sent through the overlay's receiver so the signature takes the form the
+	// receiver verifies (PrivateOverlayConfig.TwoStepSignOverlayID).
+	result, err := o.sub.broadcastReceiver.SendBroadcastTwoStep(
 		ctx,
 		overlay.BroadcastTwoStepSendRequest{
 			Signer:      signer,

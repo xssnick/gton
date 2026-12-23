@@ -64,6 +64,12 @@ func TestPrivateOverlayTwoStepDispatchesEntireRosterIndependently(t *testing.T) 
 					peers = append(peers, &overlayPeer{id: id, rldpOverlay: wrapped})
 				}
 
+				receiver, err := overlay.NewBroadcastReceiver(overlayID[:], 0, false, false)
+				if err != nil {
+					t.Fatalf("create broadcast receiver: %v", err)
+				}
+				defer receiver.Close()
+
 				sub := &overlaySubscription{
 					node: &Node{localID: testPeerID("private-roster-source")},
 					spec: overlaySpec{
@@ -71,6 +77,7 @@ func TestPrivateOverlayTwoStepDispatchesEntireRosterIndependently(t *testing.T) 
 						PrivateTwoStep:                true,
 						PrivateTwoStepIntermediateIDs: members,
 					},
+					broadcastReceiver: receiver,
 				}
 				sub.broadcastTargets.Store(&broadcastTargetsSnapshot{builtAt: time.Now(), peers: peers})
 				handle := &PrivateOverlay{

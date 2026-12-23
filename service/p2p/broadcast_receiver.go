@@ -79,6 +79,10 @@ func (n *Node) newOverlaySubscriptionWithPrivate(
 			Burst:  1,
 			Period: localSendDropLogPeriod,
 		}),
+		twoStepRefusalLog: subLog.Sample(&zerolog.BurstSampler{
+			Burst:  1,
+			Period: twoStepRefusalLogPeriod,
+		}),
 		peers:             map[PeerID]*overlayPeer{},
 		peerNotify:        make(chan struct{}, 1),
 		broadcastReceiver: receiver,
@@ -116,6 +120,7 @@ func (n *Node) newOverlaySubscriptionWithPrivate(
 	}
 	if spec.usesTwoStepDelivery() {
 		receiver.EnableBroadcastTwoStep(n.localID.Bytes(), twoStepPeerSet{sub: sub})
+		receiver.SetBroadcastTwoStepSignOverlayID(spec.PrivateTwoStepSignOverlayID)
 	}
 	if spec.usesPlumtree() {
 		sub.plumtree, err = newPlumtreeRuntime(sub)
@@ -229,9 +234,15 @@ func broadcastDelivery(delivery overlay.BroadcastDelivery) (Delivery, bool) {
 	}
 }
 
+// errPrivateOverlayPrecheckRefused marks a broadcast the owner of a private
+// overlay turned down before delivery: the overlay is closing, or the owner's
+// precheck has no use for the broadcast now. That is an answer about the state
+// of the owner and not a fault of the broadcast.
+var errPrivateOverlayPrecheckRefused = errors.New("refused by the private overlay owner")
+
 func (s *overlaySubscription) precheckPrivateOverlayBroadcast(info overlay.BroadcastPrecheckInfo) error {
 	if !s.isActive() || s.private == nil || !s.private.begin() {
-		return ErrPrivateOverlayClosed
+		return fmt.Errorf("%w: %w", errPrivateOverlayPrecheckRefused, ErrPrivateOverlayClosed)
 	}
 	defer s.private.done()
 
@@ -247,7 +258,11 @@ func (s *overlaySubscription) precheckPrivateOverlayBroadcast(info overlay.Broad
 	if callback == nil {
 		return nil
 	}
-	return callback(s.node.runCtx, request)
+	if err = callback(s.node.runCtx, request); err != nil {
+		return fmt.Errorf("%w: %w", errPrivateOverlayPrecheckRefused, err)
+	}
+
+	return nil
 }
 
 func (s *overlaySubscription) handlePrivateOverlayBroadcast(

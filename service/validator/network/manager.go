@@ -431,6 +431,12 @@ func signerPublicKeysEqual(left, right overlay.BroadcastSigner) bool {
 	return bytes.Equal(left.PublicKey(), right.PublicKey())
 }
 
+// twoStepSignOverlayIDProtocolVersion is the config-30 protocol_version from
+// which two-step candidate broadcasts of the consensus overlay are signed
+// together with the overlay id. Below it a signature carries nothing of the
+// overlay and could be replayed into another one that authorizes the same key.
+const twoStepSignOverlayIDProtocolVersion = 3
+
 func (s sessionSpec) consensusOverlayConfig() p2p.PrivateOverlayConfig {
 	return p2p.PrivateOverlayConfig{
 		Name:                            fmt.Sprintf("consensus.%x", s.id[:6]),
@@ -446,6 +452,9 @@ func (s sessionSpec) consensusOverlayConfig() p2p.PrivateOverlayConfig {
 		// signer available to protocol 1 and standalone collators without
 		// exposing its private key.
 		BroadcastSigner: nil,
+		// NewConsensusConfig::twostep_sign_overlay_id() in the C++ node, which
+		// sets it on the consensus overlay only (validator/consensus/private-overlay.cpp).
+		TwoStepSignOverlayID: s.protocolVersion >= twoStepSignOverlayIDProtocolVersion,
 	}
 }
 
