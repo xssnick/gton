@@ -460,5 +460,14 @@ func (n *Node) rememberAssembledShardCandidates(blocks []DownloadedBlock) {
 			cacheResult = broadcastPipelineResultSuccess
 		}
 		n.observeBroadcastPipelineStageSince(cacheStarted, broadcastPipelineStageHotCacheNotify, block.Kind, "", cacheResult)
+
+		// The candidate body is bound by root hash and file hash to a proof link
+		// of a signature-verified shard top description, so the block is the
+		// finally signed top itself or an ancestor of it. An ancestor's own
+		// approve signatures may never arrive, and the state of the signed top
+		// is built on its state: publish the block unlisted, as the reference
+		// builds the state of such an ancestor from cached_block_data_
+		// (wait_block_state_short).
+		n.publishNonfinalDownloadedBlock(&block, tnstore.LiveBlockNonfinalNotarized)
 	}
 }

@@ -10,10 +10,9 @@ import (
 )
 
 type nonfinalParsedStateUpdate struct {
-	root                 *cell.Cell
-	meta                 *storage.BlockMeta
-	update               *cell.Cell
-	validatedStateUpdate *cell.Cell
+	root   *cell.Cell
+	meta   *storage.BlockMeta
+	update *cell.Cell
 }
 
 func nonfinalStateFromSnapshot(block storage.LiveBlockArtifacts, loader cell.LazyCellLoader) (*storage.BlockState, *storage.BlockMeta, storage.StateCellRecords, error) {
@@ -35,12 +34,21 @@ func nonfinalStateFromSnapshot(block storage.LiveBlockArtifacts, loader cell.Laz
 	return state, block.Meta.Clone(), records, nil
 }
 
-// nonfinalParseStateUpdate extracts and validates the block's Merkle state
-// update. updateTrusted marks a publisher-provided StateUpdate as coming from
-// a signed, hash-anchored block whose update needs no standalone validation.
-// validatedStateUpdate is an exact immutable cell previously accepted here;
-// a different cell is always validated independently.
-func nonfinalParseStateUpdate(block storage.LiveBlockArtifacts, updateTrusted bool, validatedStateUpdate *cell.Cell) (nonfinalParsedStateUpdate, error) {
+// nonfinalParseStateUpdate extracts the block's state update.
+//
+// Every block published here is covered by a verified validator certificate
+// (storage.LiveBlockNonfinalKind), and that certificate is what vouches for
+// the state the update names. It has to be: a compact update has no
+// parent-independent check beyond its header, so for an unsigned block nothing
+// could tell a forged new state from a real one short of a full apply.
+//
+// An update the publisher already extracted from the block is therefore taken
+// as the block spells it, as the sync apply takes it. One that has to be
+// extracted here, from a block the publisher handed over undecoded, also gets
+// the one check available without the previous state
+// (storage.ValidateStateUpdateWithoutParent). The old root is matched against
+// the previous state before publication in both cases.
+func nonfinalParseStateUpdate(block storage.LiveBlockArtifacts) (nonfinalParsedStateUpdate, error) {
 	root := block.Root
 	if root == nil && len(block.BlockData) > 0 {
 		parsed, err := ParseTrustedBlockBOC(block.Block, block.BlockData)
@@ -60,7 +68,7 @@ func nonfinalParseStateUpdate(block storage.LiveBlockArtifacts, updateTrusted bo
 
 	meta := block.Meta
 	stateUpdate := block.StateUpdate
-	updateValidated := stateUpdate != nil && updateTrusted
+	extracted := stateUpdate == nil
 	if meta == nil {
 		parsed, err := storage.ParseVerifiedBlockCell(block.Block, root)
 		if err != nil {
@@ -88,23 +96,16 @@ func nonfinalParseStateUpdate(block storage.LiveBlockArtifacts, updateTrusted bo
 	if stateUpdate == nil {
 		return nonfinalParsedStateUpdate{root: root, meta: meta.Clone()}, nil
 	}
-	validationMemoMatches := stateUpdate == validatedStateUpdate
-	if !updateValidated && !validationMemoMatches {
-		if err = cell.ValidateMerkleUpdate(stateUpdate); err != nil {
+	if extracted {
+		if _, err = storage.ValidateStateUpdateWithoutParent(stateUpdate); err != nil {
 			return nonfinalParsedStateUpdate{}, fmt.Errorf("validate non-final state update: %w", err)
 		}
-		validationMemoMatches = true
 	}
 
-	var validationMemo *cell.Cell
-	if validationMemoMatches {
-		validationMemo = stateUpdate
-	}
 	return nonfinalParsedStateUpdate{
-		root:                 root,
-		meta:                 meta.Clone(),
-		update:               stateUpdate,
-		validatedStateUpdate: validationMemo,
+		root:   root,
+		meta:   meta.Clone(),
+		update: stateUpdate,
 	}, nil
 }
 
@@ -113,7 +114,7 @@ func nonfinalStateFromParsedUpdate(block storage.LiveBlockArtifacts, parsed nonf
 		return nil, storage.StateCellRecords{}, nil
 	}
 
-	updateTo, err := parsed.update.PeekRef(1)
+	updateTo, err := cell.MerkleUpdateNewRoot(parsed.update)
 	if err != nil {
 		return nil, storage.StateCellRecords{}, fmt.Errorf("load non-final state update target: %w", err)
 	}
@@ -148,7 +149,12 @@ func nonfinalStateUpdateApplies(previous []*storage.BlockState, update *cell.Cel
 	if err != nil {
 		return err
 	}
-	if err = cell.MayApplyMerkleUpdate(currentRoot, update); err != nil {
+
+	header, err := cell.UnpackMerkleUpdateHeader(update)
+	if err != nil {
+		return fmt.Errorf("read non-final state update header: %w", err)
+	}
+	if err = header.CheckOldRoot(currentRoot); err != nil {
 		return fmt.Errorf("non-final state update does not match previous state: %w", err)
 	}
 	return nil

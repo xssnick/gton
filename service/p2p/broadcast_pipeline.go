@@ -1159,8 +1159,13 @@ func (s *overlaySubscription) acceptedBlockCandidateBroadcast(fingerprint string
 		assembleResult = broadcastPipelineResultSuccess
 	}
 	s.node.chainNode().observeBroadcastPipelineStageSince(assembleStarted, broadcastPipelineStageFinalityAssemble, kind, delivery, assembleResult)
+	// An unsigned candidate is cached and not published to the non-final view on
+	// its own: nothing vouches for the state its update names (reference
+	// add_cached_block_data). It gets there through acceptBroadcastEvent, once a
+	// verified certificate is assembled for it, or through
+	// rememberShardBlockCandidate, once a verified shard top description covers
+	// it.
 	s.node.chainNode().rememberShardBlockCandidate(downloaded)
-	s.node.chainNode().publishNonfinalDownloadedBlock(downloaded, storage.LiveBlockNonfinalCandidate)
 	if !isMasterchainBlock(downloaded.ID) {
 		s.node.chainNode().observeBlockReceived(s.node.chainNode().runCtx, downloaded, false)
 	}
@@ -1231,9 +1236,22 @@ func (n *Node) acceptBroadcastEvent(event BroadcastEvent, skipAcceptedMetric boo
 			cacheResult = broadcastPipelineResultSuccess
 		}
 		n.observeBroadcastPipelineStageSince(cacheStarted, broadcastPipelineStageHotCacheNotify, event.Kind, event.Delivery, cacheResult)
-		if !event.Downloaded.NotarizedOnly {
-			n.publishNonfinalDownloadedBlock(event.Downloaded, storage.LiveBlockNonfinalSigned)
+		// Every block reaching this point carries a signature set this node has
+		// verified. A notarized block is published too, unlisted: the state of
+		// the next finally signed block is built on its state, and an unsigned
+		// candidate never supplies one.
+		//
+		// The publication runs before the event is pushed, although it delays
+		// the push and the relay by the state build. The event of a finally
+		// signed shard block becomes a shard top description, and masterchain
+		// collation reads the state of a new shard top from the non-final view
+		// without waiting: a top whose state is still being built there is left
+		// out of the block being collated.
+		nonfinalKind := storage.LiveBlockNonfinalSigned
+		if event.Downloaded.NotarizedOnly {
+			nonfinalKind = storage.LiveBlockNonfinalNotarized
 		}
+		n.publishNonfinalDownloadedBlock(event.Downloaded, nonfinalKind)
 		n.observeBroadcastBlockReceived(n.runCtx, event.Downloaded, !event.Downloaded.NotarizedOnly)
 	}
 	if !n.eventQueue.Push(event) {

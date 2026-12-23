@@ -235,8 +235,9 @@ func newParsedBlockCandidateBroadcast(kind string, id ton.BlockIDExt, data []byt
 	// The standalone merkle-update walk is intentionally skipped: candidate
 	// content is anchored by the root/file hash checks above, the finality
 	// assemble path only pairs candidates whose full ID matches a
-	// signature-verified block, and the liveview non-final store validates
-	// candidate-origin updates itself before building speculative state.
+	// signature-verified block, and no state is built from an unsigned
+	// candidate: it reaches the non-final store only once paired with a
+	// verified certificate.
 	meta, err := tnstore.BuildBlockMetaFromParsedBlock(id, parsed)
 	if err != nil {
 		return nil, fmt.Errorf("%s build block meta %s: %w", kind, tnstore.FormatBlockRef(id), err)

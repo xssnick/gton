@@ -136,10 +136,13 @@ func (s *Server) handleNonfinalPendingShardBlocks(query ton.NonfinalGetPendingSh
 		filter = &storage.ShardKey{Workchain: query.WC, Shard: query.Shard}
 	}
 
-	signed, candidates := s.store.NonfinalPendingShardBlocks(filter)
+	// The response keeps its candidates vector and it is always empty: the
+	// reference get_pending_shard_blocks_for_litequery reports signed blocks
+	// only, since an unsigned candidate has no state anyone vouched for.
+	signed, _ := s.store.NonfinalPendingShardBlocks(filter)
 	return ton.NonfinalPendingShardBlocks{
 		SignedBlocks: blockIDPtrSlice(signed),
-		Candidates:   blockIDPtrSlice(candidates),
+		Candidates:   []*ton.BlockIDExt{},
 	}
 }
 

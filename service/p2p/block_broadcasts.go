@@ -608,9 +608,12 @@ func (b *BlockBroadcasts) cacheTrustedCandidate(candidate TrustedBlockCandidate)
 		return
 	}
 
+	// The candidate is only cached: it reaches the non-final view through
+	// acceptBroadcastEvent once a verified certificate is assembled for it, or
+	// through rememberShardBlockCandidate once a verified shard top description
+	// covers it.
 	assembled, finalityErr := b.node.rememberBlockFinalityCandidate(downloaded)
 	b.node.rememberShardBlockCandidate(downloaded)
-	b.node.publishNonfinalDownloadedBlock(downloaded, storage.LiveBlockNonfinalCandidate)
 	if !isMasterchainBlock(downloaded.ID) {
 		b.node.observeBlockReceived(b.node.runCtx, downloaded, false)
 	}

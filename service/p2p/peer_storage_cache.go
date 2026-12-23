@@ -26,9 +26,9 @@ func (n *Node) publishNonfinalDownloadedBlock(downloaded *DownloadedBlock, kind 
 		BlockData: downloaded.BlockBOC,
 		Meta:      downloaded.Meta,
 		// Extracted at broadcast/download decode; carrying it over lets the
-		// non-final store skip re-parsing the block. The store decides by
-		// artifact kind whether the update still needs merkle validation
-		// (unsigned candidates do).
+		// non-final store skip re-parsing the block. Every block published
+		// here is covered by a verified certificate (kind), so the store
+		// takes the update as the block spells it.
 		StateUpdate: downloaded.StateUpdate,
 	}, kind); err != nil {
 		n.log.Debug().
