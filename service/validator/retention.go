@@ -293,10 +293,15 @@ func resolverCacheLogPeriod(targetRate time.Duration) uint32 {
 // lag, and it is deliberately half of retentionFloorCapDuration so the lineage
 // a validation resumes into is still retained when its wait ends.
 //
-// The honest cost is the other side: a validation still pending long after its
-// slot was settled cannot change that outcome. What it holds is one goroutine
-// parked in stateResolver.resolve plus the candidate it already had in hand, and
-// the deadline releases exactly those two.
+// The honest cost is the other side: a validation still pending after its slot
+// was settled cannot change that outcome. The consensus engine ends the ones it
+// can see: finalization that advances past a slot cancels that slot's validation
+// at once (simplex voterFinalizationObserved, sessionRuntime.ValidateCandidate),
+// as the reference does with the slot's cancellation token. What is left for
+// the deadline is a validation of a slot that is settled but that finalization
+// has not passed yet. It holds one goroutine parked in stateResolver.resolve
+// plus the candidate it already had in hand, and the deadline releases exactly
+// those two.
 //
 // What the deadline does NOT bound — stated precisely, because the previous
 // version of this comment claimed it bounded the wait itself:

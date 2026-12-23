@@ -208,6 +208,66 @@ func TestBlockStatsValidationObserverCountsOnlyTerminalBlockValidations(t *testi
 	}
 }
 
+// A superseded validation is a class of its own in the Prometheus counter and
+// in both duration histograms, and never reaches the validator-engine block
+// counters: the reference records no statistics for a cancelled query. A
+// validation cancelled for any other reason is still a failed one there.
+func TestSupersededValidationHasItsOwnMetricClassAndNoBlockCounter(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics, err := NewPrometheusValidationMetrics(validatorMetricsTestRegistry{registry: registry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockStats := blockstats.New()
+	observer := NewBlockStatsObserver(blockStats, metrics.Observer())
+
+	for _, chain := range []collator.MetricChain{collator.MetricChainMasterchain, collator.MetricChainShardchain} {
+		observer.ObserveValidation(ValidationObservation{
+			ValidationContext: ValidationContext{Chain: chain, Kind: ValidationKindBlock, Origin: ValidationOriginRemote},
+			Result:            ValidationResultSuperseded,
+			DecisionDuration:  400 * time.Millisecond,
+			ReadyDuration:     400 * time.Millisecond,
+		})
+	}
+	if got := blockStats.BlockStats().Validated; got.Master.OK+got.Master.Error+got.Shard.OK+got.Shard.Error != 0 {
+		t.Fatalf("validator-engine counters after superseded validations = %#v, want none", got)
+	}
+
+	for _, chain := range []string{"masterchain", "shardchain"} {
+		labels := map[string]string{"chain": chain, "kind": "block", "origin": "remote", "result": "superseded"}
+		if got := validatorCounterValue(
+			validatorMetricFamily(t, registry, "gton_validator_validations_total"), labels,
+		); got != 1 {
+			t.Fatalf("%s superseded validations = %v, want 1", chain, got)
+		}
+		for _, histogram := range []string{
+			"gton_validator_validation_decision_duration_seconds",
+			"gton_validator_validation_ready_duration_seconds",
+		} {
+			if got := validatorHistogramCount(validatorMetricFamily(t, registry, histogram), labels); got != 1 {
+				t.Fatalf("%s samples of %s superseded validations = %d, want 1", histogram, chain, got)
+			}
+		}
+
+		labels["result"] = "error"
+		if got := validatorCounterValue(
+			validatorMetricFamily(t, registry, "gton_validator_validations_total"), labels,
+		); got != 0 {
+			t.Fatalf("%s superseded validations counted as errors = %v", chain, got)
+		}
+	}
+
+	observer.ObserveValidation(ValidationObservation{
+		ValidationContext: ValidationContext{
+			Chain: collator.MetricChainShardchain, Kind: ValidationKindBlock, Origin: ValidationOriginRemote,
+		},
+		Result: ValidationResultCanceled,
+	})
+	if got := blockStats.BlockStats().Validated; got.Shard.Error != 1 || got.Shard.OK+got.Master.OK+got.Master.Error != 0 {
+		t.Fatalf("validator-engine counters after a cancelled validation = %#v, want one failed shard validation", got)
+	}
+}
+
 func TestSessionSpecRejectionCounterCountsTransitions(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	metrics, err := NewPrometheusValidationMetrics(validatorMetricsTestRegistry{registry: registry})

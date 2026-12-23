@@ -2,6 +2,7 @@ package simplex
 
 import (
 	"container/heap"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"fmt"
@@ -302,7 +303,7 @@ type simHooks struct {
 	node *simNode
 }
 
-func (h *simHooks) ValidateCandidate(c *Candidate, done func(error)) {
+func (h *simHooks) ValidateCandidate(_ context.Context, c *Candidate, done func(error)) {
 	s := h.node.s
 	delay := 5 * time.Millisecond
 	if d, ok := s.cfg.validationDelay[h.node.idx]; ok {

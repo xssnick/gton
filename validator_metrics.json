@@ -1064,7 +1064,7 @@
       "spec": {
         "id": 11,
         "title": "Unsuccessful validations",
-        "description": "Failures only, excluding success. Results are stacked by outcome.",
+        "description": "Everything except success, stacked by outcome. `superseded` means the network finalized past the slot first and is not a failure.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -4899,7 +4899,7 @@
       "spec": {
         "id": 40,
         "title": "Unsuccessful validations",
-        "description": "Failures only, excluding success. Results are stacked by outcome.",
+        "description": "Everything except success, stacked by outcome. `superseded` means the network finalized past the slot first and is not a failure.",
         "links": [],
         "data": {
           "kind": "QueryGroup",

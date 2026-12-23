@@ -1153,8 +1153,32 @@ func (r *sessionRuntime) ServeCandidate(
 	return response, err
 }
 
-func (r *sessionRuntime) ValidateCandidate(candidate *simplex.Candidate, done func(error)) {
+// ValidateCandidate runs one candidate validation under slotCtx, which the
+// consensus engine cancels once finalization advances past the candidate's
+// slot. The reference does the same with the CancellationTokenSource of the
+// slot state: the token travels in the ValidationRequest into ValidateQuery,
+// and a query that ends on it neither logs a rejection nor records statistics.
+//
+// The engine ends slotCtx when it stops or fails as well, and says which it was
+// in the cancellation cause. The cause is carried over into the validation
+// context as it is, so that context itself tells a validation the network
+// outran (simplex.ErrSlotFinalized) from one that ended with the session or on
+// its deadline, without a second context travelling beside it.
+func (r *sessionRuntime) ValidateCandidate(
+	slotCtx context.Context,
+	candidate *simplex.Candidate,
+	done func(error),
+) {
 	if !r.spawn(func(ctx context.Context) {
+		// The reference checks the token before it announces the validation
+		// (BlockValidatorImpl::process), so a slot that was finalized while
+		// this task waited to start costs nothing here either.
+		if err := slotCtx.Err(); err != nil {
+			done(err)
+
+			return
+		}
+
 		// C++ runs try_notarize as a detached task: both CandidateReject and a
 		// validation-task error abort only this candidate, never the consensus
 		// actor. Preserve that distinction in the error chain for diagnostics, but
@@ -1163,13 +1187,39 @@ func (r *sessionRuntime) ValidateCandidate(candidate *simplex.Candidate, done fu
 		// because most of it is a wait on this node's apply pipeline rather than
 		// validation work; see retention.go. It expires into an abstention, never
 		// into a rejection, and session retirement cancels it earlier.
-		validationCtx, cancel := context.WithTimeout(ctx, candidateValidationTimeout)
-		defer cancel()
+		deadlineCtx, cancelDeadline := context.WithTimeout(ctx, candidateValidationTimeout)
+		defer cancelDeadline()
+		validationCtx, supersede := context.WithCancelCause(deadlineCtx)
+		defer supersede(nil)
+		stop := context.AfterFunc(slotCtx, func() { supersede(context.Cause(slotCtx)) })
+		defer stop()
 
-		done(r.validateCandidate(validationCtx, candidate))
+		err := r.validateCandidate(validationCtx, candidate)
+		if validationSuperseded(validationCtx, err) && r.log != nil {
+			r.log.Debug().
+				Hex("session_id", r.config.SessionID[:]).
+				Uint32("slot", candidate.ID.Slot).
+				Msg("candidate validation cancelled: consensus advanced past the slot")
+		}
+		done(err)
 	}) {
 		done(context.Canceled)
 	}
+}
+
+// validationSuperseded reports whether a validation ended because consensus
+// finalized past its slot, as opposed to reaching a verdict, hitting its
+// deadline or being stopped with the session or with a halting engine.
+//
+// It is the reference's cancelled_ flag: set in ValidateQuery::fatal_error only
+// for an error that is the cancellation while the token is cancelled, and never
+// by reject_query. A rejection reached before the validation noticed the
+// cancellation therefore stays a rejection here as well, and so does a local
+// failure that is not the cancellation; the engine drops either with the slot,
+// as the reference's try_notarize does.
+func validationSuperseded(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && !errors.Is(err, ErrCandidateRejected) &&
+		context.Cause(ctx) == simplex.ErrSlotFinalized
 }
 
 func (r *sessionRuntime) validateCandidate(ctx context.Context, candidate *simplex.Candidate) error {
@@ -1188,9 +1238,17 @@ func (r *sessionRuntime) validateCandidate(ctx context.Context, candidate *simpl
 		decisionDuration = readyDuration
 	}
 	r.metrics.AddValidationInflight(metricContext, -1)
+	result := validationResult(err)
+	if validationSuperseded(ctx, err) {
+		// Reported under its own class: these are the validations this node
+		// ran slower than the network finalized, and leaving them out would
+		// cut exactly that tail off the duration histograms. The
+		// validator-engine counters skip the class (blockStatsValidationObserver).
+		result = ValidationResultSuperseded
+	}
 	r.metrics.ObserveValidation(ValidationObservation{
 		ValidationContext: metricContext,
-		Result:            validationResult(err),
+		Result:            result,
 		DecisionDuration:  decisionDuration,
 		ReadyDuration:     readyDuration,
 	})

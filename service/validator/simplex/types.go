@@ -45,6 +45,7 @@
 package simplex
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
@@ -400,13 +401,22 @@ type CandidateRejection interface {
 // error makes this validator abstain. A store error is fatal because a
 // validator must be able to serve every candidate it votes to notarize.
 //
+// The context of ValidateCandidate belongs to the candidate's slot. The engine
+// cancels it when finalization advances past that slot, and when the engine
+// stops or fails. From then on no verdict can become a vote, so the validation
+// is expected to stop, and done must still be invoked: whatever it reports is
+// discarded, and counted neither as a rejection nor as an abstention.
+// context.Cause(ctx) says which of the two it was: it is ErrSlotFinalized only
+// when finalization advanced past the slot, and context.Canceled when the
+// engine stopped or failed, or when the context is released after done.
+//
 // HandleWindow and the outcome methods run on the engine goroutine and must
 // not block. Every validator and observer receives HandleWindow as soon as the
 // pool enters it; the restart cursor is persisted independently. Notarized and
 // finalized events are re-emitted during journal replay, so implementations
 // must be idempotent. Candidate methods are not called for observer engines.
 type Hooks interface {
-	ValidateCandidate(c *Candidate, done func(error))
+	ValidateCandidate(ctx context.Context, c *Candidate, done func(error))
 	StoreCandidate(c *Candidate, done func(error))
 	HandleWindow(w Window)
 

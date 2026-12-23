@@ -3382,7 +3382,7 @@ func TestSessionRuntimeValidationErrorAbstainsWithoutStopping(t *testing.T) {
 		t.Fatal(err)
 	}
 	validationDone := make(chan error, 1)
-	runtime.ValidateCandidate(&artifact.Candidate, func(err error) { validationDone <- err })
+	runtime.ValidateCandidate(context.Background(), &artifact.Candidate, func(err error) { validationDone <- err })
 	select {
 	case err := <-validationDone:
 		if !errors.Is(err, validationErr) {

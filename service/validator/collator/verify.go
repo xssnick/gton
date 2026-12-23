@@ -722,6 +722,12 @@ func verifyPreparedMasterCandidate(
 		if err != nil {
 			return fmt.Errorf("calculate candidate global balance: %w", err)
 		}
+		// The reference polls its limits once more between the global balance
+		// it waited for and the verdict on it (ValidateQuery::finish_query), so
+		// a validation that was cancelled meanwhile ends as cancelled.
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if next.Cmp(masterState.nextExtra.GlobalBalance.Coins.NanoRef()) != 0 {
 			return fmt.Errorf("%w: stored global balance differs from actual balance", ErrInvalidInput)
 		}

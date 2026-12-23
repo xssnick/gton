@@ -43,6 +43,12 @@ const (
 	ValidationResultCanceled
 	ValidationResultDeadline
 	ValidationResultError
+	// ValidationResultSuperseded is a validation that ended on the consensus
+	// cancellation: finalization advanced past the candidate's slot while this
+	// node was still validating it. It is neither a failure of the candidate
+	// nor of this node's validation, only a sign that the node validates
+	// slower than the network finalizes.
+	ValidationResultSuperseded
 	validationResultCount
 )
 
@@ -264,7 +270,11 @@ func (o *blockStatsValidationObserver) AddValidationInflight(ctx ValidationConte
 
 func (o *blockStatsValidationObserver) ObserveValidation(observation ValidationObservation) {
 	ctx := boundedValidationContext(observation.ValidationContext)
-	if ctx.Kind == ValidationKindBlock {
+	// A superseded validation leaves the validator-engine counters untouched:
+	// the reference records nothing for a query that ends on its cancellation
+	// token (ValidateQuery::tear_down), and counting it would report a block
+	// the network has already finalized as a failed validation of this node.
+	if ctx.Kind == ValidationKindBlock && observation.Result != ValidationResultSuperseded {
 		result := observation.Result
 		if result >= validationResultCount {
 			result = ValidationResultError
@@ -625,7 +635,7 @@ func (m *PrometheusValidationMetrics) Observer() ValidationObserver {
 	chains := [...]string{"masterchain", "shardchain"}
 	kinds := [...]string{"block", "empty"}
 	origins := [...]string{"local", "remote"}
-	results := [...]string{"success", "rejected", "canceled", "deadline", "error"}
+	results := [...]string{"success", "rejected", "canceled", "deadline", "error", "superseded"}
 	stages := [...]string{
 		"load_candidate", "resolve_parent", "wait_min_block_interval",
 		"semantic_validation", "wait_valid_after",

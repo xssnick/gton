@@ -794,7 +794,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Failures only, excluding success. Results are stacked by outcome.",
+      "description": "Everything except success, stacked by outcome. `superseded` means the network finalized past the slot first and is not a failure.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -3480,7 +3480,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Failures only, excluding success. Results are stacked by outcome.",
+      "description": "Everything except success, stacked by outcome. `superseded` means the network finalized past the slot first and is not a failure.",
       "fieldConfig": {
         "defaults": {
           "color": {
