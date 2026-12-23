@@ -529,7 +529,7 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 		payload = *pointer
 	}
 
-	var source, rootHash []byte
+	var rootHash []byte
 	var round int32
 	var roots []*cell.Cell
 	// The cell count the receiver gets for free. The combined payload holds the
@@ -544,7 +544,10 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 	var combinedRootBytes int64
 	switch compressed := payload.(type) {
 	case simplex.ValidatorSessionCompressedCandidate:
-		source, round, rootHash = compressed.Source, compressed.Round, compressed.RootHash
+		if err := checkCandidateSource(compressed.Source); err != nil {
+			return decodedCandidatePayload{}, err
+		}
+		round, rootHash = compressed.Round, compressed.RootHash
 		if compressed.DecompressedSize < 0 || uint64(compressed.DecompressedSize) > maxCombined {
 			return decodedCandidatePayload{}, errors.New("validator runtime: decompressed candidate is too large")
 		}
@@ -568,7 +571,10 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 			combinedRootBytes = candidateDecodedBOCBytes(decompressed)
 		}
 	case simplex.ValidatorSessionCompressedCandidateV2:
-		source, round, rootHash = compressed.Source, compressed.Round, compressed.RootHash
+		if err := checkCandidateSource(compressed.Source); err != nil {
+			return decodedCandidatePayload{}, err
+		}
+		round, rootHash = compressed.Round, compressed.RootHash
 		if uint64(len(compressed.Data)) > maxCombined {
 			return decodedCandidatePayload{}, errors.New("validator runtime: compressed candidate is too large")
 		}
@@ -592,7 +598,7 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 		return decodedCandidatePayload{}, fmt.Errorf("validator runtime: decode combined candidate boc: %w", err)
 	}
 
-	result, err := c.finishPayload(source, round, rootHash, roots, combinedCellsHint)
+	result, err := c.finishPayload(round, rootHash, roots, combinedCellsHint)
 	if err != nil {
 		return decodedCandidatePayload{}, err
 	}
@@ -634,15 +640,11 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 //     only by resolveType(), which the serializer never calls — it reads through
 //     GetType(), which computes without caching when the field is unset.
 func (c *candidateCodec) finishPayload(
-	source []byte,
 	round int32,
 	rootHash []byte,
 	roots []*cell.Cell,
 	combinedCellsHint int,
 ) (decodedCandidatePayload, error) {
-	if len(source) != 32 || !allZeroBytes(source) {
-		return decodedCandidatePayload{}, errors.New("validator runtime: candidate source must be zero")
-	}
 	if len(rootHash) != 32 {
 		return decodedCandidatePayload{}, errors.New("validator runtime: candidate root hash length is invalid")
 	}
@@ -888,14 +890,13 @@ func candidateIDFromTL(value any) (simplex.CandidateID, error) {
 	return id, nil
 }
 
-func allZeroBytes(data []byte) bool {
-	for _, value := range data {
-		if value != 0 {
-			return false
-		}
+// Both candidate envelopes reserve src. Reject it before allocating the
+// decompression buffer or decoding the candidate's cell graph.
+func checkCandidateSource(src []byte) error {
+	if len(src) != 32 || [32]byte(src) != [32]byte{} {
+		return errors.New("validator runtime: candidate source must be zero")
 	}
-
-	return true
+	return nil
 }
 
 func cellHashEquals(root *cell.Cell, expected []byte) bool {

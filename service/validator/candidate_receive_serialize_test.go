@@ -352,7 +352,6 @@ func BenchmarkCandidateFinishPayload(b *testing.B) {
 		shape receiveFixtureShape
 	}{{"full_collated", fixtureFullCollated}, {"marker_collated", fixtureMarkerCollated}} {
 		fixture := loadReceiveFixture(b, shape.shape)
-		source := make([]byte, 32)
 		hint := simplex.PayloadCellHint(fixture.combined, nil)
 
 		b.Run(shape.name, func(b *testing.B) {
@@ -362,7 +361,6 @@ func BenchmarkCandidateFinishPayload(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
 						if _, err := codec.finishPayload(
-							source,
 							receiveFixtureBlockSeq,
 							fixture.rootHash,
 							fixture.roots,
@@ -381,7 +379,6 @@ func mustFinishPayload(tb testing.TB, codec *candidateCodec, fixture receiveFixt
 	tb.Helper()
 
 	payload, err := codec.finishPayload(
-		make([]byte, 32),
 		receiveFixtureBlockSeq,
 		fixture.rootHash,
 		fixture.roots,
@@ -552,7 +549,6 @@ func TestFinishPayloadCarriesAnEarlyBlockFailurePastTheJoin(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = codec.finishPayload(
-				make([]byte, 32),
 				receiveFixtureBlockSeq,
 				fixture.rootHash,
 				fixture.roots,
