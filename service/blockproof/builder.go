@@ -111,9 +111,14 @@ func BlockLinkBackward(ctx context.Context, store ProofStore, from ton.BlockIDEx
 	if err != nil {
 		return ton.BlockLinkBackward{}, err
 	}
-	proof, err := BlockStateRootProof(fromRoot)
+	proof, update, err := blockStateRootProof(fromRoot)
 	if err != nil {
 		return ton.BlockLinkBackward{}, err
+	}
+	// C++ make_state_root_proof: the state the second proof is built over must
+	// be the one the block's update produces, by hash and depth.
+	if err = update.CheckNewRoot(stateRoot); err != nil {
+		return ton.BlockLinkBackward{}, fmt.Errorf("state of %s does not match its block: %w", storage.FormatBlockRef(from), err)
 	}
 
 	stateProof, err := OldMasterBlockStateProof(stateRoot, to)
@@ -259,54 +264,66 @@ func BroadcastProofRoot(id ton.BlockIDExt, root *cell.Cell) (*cell.Cell, error) 
 	})
 }
 
+// BlockStateRootProof is the block proof C++ make_state_root_proof builds: the
+// block header and what a verifier needs to read the new state hash from the
+// state update, for a state update of either format.
 func BlockStateRootProof(root *cell.Cell) (*cell.Cell, error) {
+	proof, _, err := blockStateRootProof(root)
+	return proof, err
+}
+
+func blockStateRootProof(root *cell.Cell) (*cell.Cell, cell.MerkleUpdateHeader, error) {
 	if root != nil {
 		root = root.Virtualize(0)
 	}
 
 	rootLoader, err := VisitBlockRoot(root)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 
 	info, err := rootLoader.PeekRefCellAt(0)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 	info, err = info.Prewarm()
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 	valueFlow, err := rootLoader.PeekRefCellAt(1)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 	update, err := rootLoader.PeekRefCellAt(2)
 	if err != nil {
-		return nil, fmt.Errorf("block has no state update: %w", err)
+		return nil, cell.MerkleUpdateHeader{}, fmt.Errorf("block has no state update: %w", err)
 	}
 	extra, err := rootLoader.PeekRefCellAt(3)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 
-	proofUpdate, err := blockStateRootProofUpdate(update)
+	proofUpdate, header, err := blockStateRootProofUpdate(update)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 	valueFlowProof, err := cell.CreatePrunedBranch(valueFlow, 1, 0)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 	extraProof, err := cell.CreatePrunedBranch(extra, 1, 0)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 	body, err := root.RebuildWithRefs([]*cell.Cell{info, valueFlowProof, proofUpdate, extraProof})
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
-	return cell.CreateMerkleProof(body)
+	proof, err := cell.CreateMerkleProof(body)
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
+	return proof, header, nil
 }
 
 func OldMasterBlockStateProof(stateRoot *cell.Cell, id ton.BlockIDExt) (*cell.Cell, error) {
@@ -398,37 +415,78 @@ func shardLinkProofBOC(id ton.BlockIDExt, root *cell.Cell) ([]byte, error) {
 	return BlockHeaderProofBOC(root, id, mode)
 }
 
-func blockStateRootProofUpdate(update *cell.Cell) (*cell.Cell, error) {
-	loader, err := update.BeginParse()
+// blockStateRootProofUpdate keeps what C++ AnyMerkleUpdate::unpack_validate_header
+// reads from the block's state update and prunes the rest. A MERKLE_UPDATE
+// keeps the update cell with both sides pruned. A compact update keeps the
+// update cell and its right MERKLE_PROOF child, with old_compact and the new
+// state root pruned: a verifier cannot read the new state hash without the
+// right child.
+func blockStateRootProofUpdate(update *cell.Cell) (*cell.Cell, cell.MerkleUpdateHeader, error) {
+	header, err := cell.UnpackMerkleUpdateHeader(update)
 	if err != nil {
-		return nil, err
-	}
-	if loader.BaseCell().GetType() != cell.MerkleUpdateCellType {
-		return nil, fmt.Errorf("invalid Merkle update in block")
-	}
-	if loader.RefsNum() < 2 {
-		return nil, fmt.Errorf("invalid Merkle update in block")
+		return nil, cell.MerkleUpdateHeader{}, fmt.Errorf("invalid Merkle update in block: %w", err)
 	}
 
+	loader, err := update.BeginParse()
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
 	from, err := loader.PeekRefCellAt(0)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 	to, err := loader.PeekRefCellAt(1)
 	if err != nil {
-		return nil, err
+		return nil, cell.MerkleUpdateHeader{}, err
 	}
 
-	fromProof, err := cell.CreatePrunedBranch(from, 2, 1)
-	if err != nil {
-		return nil, err
-	}
-	toProof, err := cell.CreatePrunedBranch(to, 2, 1)
-	if err != nil {
-		return nil, err
+	if !header.Compact {
+		fromProof, err := cell.CreatePrunedBranch(from, 2, 1)
+		if err != nil {
+			return nil, cell.MerkleUpdateHeader{}, err
+		}
+		toProof, err := cell.CreatePrunedBranch(to, 2, 1)
+		if err != nil {
+			return nil, cell.MerkleUpdateHeader{}, err
+		}
+
+		proof, err := cell.CreateMerkleUpdate(fromProof, toProof)
+		if err != nil {
+			return nil, cell.MerkleUpdateHeader{}, err
+		}
+		return proof, header, nil
 	}
 
-	return cell.CreateMerkleUpdate(fromProof, toProof)
+	// The header check above has already proved that the right child is a
+	// MERKLE_PROOF, so it has exactly one reference: the new state root at
+	// Merkle depth one.
+	right, err := to.BeginParse()
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
+	newRoot, err := right.PeekRefCellAt(0)
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
+
+	newRootProof, err := cell.CreatePrunedBranch(newRoot, 2, 1)
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
+	rightProof, err := right.BaseCell().RebuildWithRefs([]*cell.Cell{newRootProof})
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
+	oldCompactProof, err := cell.CreatePrunedBranch(from, 1, 0)
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
+
+	proof, err := loader.BaseCell().RebuildWithRefs([]*cell.Cell{oldCompactProof, rightProof})
+	if err != nil {
+		return nil, cell.MerkleUpdateHeader{}, err
+	}
+	return proof, header, nil
 }
 
 func CreateUsageProof(root *cell.Cell, visit func(*cell.Cell) error) (*cell.Cell, error) {
@@ -529,23 +587,34 @@ func VisitBlockRoot(root *cell.Cell) (*cell.Slice, error) {
 	return loader, nil
 }
 
+// visitMerkleUpdate marks what C++ AnyMerkleUpdate::unpack_validate_header
+// loads from a state update of either format: the update cell and its second
+// reference. For a compact update that reference is the right MERKLE_PROOF
+// cell the new state hash is checked against; old_compact and the new state
+// root stay pruned. For a MERKLE_UPDATE C++ loads the update cell only, gton
+// has always revealed the new state root cell as well and keeps doing so.
 func visitMerkleUpdate(update *cell.Cell) error {
 	loader, err := update.BeginParse()
 	if err != nil {
 		return err
 	}
-	if loader.BaseCell().GetType() != cell.MerkleUpdateCellType {
+	if loader.RefsNum() != 2 {
 		return fmt.Errorf("invalid Merkle update in block")
 	}
-	if loader.RefsNum() < 2 {
-		return fmt.Errorf("invalid Merkle update in block")
-	}
+
 	to, err := loader.PeekRefCellAt(1)
 	if err != nil {
 		return err
 	}
 	if err = VisitCell(to); err != nil {
 		return err
+	}
+
+	// A source that is itself a proof may hold the right child pruned; the
+	// header check rejects it, so no proof is produced that a verifier could
+	// not read the new state hash from.
+	if _, err = cell.UnpackMerkleUpdateHeader(update); err != nil {
+		return fmt.Errorf("invalid Merkle update in block: %w", err)
 	}
 	return nil
 }

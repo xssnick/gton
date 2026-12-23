@@ -414,16 +414,16 @@ func BuildBlockMetaFromParsedBlock(id ton.BlockIDExt, block *tlb.Block) (*BlockM
 		meta.Mark(BlockMetaIsKeyBlock)
 	}
 	if block.StateUpdate != nil {
-		stateUpdate, err := block.StateUpdate.BeginParse()
+		// The new state hash is a header field in both update formats; the
+		// second reference names the state only in a MERKLE_UPDATE (in a
+		// compact update it is a MERKLE_PROOF cell with a hash of its own). A
+		// block parsed out of a proof carries the update as a raw proof-body
+		// cell, hence the level-0 view; for a full block it is the cell itself.
+		header, err := cell.UnpackMerkleUpdateHeader(block.StateUpdate.Virtualize(0))
 		if err != nil {
-			return nil, fmt.Errorf("load block state update: %w", err)
+			return nil, fmt.Errorf("read block state update header: %w", err)
 		}
-		nextState, err := stateUpdate.PeekRefCellAt(1)
-		if err != nil {
-			return nil, fmt.Errorf("load block state update target: %w", err)
-		}
-		nextStateHash := nextState.HashKeyAt(0)
-		meta.StateRootHash = nextStateHash[:]
+		meta.StateRootHash = header.NewHash[:]
 	}
 	if block.BlockInfo.NotMaster {
 		if block.BlockInfo.MasterRef == nil {

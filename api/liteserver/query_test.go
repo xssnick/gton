@@ -3031,15 +3031,15 @@ func TestLookupBlockWithProofIncludesMasterStateHeader(t *testing.T) {
 	}
 
 	blockBody := mustUnwrapProof(t, result.ClientMCStateProof, client.RootHash)
-	update, err := blockBody.PeekRef(2)
+	update, err := blockBody.Virtualize(0).PeekRef(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	provedState, err := update.PeekRef(1)
+	updateHeader, err := cell.UnpackMerkleUpdateHeader(update)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stateBody := mustUnwrapProof(t, result.MCBlockProof, provedState.Hash(0))
+	stateBody := mustUnwrapProof(t, result.MCBlockProof, updateHeader.NewHash[:])
 
 	// C++ get_prev_blocks_dict unpacks the shard-state header, including stats,
 	// before reading mc_state_extra. Direct history lookup misses this requirement.
@@ -3182,7 +3182,7 @@ func TestAccountStateReturnsAccountCellAndProofRoots(t *testing.T) {
 		t.Fatalf("unwrap block proof: %v", err)
 	}
 	assertRefType(t, blockProofBody, 0, cell.OrdinaryCellType)
-	assertRefType(t, blockProofBody, 2, cell.MerkleUpdateCellType)
+	assertStateUpdateProofRef(t, blockProofBody)
 	assertRefType(t, blockProofBody, 3, cell.PrunedCellType)
 
 	if accountState.State.HashKey() != wantAccount.HashKey() {
@@ -5402,7 +5402,7 @@ func TestHandleBlockOutMsgQueueSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unwrap queue block proof: %v", err)
 	}
-	assertRefType(t, blockProofBody, 2, cell.MerkleUpdateCellType)
+	assertStateUpdateProofRef(t, blockProofBody)
 	assertRefType(t, blockProofBody, 3, cell.PrunedCellType)
 }
 
@@ -5867,6 +5867,10 @@ func testBlockForState(t *testing.T, workchain int32, shard int64, seqno uint32,
 
 func testMerkleUpdateCell(t *testing.T, oldRoot *cell.Cell, newRoot *cell.Cell) *cell.Cell {
 	t.Helper()
+
+	if testCompactStateUpdates {
+		return testCompactMerkleUpdateCell(t, oldRoot, newRoot)
+	}
 
 	update, err := cell.BeginCell().
 		MustStoreUInt(uint64(cell.MerkleUpdateCellType), 8).

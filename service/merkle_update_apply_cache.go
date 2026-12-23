@@ -454,7 +454,12 @@ func (w *stateCellWindowCache) applyBlockStateUpdate(previous []*storage.BlockSt
 }
 
 func (w *stateCellWindowCache) applyPreparedMerkleUpdate(previous []*storage.BlockState, update *cell.Cell, prepared storage.StateCellRecords) (stateUpdateApplyResult, error) {
-	updateTo, err := storage.MerkleUpdateTarget(update)
+	// Like the reference build_next_state this never walks the previous state:
+	// the header binds the update to its parent by hash and depth, and the new
+	// state is the update's own right side. Both update formats go the same
+	// way; whether the update is internally sound is the business of whoever
+	// vouched for the block, not of this path.
+	header, err := cell.UnpackMerkleUpdateHeader(update)
 	if err != nil {
 		return stateUpdateApplyResult{}, err
 	}
@@ -465,7 +470,12 @@ func (w *stateCellWindowCache) applyPreparedMerkleUpdate(previous []*storage.Blo
 		return stateUpdateApplyResult{}, err
 	}
 
-	if err = cell.MayApplyMerkleUpdate(currentRoot, update); err != nil {
+	if err = header.CheckOldRoot(currentRoot); err != nil {
+		return stateUpdateApplyResult{}, err
+	}
+
+	updateTo, err := cell.MerkleUpdateNewRoot(update)
+	if err != nil {
 		return stateUpdateApplyResult{}, err
 	}
 

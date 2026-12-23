@@ -230,20 +230,22 @@ func prepareImportedBlock(id ton.BlockIDExt, data []byte) (PreparedBlock, error)
 	if block.StateUpdate == nil {
 		return PreparedBlock{}, fmt.Errorf("block state update is missing")
 	}
-	if err = cell.ValidateMerkleUpdate(block.StateUpdate); err != nil {
+	// The update format is the block's own, never derived from a version or a
+	// height. A MERKLE_UPDATE proves by itself which previous-state cells the
+	// new state reuses, so it is checked here, before anything is staged. A
+	// compact update has no parent-independent check beyond its header (the
+	// reference import does the same: may_apply and no validation); what makes
+	// its cells safe to persist is that the importer applies a block only once
+	// it is bound to the already-verified chain by its proof.
+	header, err := storage.ValidateStateUpdateWithoutParent(block.StateUpdate)
+	if err != nil {
 		return PreparedBlock{}, fmt.Errorf("validate block state update: %w", err)
 	}
 	meta, err := storage.BuildBlockMetaFromParsedBlock(id, block)
 	if err != nil {
 		return PreparedBlock{}, err
 	}
-
-	updateTo, err := block.StateUpdate.PeekRef(1)
-	if err != nil {
-		return PreparedBlock{}, fmt.Errorf("load block state update target: %w", err)
-	}
-	stateRoot := updateTo.Virtualize(0)
-	stateRootHash := stateRoot.HashKeyAt(0)
+	stateRootHash := header.NewHash
 
 	started := time.Now()
 	cells, err := storage.PrepareStateUpdateCells(block.StateUpdate)

@@ -534,8 +534,50 @@ func prepareEncodedCellRecordFromCellMetadata(
 	return EncodedCellRecord{Hash: meta.Hash, Data: encoded}, nil
 }
 
+// ValidateStateUpdateWithoutParent is everything a block state update can be
+// checked for with no previous state at hand, dispatched on the update's own
+// format, never on a version.
+//
+// A MERKLE_UPDATE carries a proof of the old state, so its verdict is a pure
+// function of the cell: both sides are walked and every boundary of the new
+// side is shown to belong to the state its header names. A compact update has
+// no such proof; beyond its header it is checked only by applying it to the
+// previous state (reference CompactMerkleUpdate::apply), so only the header is
+// validated here, as the reference build_next_state does. Callers that persist
+// or publish the result must say what vouches for a compact block instead.
+func ValidateStateUpdateWithoutParent(update *cell.Cell) (cell.MerkleUpdateHeader, error) {
+	header, err := cell.UnpackMerkleUpdateHeader(update)
+	if err != nil {
+		return cell.MerkleUpdateHeader{}, err
+	}
+	if header.Compact {
+		return header, nil
+	}
+	if err = cell.ValidateMerkleUpdate(update); err != nil {
+		return cell.MerkleUpdateHeader{}, err
+	}
+
+	return header, nil
+}
+
+// PrepareStateUpdateCells encodes the new-state cells a block state update
+// carries, for either update format. It reads nothing of the previous state:
+// a boundary (a level merkle_depth+1 pruned branch) stays a hash/depth
+// reference in its parent's record and is resolved by whoever loads the record.
+//
+// A boundary of a MERKLE_UPDATE always names a previous-state cell. A compact
+// update may also name a cell its own right side defines at another Merkle
+// depth (possible only when the state holds Merkle cells). That cell is
+// recorded here under the same hash, since a record is keyed by the cell's
+// hash in the state and not by where the update spells it out, so the
+// reference resolves inside the returned batch. The same holds for a cell the
+// right side spells out twice, first expanded and then with pruned children:
+// the walk follows the order apply resolves boundaries in, so the expanded
+// spelling is the recorded one. Loaders must therefore consult
+// the batch before the previous state, and nothing may take a boundary as
+// evidence that the previous state holds the hash.
 func PrepareStateUpdateCells(update *cell.Cell) (StateCellRecords, error) {
-	updateTo, err := MerkleUpdateTarget(update)
+	updateTo, err := cell.MerkleUpdateNewRoot(update)
 	if err != nil {
 		return StateCellRecords{}, err
 	}
@@ -604,7 +646,12 @@ func prepareReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, error)
 		}
 		builder.add(record)
 
-		for i := range refs.count {
+		// Children are popped first to last, so the walk is the forward pre-order
+		// the update is applied in. A right-side boundary may only name a cell
+		// completed earlier in that order. Recording a later, pruned spelling of
+		// a cell first would skip its boundary and then drop the expanded
+		// spelling as a duplicate, losing the cells below it.
+		for i := refs.count - 1; i >= 0; i-- {
 			stack = append(stack, refs.items[i].cell)
 		}
 	}
@@ -856,29 +903,6 @@ func reachableStateCellMetadata(cl *cell.Cell) (cell.Metadata, [4]*cell.Cell, er
 	}
 	meta.Refs = refs
 	return meta, refCells, nil
-}
-
-func MerkleUpdateTarget(update *cell.Cell) (*cell.Cell, error) {
-	loader, err := update.BeginParse()
-	if err != nil {
-		return nil, fmt.Errorf("load merkle update cell: %w", err)
-	}
-	update = loader.BaseCell()
-	if update.Level() != 0 {
-		return nil, fmt.Errorf("merkle update has non-zero level")
-	}
-	if update.GetType() != cell.MerkleUpdateCellType {
-		return nil, fmt.Errorf("not a MerkleUpdate cell")
-	}
-	if loader.RefsNum() != 2 {
-		return nil, fmt.Errorf("wrong references count for a merkle update special cell")
-	}
-
-	updateTo, err := loader.PeekRefCellAt(1)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load merkle update second ref: %w", err)
-	}
-	return updateTo, nil
 }
 
 func decodeCellRecord(hash []byte, data []byte, clone bool) (*CellRecord, error) {

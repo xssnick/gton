@@ -355,7 +355,7 @@ func referenceReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, erro
 		}
 		builder.add(record)
 
-		for i := range refs.count {
+		for i := refs.count - 1; i >= 0; i-- {
 			stack = append(stack, refs.items[i].cell)
 		}
 	}

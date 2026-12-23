@@ -160,12 +160,17 @@ func newNextMasterApplyCellWindow(base cell.LazyCellLoader, metrics *lazyCellLoa
 }
 
 func (w *nextMasterApplyCellWindow) applyBlockStateUpdate(previous []*storage.BlockState, block PreparedBlock) (stateUpdateApplyResult, error) {
-	updateTo, err := storage.MerkleUpdateTarget(block.StateUpdate)
+	header, err := cell.UnpackMerkleUpdateHeader(block.StateUpdate)
 	if err != nil {
 		return stateUpdateApplyResult{}, err
 	}
 	if block.StateUpdateToCells.Empty() {
 		return stateUpdateApplyResult{}, fmt.Errorf("prepared state update cells are missing")
+	}
+
+	updateTo, err := cell.MerkleUpdateNewRoot(block.StateUpdate)
+	if err != nil {
+		return stateUpdateApplyResult{}, err
 	}
 
 	nextRoot := updateTo.Virtualize(0)
@@ -179,7 +184,7 @@ func (w *nextMasterApplyCellWindow) applyBlockStateUpdate(previous []*storage.Bl
 	if err != nil {
 		return stateUpdateApplyResult{}, err
 	}
-	if err = cell.MayApplyMerkleUpdate(currentRoot, block.StateUpdate); err != nil {
+	if err = header.CheckOldRoot(currentRoot); err != nil {
 		return stateUpdateApplyResult{}, err
 	}
 

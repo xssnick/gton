@@ -1,0 +1,39 @@
+{
+  "zero_state": "zero_state.boc",
+  "zero_state_hash": "d52b655af9521a536a161cf6efc2b7834ae51bb7e0f342140ca59f5235c9394d",
+  "blocks": [
+    {
+      "name": "key",
+      "file": "block_key.boc",
+      "seqno": 1,
+      "root_hash": "7b7f711b9c5c684f659cd21d69a85ffd85ce03aaec2bf91d81067a126e619d09",
+      "file_hash": "5da8b86581ae18d614bd4bdaecc6482e56abed968321d652975f5d262fb781f6",
+      "state_hash": "260bd559514a255abd144f66d087403105352fa8d3990f5c52ef8c049876cf11",
+      "compact": false,
+      "mode_23": false,
+      "key_block": true
+    },
+    {
+      "name": "first",
+      "file": "block_first.boc",
+      "seqno": 2,
+      "root_hash": "038434702bf105b7c1bcdfff46825bac7a9735d6f83cac548809acf045b20bfc",
+      "file_hash": "312ec77c609e0b4a63fc4c04b650dc49c869ad11137e293d540f6b669bf87e51",
+      "state_hash": "21b9a83416e5dc5b1d3cb8c930c5996657927ac8eb93cc7e1d8a1c87ce09a565",
+      "compact": true,
+      "mode_23": true,
+      "key_block": false
+    },
+    {
+      "name": "second",
+      "file": "block_second.boc",
+      "seqno": 3,
+      "root_hash": "7c53b0cedb68cc8b9360a072da13a9c4aa9a0960ac5f6d98a33ea253d114d252",
+      "file_hash": "3d0ab401d4827de541809c3d8e97ec361667a36a43a75b918fce24c5ebaec619",
+      "state_hash": "eeac9fe7385213f8c10bcd9d7007ec12e7c3ab715abebaede756808c81eb1b15",
+      "compact": true,
+      "mode_23": true,
+      "key_block": false
+    }
+  ]
+}
