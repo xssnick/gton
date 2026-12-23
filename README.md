@@ -447,7 +447,8 @@ the advertised QUIC port is also the advertised ADNL port plus 1000.
 Collisions with the ordinary ADNL, QUIC and DHT listeners or advertised
 endpoints are rejected.
 
-Public/custom overlays continue through the ordinary network. FastSync block
+Public/custom overlays continue through the ordinary network, subject to the
+isolation described in [`custom_overlays`](#custom_overlays). FastSync block
 synchronization and publication use the dedicated identity when it is in the
 validator roster or has the protected-overlay role in the on-chain registry. Both transports share
 the process DHT, blockchain state and broadcast processing; no second
@@ -596,6 +597,13 @@ Each `nodes` entry has:
 | `msg_sender_priority` | Message sender priority preserved from the overlay config. |
 | `block_sender` | Allows this node to send block broadcasts. |
 | `accept_queries` | Allows this member to serve block and archive queries on this custom overlay. |
+| `quic_ip`, `quic_port` | Optional fixed public IPv4 address and QUIC port of this member (the QUIC port is normally the ADNL port plus 1000). Set both or neither. An address in the on-chain registry takes precedence; otherwise the member is dialed here and never looked up in the DHT. An ADNL id must have the same address in every overlay. |
+
+A validator or collator with protected-overlay access leaves the public network
+and the DHT, and accepts QUIC only from the addresses in the on-chain registry
+and from the configured `quic_ip` addresses. Members outside the registry
+therefore need `quic_ip` and `quic_port` to stay connected; the node logs a
+warning with the ids of members that have neither.
 
 ### `disable_state_serialization`
 

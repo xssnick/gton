@@ -3,6 +3,8 @@ package p2p
 import (
 	"context"
 	"fmt"
+	"maps"
+	"net/netip"
 	"strings"
 
 	storage2 "github.com/xssnick/gton/service/storage"
@@ -125,6 +127,10 @@ func (n *Node) start(ctx context.Context) (bool, error) {
 			Int("configured", len(n.customOverlays)).
 			Int("local", len(customSpecs)).
 			Msg("loaded custom overlay config")
+	}
+	n.customQUICEndpoints = map[PeerID]netip.AddrPort{}
+	for _, spec := range customSpecs {
+		maps.Copy(n.customQUICEndpoints, spec.QUICEndpoints)
 	}
 	specs = append(specs, customSpecs...)
 	subscriptions := make([]*overlaySubscription, 0, len(specs))

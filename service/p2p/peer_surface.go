@@ -175,7 +175,7 @@ func (n *Node) runAnnounceLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if n.IsOffline() {
+			if n.IsOffline() || n.gateway.WaitNetworkEnabled(ctx) != nil {
 				return
 			}
 			delay := publicAnnounceEvery
@@ -192,7 +192,7 @@ func (n *Node) announceSelf(ctx context.Context) error {
 	if n.IsOffline() {
 		return ErrOffline
 	}
-	if !n.isPublicServer() || n.dht == nil {
+	if !n.isPublicServer() || n.dht == nil || !n.gateway.NetworkEnabled() {
 		return nil
 	}
 

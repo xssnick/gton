@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -505,6 +506,7 @@ func customOverlaysFromConfig(raw []CustomOverlay) ([]p2p.CustomOverlayConfig, e
 	}
 
 	seen := map[string]struct{}{}
+	endpoints := map[p2p.PeerID]netip.AddrPort{}
 	overlays := make([]p2p.CustomOverlayConfig, 0, len(raw))
 	for idx, overlay := range raw {
 		name := strings.TrimSpace(overlay.Name)
@@ -526,12 +528,31 @@ func customOverlaysFromConfig(raw []CustomOverlay) ([]p2p.CustomOverlayConfig, e
 			if err != nil {
 				return nil, fmt.Errorf("custom_overlays[%d].nodes[%d].adnl_id: %w", idx, nodeIdx, err)
 			}
+
+			var endpoint netip.AddrPort
+			if node.QUICIP != "" || node.QUICPort != 0 {
+				endpoint, err = customOverlayQUICEndpoint(node)
+				if err != nil {
+					return nil, fmt.Errorf("custom_overlays[%d].nodes[%d]: %w", idx, nodeIdx, err)
+				}
+				// Overlays share one QUIC connection per peer, so its address
+				// has to be the same in all of them.
+				if known, ok := endpoints[adnlID]; ok && known != endpoint {
+					return nil, fmt.Errorf(
+						"custom_overlays[%d].nodes[%d]: QUIC endpoint %s conflicts with %s configured for the same adnl_id",
+						idx, nodeIdx, endpoint, known,
+					)
+				}
+				endpoints[adnlID] = endpoint
+			}
+
 			nodes = append(nodes, p2p.CustomOverlayNodeConfig{
 				ADNLID:            adnlID,
 				MsgSender:         node.MsgSender,
 				MsgSenderPriority: node.MsgSenderPriority,
 				BlockSender:       node.BlockSender,
 				AcceptQueries:     node.AcceptQueries,
+				QUICEndpoint:      endpoint,
 			})
 		}
 
@@ -553,6 +574,20 @@ func customOverlaysFromConfig(raw []CustomOverlay) ([]p2p.CustomOverlayConfig, e
 		})
 	}
 	return overlays, nil
+}
+
+func customOverlayQUICEndpoint(node CustomOverlayNode) (netip.AddrPort, error) {
+	ip, err := netip.ParseAddr(node.QUICIP)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("quic_ip: %w", err)
+	}
+	if !ip.Is4() || ip.IsUnspecified() {
+		return netip.AddrPort{}, fmt.Errorf("quic_ip %q is not a usable IPv4 address", node.QUICIP)
+	}
+	if node.QUICPort <= 0 || node.QUICPort > math.MaxUint16 {
+		return netip.AddrPort{}, fmt.Errorf("quic_port %d is out of range", node.QUICPort)
+	}
+	return netip.AddrPortFrom(ip, uint16(node.QUICPort)), nil
 }
 
 func metricsOptionsFromConfig(cfg Config) (gton.MetricsOptions, error) {

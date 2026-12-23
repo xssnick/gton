@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -235,7 +236,9 @@ type Options struct {
 	// Certificates are keyed by the public overlay short ID. Values are boxed TL.
 	PublicRebroadcastCertificates map[PeerID][]byte
 	ValidatorOrCollator           bool
-	LocalExternalFanout           int
+	// A standalone collator must also have its own matching registry endpoint.
+	CollatorADNLID      PeerID
+	LocalExternalFanout int
 	// RelayEgressBitsPerSecond bounds the FEC parts this node forwards on the
 	// public overlays; zero takes the default, a negative value disables the
 	// bound. See relay_budget.go.
@@ -380,6 +383,9 @@ type CustomOverlayNodeConfig struct {
 	MsgSenderPriority int
 	BlockSender       bool
 	AcceptQueries     bool
+	// QUICEndpoint is the member's fixed address, or the zero value when the
+	// member is found through the registry or the DHT.
+	QUICEndpoint netip.AddrPort
 }
 
 type CustomOverlayShard struct {

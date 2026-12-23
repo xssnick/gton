@@ -3,6 +3,7 @@ package p2p
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"sort"
 
 	"github.com/xssnick/tonutils-go/adnl/keys"
@@ -35,6 +36,7 @@ type overlaySpec struct {
 	BlockSenders      map[PeerID]struct{}
 	AuthorizedKeys    map[string]uint32
 	SenderShards      []CustomOverlayShard
+	QUICEndpoints     map[PeerID]netip.AddrPort
 	SkipPublicMsgSend bool
 	UseQUIC           bool
 	SendQueries       bool
@@ -129,6 +131,7 @@ func buildCustomOverlaySpec(zeroStateFileHash []byte, cfg CustomOverlayConfig, l
 	msgSenders := map[PeerID]int{}
 	blockSenders := map[PeerID]struct{}{}
 	authorizedKeys := map[string]uint32{}
+	quicEndpoints := map[PeerID]netip.AddrPort{}
 	acceptQueries := false
 
 	for _, node := range cfg.Nodes {
@@ -151,6 +154,9 @@ func buildCustomOverlaySpec(zeroStateFileHash []byte, cfg CustomOverlayConfig, l
 		}
 		if node.AcceptQueries {
 			queryAcceptorIDs[node.ADNLID] = struct{}{}
+		}
+		if node.QUICEndpoint.IsValid() && node.ADNLID != localID {
+			quicEndpoints[node.ADNLID] = node.QUICEndpoint
 		}
 		if node.ADNLID == localID && node.AcceptQueries {
 			acceptQueries = true
@@ -202,6 +208,7 @@ func buildCustomOverlaySpec(zeroStateFileHash []byte, cfg CustomOverlayConfig, l
 		BlockSenders:      blockSenders,
 		AuthorizedKeys:    authorizedKeys,
 		SenderShards:      append([]CustomOverlayShard(nil), cfg.SenderShards...),
+		QUICEndpoints:     quicEndpoints,
 		SkipPublicMsgSend: cfg.SkipPublicMsgSend,
 		UseQUIC:           true,
 		SendQueries:       cfg.SendQueries,

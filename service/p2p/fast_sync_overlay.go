@@ -229,6 +229,8 @@ func (r *fastSyncOverlayRuntime) validatorAlive(id PeerID) bool {
 	return alive
 }
 
+// ready reports the alive-validator quorum of the reference protected overlay:
+// more than min(roster/2, 20) validators answer.
 func (r *fastSyncOverlayRuntime) ready() bool {
 	r.rootsMu.Lock()
 	ready := len(r.aliveRoots) > min(r.spec.roster.Len()/2, 20)
@@ -236,13 +238,24 @@ func (r *fastSyncOverlayRuntime) ready() bool {
 	return ready
 }
 
+// selectValidator picks a random alive validator to send a query to.
+//
+// requireMinPeers is the argument of the reference
+// FullNodeProtectedOverlay::get_query_sender. With it the overlay answers only
+// above the ready() quorum, so a thin roster leaves the query to a public
+// overlay. Without it any alive validator is used: the caller has no other
+// overlay to send the query through.
 func (r *fastSyncOverlayRuntime) selectValidator(
 	random uint64,
+	requireMinPeers bool,
 ) (PeerID, error) {
 	r.rootsMu.Lock()
 	defer r.rootsMu.Unlock()
 
-	if len(r.aliveRoots) <= min(r.spec.roster.Len()/2, 20) {
+	if requireMinPeers && len(r.aliveRoots) <= min(r.spec.roster.Len()/2, 20) {
+		return PeerID{}, ErrFastSyncNotReady
+	}
+	if len(r.aliveRoots) == 0 {
 		return PeerID{}, ErrFastSyncNotReady
 	}
 	return r.aliveRoots[random%uint64(len(r.aliveRoots))], nil
@@ -336,18 +349,17 @@ func (n *Node) SetFastSyncOverlays(state FastSyncState) error {
 	if err := n.reconcileFastSyncOverlays(desired); err != nil {
 		return err
 	}
-	parent := n.chainNode()
-	if parent.validatorOrCollator && !parent.publicRebroadcast {
-		until := int64(state.Roster.authorityUntil[n.localID])
-		if state.Registry.authorizes(n.localID) {
-			until = max(until, int64(state.MasterchainUnixTime)+12*60*60)
-		}
-		until = time.Unix(until, 0).Add(-state.PublicWarmupPeriod).UnixNano()
-		n.protectedUntil.Store(until)
-		parent.refreshPublicOverlayMode(time.Now())
-		select {
-		case parent.publicModeWake <- struct{}{}:
-		default:
+	// Both networks must have reconciled the same registry snapshot before
+	// deciding whether their shared public transports can be disabled.
+	if n.primaryNetwork == nil && n.validatorOrCollator && !n.publicRebroadcast {
+		until := n.isolationDeadline(state)
+		previous := n.publicDisabledUntil.Swap(until)
+		n.refreshPublicOverlayMode(time.Now())
+		if previous != until {
+			select {
+			case n.publicModeWake <- struct{}{}:
+			default:
+			}
 		}
 	}
 	return nil
@@ -540,6 +552,21 @@ func (n *Node) reconcileFastSyncOverlays(
 	return nil
 }
 
+// protectedQueriesRequireMinPeers reports whether a query sent through this
+// protected overlay could be served by a public overlay instead.
+//
+// The reference FullNodeImpl::get_query_sender passes
+// network_mode_ != NetworkMode::Isolated: while public overlays run, a
+// protected overlay below its alive-validator quorum declines the query and
+// the public shard overlay takes it. A node with paused public overlays has no
+// such fallback, so the quorum would leave it unable to download anything.
+//
+// The pause belongs to the chain node. A dedicated private network owns its
+// protected subscriptions but never pauses public overlays itself.
+func (s *overlaySubscription) protectedQueriesRequireMinPeers() bool {
+	return !s.node.chainNode().publicPaused.Load()
+}
+
 func (s *overlaySubscription) fastSyncQueryCandidates(
 	requiredVersionMajor,
 	requiredVersionMinor int32,
@@ -548,8 +575,9 @@ func (s *overlaySubscription) fastSyncQueryCandidates(
 		return nil
 	}
 
+	requireMinPeers := s.protectedQueriesRequireMinPeers()
 	for attempts := s.fastSync.currentRoster().Len(); attempts > 0; attempts-- {
-		id, err := s.fastSync.selectValidator(rand.Uint64())
+		id, err := s.fastSync.selectValidator(rand.Uint64(), requireMinPeers)
 		if err != nil {
 			return nil
 		}

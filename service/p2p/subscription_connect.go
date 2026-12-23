@@ -134,6 +134,10 @@ func (s *overlaySubscription) resolvePeerEndpoint(ctx context.Context, id PeerID
 }
 
 func (s *overlaySubscription) connectFixedNode(ctx context.Context, nodeID PeerID) (bool, error) {
+	if s.node.usesCustomQUICEndpoint(nodeID) {
+		return s.connectConfiguredNode(ctx, nodeID)
+	}
+
 	addrList, pub, err := s.node.resolvePeerAddresses(ctx, nodeID)
 	if err != nil {
 		return false, fmt.Errorf("find ADNL addresses: %w", err)
@@ -157,6 +161,24 @@ func (s *overlaySubscription) connectFixedNode(ctx context.Context, nodeID PeerI
 	if s.spec.UseQUIC && endpoint.quicAddr == "" {
 		return false, errQUICRouteMissing
 	}
+	return s.attachFixedNode(nodeID, endpoint, pub)
+}
+
+// connectConfiguredNode attaches a custom overlay member known by its
+// configured endpoint. The config carries no public key and discovery is not
+// consulted for such a member, so the QUIC handshake supplies the key.
+func (s *overlaySubscription) connectConfiguredNode(ctx context.Context, nodeID PeerID) (bool, error) {
+	path := quicPeerPath{node: s.node, id: nodeID, route: s.node.peerRoutes.Get(nodeID)}
+	peer, err := path.dialForMessage(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	endpoint := peerEndpoint{quicAddr: s.node.customQUICEndpoints[nodeID].String()}
+	return s.attachFixedNode(nodeID, endpoint, peer.PeerKey())
+}
+
+func (s *overlaySubscription) attachFixedNode(nodeID PeerID, endpoint peerEndpoint, pub ed25519.PublicKey) (bool, error) {
 	pooled, releaseEndpoint, err := s.node.acquirePeerEndpoint(nodeID, endpoint, pub)
 	if err != nil {
 		return false, fmt.Errorf("connect fixed node endpoint: %w", err)

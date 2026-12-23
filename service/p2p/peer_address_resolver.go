@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xssnick/tonutils-go/adnl"
 	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/dht"
 )
@@ -50,15 +51,26 @@ func (n *Node) resolvePeerAddresses(
 	return n.resolvePeerAddressesFresh(ctx, id, peerAddressCacheTTL)
 }
 
+// usesCustomQUICEndpoint reports whether the peer is reached at its configured
+// custom overlay address. A usable address in the on-chain registry comes first.
+func (n *Node) usesCustomQUICEndpoint(id PeerID) bool {
+	_, ok := n.customQUICEndpoints[id]
+	return ok && !n.chainNode().protectedRegistry.Load().hasQUICEndpoint(id)
+}
+
 func (n *Node) resolvePeerAddressesFresh(
 	ctx context.Context,
 	id PeerID,
 	maxAge time.Duration,
 ) (*adnladdr.List, ed25519.PublicKey, error) {
-	if registry := n.chainNode().protectedRegistry.Load(); registry != nil {
+	parent := n.chainNode()
+	if registry := parent.protectedRegistry.Load(); registry != nil {
 		if node, ok := registry.Addresses[id]; ok {
 			return node.Addresses, node.PublicKey, nil
 		}
+	}
+	if parent.publicPaused.Load() {
+		return nil, nil, adnl.ErrNetworkDisabled
 	}
 	return n.peerAddresses.resolve(ctx, n.dht, id, maxAge)
 }

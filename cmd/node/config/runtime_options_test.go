@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -567,4 +568,46 @@ func testPrivateKey(seedByte byte) ed25519.PrivateKey {
 
 func testSeed(seedByte byte) []byte {
 	return bytes.Repeat([]byte{seedByte}, ed25519.SeedSize)
+}
+
+func TestCustomOverlayQUICEndpoint(t *testing.T) {
+	overlay := func(name string, nodes ...CustomOverlayNode) CustomOverlay {
+		return CustomOverlay{Name: name, Nodes: nodes}
+	}
+	node := func(id byte, ip string, port int) CustomOverlayNode {
+		return CustomOverlayNode{ADNLID: bytes.Repeat([]byte{id}, 32), QUICIP: ip, QUICPort: port}
+	}
+
+	overlays, err := customOverlaysFromConfig([]CustomOverlay{
+		overlay("a", node(1, "192.0.2.7", 4000), node(2, "", 0)),
+		overlay("b", node(1, "192.0.2.7", 4000)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := overlays[0].Nodes[0].QUICEndpoint; got != netip.MustParseAddrPort("192.0.2.7:4000") {
+		t.Fatalf("endpoint = %s", got)
+	}
+	if overlays[0].Nodes[1].QUICEndpoint.IsValid() {
+		t.Fatal("omitted endpoint is set")
+	}
+
+	invalid := map[string][]CustomOverlay{
+		"port without ip":  {overlay("a", node(1, "", 4000))},
+		"ip without port":  {overlay("a", node(1, "192.0.2.7", 0))},
+		"port too large":   {overlay("a", node(1, "192.0.2.7", 65536))},
+		"negative port":    {overlay("a", node(1, "192.0.2.7", -1))},
+		"unspecified ip":   {overlay("a", node(1, "0.0.0.0", 4000))},
+		"ipv6":             {overlay("a", node(1, "2001:db8::1", 4000))},
+		"host name":        {overlay("a", node(1, "example.com", 4000))},
+		"conflict inside":  {overlay("a", node(1, "192.0.2.7", 4000), node(1, "192.0.2.8", 4000))},
+		"conflict between": {overlay("a", node(1, "192.0.2.7", 4000)), overlay("b", node(1, "192.0.2.7", 4001))},
+	}
+	for name, raw := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if _, err := customOverlaysFromConfig(raw); err == nil {
+				t.Fatal("invalid endpoint was accepted")
+			}
+		})
+	}
 }

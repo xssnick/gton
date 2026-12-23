@@ -81,6 +81,9 @@ func (n *Node) querySubscriptionForArchive(shard archive.ShardID) (*overlaySubsc
 }
 
 // Keep this selection stable while the protected roster is still connecting.
+// Paused public overlays leave the protected overlay as the only query source,
+// so it is returned below its alive-validator quorum too: its candidates then
+// come from any alive validator (protectedQueriesRequireMinPeers).
 func (n *Node) protectedDownloadSubscription(block ton.BlockIDExt) (*overlaySubscription, error) {
 	sub, err := n.fastSyncSubscriptionForBlock(block)
 	if err != nil {
