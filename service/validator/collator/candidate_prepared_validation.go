@@ -402,6 +402,14 @@ func (p *preparedValidationCandidate) bindConfig(ctx context.Context, config *Co
 			ErrInvalidInput, config.globalVersion,
 		)
 	}
+	// The weak TL-B pass must see the raw right branch while pruned cells
+	// are still explicit. Applying first could expand an entire old subtree.
+	if p.verified.stateUpdate == nil && p.updateHeader.Compact == compact {
+		if err := validateCandidateTLB(ctx, p.root, block.StateUpdate); err != nil {
+			return err
+		}
+	}
+
 	// The two expensive halves of this phase are independent read walks over
 	// disjoint subtrees: verifyBlockDictionaries walks the block extra and
 	// ValidateMerkleUpdate walks a MERKLE_UPDATE. They overlap for the same
