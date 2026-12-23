@@ -34,7 +34,7 @@ func TestCompressedBlockDecodersRejectNonzeroRootLevel(t *testing.T) {
 		Shard:     topShard,
 		SeqNo:     17,
 		RootHash:  root.Hash(),
-		FileHash:  hashSimpleBroadcastPayload(serializeCompressedBlockRoot(root)),
+		FileHash:  hashSimpleBroadcastPayload(mustBlockFileBOC(root)),
 	}
 	proof := testBlockProofCell(t, id, nil)
 	for _, algorithm := range []cell.CompressionAlgorithm{cell.CompressionBaselineLZ4, cell.CompressionImprovedStructureLZ4} {

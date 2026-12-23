@@ -114,20 +114,12 @@ func mainnetSizedRoots(tb testing.TB) (*cell.Cell, []*cell.Cell, []byte, []byte)
 		return level[0]
 	}
 
-	blockRoot := build(mainnetFixtureCells / 3)
+	blockRoot := testBlockRoot(0, build(mainnetFixtureCells/3))
 	collatedRoots := []*cell.Cell{
 		build(mainnetFixtureCells / 3),
 		build(mainnetFixtureCells / 3),
 	}
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
+	blockBOC := testBlockBOC(tb, blockRoot)
 	collatedData, err := cell.ToBOCWithOptionsErr(collatedRoots, cell.BOCSerializeOptions{WithCRC32C: true})
 	if err != nil {
 		tb.Fatal(err)

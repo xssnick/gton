@@ -1106,7 +1106,13 @@ func (s *overlaySubscription) acceptedBlockCandidateBroadcast(fingerprint string
 	} else {
 		decodeStarted := s.node.chainNode().startBroadcastPipelineStage()
 		var err error
-		downloaded, err = decodeBlockCandidateBroadcast(msg)
+		if raw, ok := msg.(tonnodeapi.NewBlockCandidateBroadcast); ok {
+			// validBlockCandidateBroadcast has already bound these exact bytes
+			// to the advertised file hash, including the size limit.
+			downloaded, err = decodeCheckedCandidateFile(kind, raw.ID, raw.Data)
+		} else {
+			downloaded, err = decodeBlockCandidateBroadcast(msg)
+		}
 		decodeResult := broadcastPipelineResultSuccess
 		if err != nil {
 			decodeResult = broadcastPipelineResultError
@@ -1442,7 +1448,7 @@ func validCompressedBroadcast(block ton.BlockIDExt, data []byte) bool {
 }
 
 func validBlockCandidateBroadcast(block ton.BlockIDExt, data []byte) bool {
-	if !storage.BlockIDHashesKnown(block) || len(data) == 0 || len(data) > maxBroadcastBlockBytes {
+	if !storage.BlockIDHashesKnown(block) || len(data) == 0 || len(data) > maxFullBlockBytes {
 		return false
 	}
 	return bytes.Equal(hashSimpleBroadcastPayload(data), block.FileHash)

@@ -543,7 +543,7 @@ func TestHandleFullBlockRetryableSignatureFailureReturnsRetry(t *testing.T) {
 		log: discardLogger(),
 	})
 	blockCell := testPeerBlockRoot(t, 0, 207)
-	blockBOC := serializeCompressedBlockRoot(blockCell)
+	blockBOC := mustBlockFileBOC(blockCell)
 	rootHash := blockCell.HashKey()
 	block := ton.BlockIDExt{
 		Workchain: 0,
@@ -1161,7 +1161,7 @@ func TestPendingLegacyBlockDecodeKeepsNotarizationWithoutCrossOverlayFanout(t *t
 	customSub.peers[customPeer.id] = customPeer
 
 	blockCell := testPeerBlockRoot(t, 0, 212)
-	blockBOC := serializeCompressedBlockRoot(blockCell)
+	blockBOC := mustBlockFileBOC(blockCell)
 	fileHash := hashSimpleBroadcastPayload(blockBOC)
 	blockHash := blockCell.HashKey()
 	block := ton.BlockIDExt{
@@ -1248,7 +1248,7 @@ func TestPendingCompressedBroadcastRetriesAfterMissedReadyNotify(t *testing.T) {
 	})
 
 	blockCell := testPeerBlockRoot(t, 0, 213)
-	blockBOC := serializeCompressedBlockRoot(blockCell)
+	blockBOC := mustBlockFileBOC(blockCell)
 	fileHash := hashSimpleBroadcastPayload(blockBOC)
 	blockHash := blockCell.HashKey()
 	block := ton.BlockIDExt{

@@ -373,7 +373,7 @@ func TestSimpleBroadcastSignatureMatchesReferenceShape(t *testing.T) {
 
 func TestDecodeCompressedBlock(t *testing.T) {
 	blockCell := testPeerBlockRoot(t, 0, 1)
-	blockData := serializeCompressedBlockRoot(blockCell)
+	blockData := mustBlockFileBOC(blockCell)
 	fileHash := sha256.Sum256(blockData)
 	blockHash := blockCell.HashKey()
 	id := ton.BlockIDExt{
@@ -397,7 +397,7 @@ func TestDecodeCompressedBlock(t *testing.T) {
 		ID:         id,
 		Compressed: compressed,
 		IsLink:     true,
-	})
+	}, false)
 	if err != nil {
 		t.Fatalf("decode compressed block: %v", err)
 	}
@@ -426,7 +426,7 @@ func TestDecodeCompressedBlock(t *testing.T) {
 
 func TestDecodeCompressedBlockV2(t *testing.T) {
 	blockCell := testPeerBlockRoot(t, 0, 2)
-	blockData := serializeCompressedBlockRoot(blockCell)
+	blockData := mustBlockFileBOC(blockCell)
 	fileHash := sha256.Sum256(blockData)
 	blockHash := blockCell.HashKey()
 	id := ton.BlockIDExt{
@@ -466,7 +466,7 @@ func TestDecodeCompressedBlockV2(t *testing.T) {
 
 func TestDecodeShardBlockBroadcastCompressedV2AllowsNonFinalSimplex(t *testing.T) {
 	blockCell := testPeerBlockRoot(t, 0, 3)
-	blockData := serializeCompressedBlockRoot(blockCell)
+	blockData := mustBlockFileBOC(blockCell)
 	fileHash := sha256.Sum256(blockData)
 	blockHash := blockCell.HashKey()
 	id := ton.BlockIDExt{
@@ -510,7 +510,7 @@ func TestDecodeShardBlockBroadcastCompressedV2AllowsNonFinalSimplex(t *testing.T
 
 func TestDecodeMasterchainBlockBroadcastCompressedV2RejectsNonFinalSimplex(t *testing.T) {
 	blockCell := testPeerBlockRoot(t, -1, 3)
-	blockData := serializeCompressedBlockRoot(blockCell)
+	blockData := mustBlockFileBOC(blockCell)
 	fileHash := sha256.Sum256(blockData)
 	blockHash := blockCell.HashKey()
 	id := ton.BlockIDExt{

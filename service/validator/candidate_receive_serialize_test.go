@@ -138,12 +138,7 @@ func buildReceiveFixture(shape receiveFixtureShape) (receiveFixture, error) {
 
 	// The two canonical component serializations, only to report the shape the
 	// receiver meets — these are the outputs finishPayload rebuilds.
-	blockCanonical, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
+	blockCanonical, err := cell.ToBlockBOC(blockRoot, 0)
 	if err != nil {
 		return receiveFixture{}, err
 	}
@@ -251,13 +246,7 @@ func TestReceiveFixtureIsMainnetSized(t *testing.T) {
 // bytes out, differing only in whether the serializer's dedup structures were
 // presized and whether the two halves overlap.
 func receiveBlockBOC(root *cell.Cell, hint int) ([]byte, error) {
-	return root.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:     true,
-		WithIndex:      true,
-		WithCacheBits:  true,
-		WithIntHashes:  true,
-		CellsCountHint: hint,
-	})
+	return cell.ToBlockBOC(root, hint)
 }
 
 func receiveCollatedBOC(roots []*cell.Cell, hint int) ([]byte, error) {

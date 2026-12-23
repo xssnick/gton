@@ -25,21 +25,13 @@ type preparedCandidateFixture struct {
 func newPreparedCandidateFixture(t *testing.T, delegated bool) preparedCandidateFixture {
 	t.Helper()
 
-	blockRoot := cell.BeginCell().MustStoreUInt(0x1234, 16).
-		MustStoreRef(cell.BeginCell().MustStoreUInt(0xdeadbeef, 32).EndCell()).EndCell()
+	blockRoot := testBlockRoot(0, cell.BeginCell().MustStoreUInt(0x1234, 16).
+		MustStoreRef(cell.BeginCell().MustStoreUInt(0xdeadbeef, 32).EndCell()).EndCell())
 	collatedRoots := []*cell.Cell{
 		cell.BeginCell().MustStoreUInt(0x5678, 16).EndCell(),
 		cell.BeginCell().MustStoreUInt(0x9abc, 16).EndCell(),
 	}
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	blockBOC := testBlockBOC(t, blockRoot)
 	collatedData, err := cell.ToBOCWithOptionsErr(collatedRoots, cell.BOCSerializeOptions{WithCRC32C: true})
 	if err != nil {
 		t.Fatal(err)
@@ -198,16 +190,8 @@ func TestPreparedCandidateRejectsAnotherCandidate(t *testing.T) {
 	fixture := newPreparedCandidateFixture(t, false)
 	prepared := fixture.prepare(t)
 
-	otherRoot := cell.BeginCell().MustStoreUInt(0x4321, 16).EndCell()
-	otherBOC, err := otherRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	otherRoot := testBlockRoot(0, cell.BeginCell().MustStoreUInt(0x4321, 16).EndCell())
+	otherBOC := testBlockBOC(t, otherRoot)
 	otherFileHash := sha256.Sum256(otherBOC)
 
 	for name, mutate := range map[string]func(*Candidate){
@@ -231,12 +215,12 @@ func TestPreparedCandidateRejectsAnotherCandidate(t *testing.T) {
 		mutate(&other)
 		other.ID = other.ComputeID(other.ID.Slot)
 
-		if _, err = SerializeCandidatePrepared(other, prepared); !errors.Is(err, ErrPreparedCandidateMismatch) {
+		if _, err := SerializeCandidatePrepared(other, prepared); !errors.Is(err, ErrPreparedCandidateMismatch) {
 			t.Fatalf("%s: serialized a foreign candidate from a prepared payload: %v", name, err)
 		}
 	}
 
-	if _, err = SerializeCandidatePrepared(fixture.candidate, nil); err == nil ||
+	if _, err := SerializeCandidatePrepared(fixture.candidate, nil); err == nil ||
 		!strings.Contains(err.Error(), "prepared candidate payload is absent") {
 		t.Fatalf("missing prepared payload = %v", err)
 	}

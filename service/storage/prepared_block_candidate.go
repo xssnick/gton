@@ -26,7 +26,7 @@ type PreparedBlockCandidate struct {
 }
 
 // PrepareBlockCandidate takes an independently owned snapshot of the reachable
-// eager block graph, serializes that snapshot in the canonical block-file mode
+// eager block graph, serializes that snapshot in the block's canonical file mode
 // and derives both hashes from it. Detaching is required because a root parsed
 // from a combined candidate BOC otherwise keeps every independent collated-data
 // root in the parser's flat cell and payload arenas.
@@ -59,15 +59,12 @@ func PrepareBlockCandidateSized(
 	if err != nil {
 		return nil, fmt.Errorf("prepare block candidate: detach block root: %w", err)
 	}
-	boc, err := detachedRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:     true,
-		WithIndex:      true,
-		WithCacheBits:  true,
-		WithIntHashes:  true,
-		CellsCountHint: cellsHint,
-	})
+	// The file mode follows the block's own header flag (BlockInfo.flags bit
+	// 1), never the config version, so the bytes and the file hash are the
+	// ones every other node derives from the same root.
+	boc, err := cell.ToBlockBOC(detachedRoot, cellsHint)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("prepare block candidate: serialize block: %w", err)
 	}
 	rootHash := detachedRoot.HashKeyAt(0)
 	fileHash := sha256.Sum256(boc)

@@ -3600,16 +3600,8 @@ func runtimeBlockArtifact(
 
 	// A backend asked for this block as a chain tip has to hand its parsed root
 	// back on ChainTip.Block, so the root has to be findable by its hash.
-	blockRoot := cell.BeginCell().MustStoreUInt(tag, 8).EndCell()
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	blockRoot := testBlockRoot(0, cell.BeginCell().MustStoreUInt(tag, 8).EndCell())
+	blockBOC := testBlockBOC(t, blockRoot)
 	generationTimeMS := uint64(time.Now().Unix())*1000 + 321
 	extra := cell.BeginCell().
 		MustStoreUInt(consensusExtraDataTag, 32).

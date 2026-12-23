@@ -466,19 +466,20 @@ func serializeCandidatePayload(candidate Candidate, blockBOC, collatedData []byt
 	if err != nil {
 		return nil, fmt.Errorf("simplex: parse candidate block BOC: %w", err)
 	}
-	// The reference std_boc_serialize(root, 31) does not mark the root for a
-	// top hash. Keep WithTopHash disabled to compare the actual wire bytes.
-	canonicalBlock, err := isCanonicalBOC([]*cell.Cell{blockRoot}, blockBOC, cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
+	// The receiver recreates the block bytes from the decoded root with
+	// block::serialize_block and takes the file hash of that, so only the
+	// canonical form of this block — mode 23 when BlockInfo.flags bit 1 is set,
+	// mode 31 otherwise — survives the wire with the id it was signed under.
+	blockOptions, err := cell.BlockBOCOptions(blockRoot)
+	if err != nil {
+		return nil, fmt.Errorf("simplex: candidate block BOC: %w", err)
+	}
+	canonicalBlock, err := isCanonicalBOC([]*cell.Cell{blockRoot}, blockBOC, blockOptions)
 	if err != nil {
 		return nil, fmt.Errorf("simplex: serialize canonical block BOC: %w", err)
 	}
 	if !canonicalBlock {
-		return nil, fmt.Errorf("simplex: candidate block BOC is not canonical mode 31")
+		return nil, fmt.Errorf("simplex: candidate block BOC is not the canonical serialization of its block")
 	}
 	rootHash := blockRoot.HashKey()
 	if !bytes.Equal(rootHash[:], candidate.Block.RootHash) {

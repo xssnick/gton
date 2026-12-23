@@ -14,17 +14,9 @@ import (
 )
 
 func TestSerializeCandidateForBroadcastMatchesReferenceOrdinaryPayload(t *testing.T) {
-	blockRoot := cell.BeginCell().MustStoreUInt(0x1234, 16).EndCell()
+	blockRoot := testBlockRoot(0, cell.BeginCell().MustStoreUInt(0x1234, 16).EndCell())
 	collatedRoot := cell.BeginCell().MustStoreUInt(0x5678, 16).EndCell()
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	blockBOC := testBlockBOC(t, blockRoot)
 	collatedData, err := cell.ToBOCWithOptionsErr(
 		[]*cell.Cell{collatedRoot},
 		cell.BOCSerializeOptions{WithCRC32C: true},
@@ -204,16 +196,8 @@ func TestSerializeCandidateForBroadcastMatchesReferenceEmptyPayload(t *testing.T
 }
 
 func TestSerializeCandidateForBroadcastRejectsInconsistentArtifact(t *testing.T) {
-	blockRoot := cell.BeginCell().MustStoreUInt(1, 1).EndCell()
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	blockRoot := testBlockRoot(0, cell.BeginCell().MustStoreUInt(1, 1).EndCell())
+	blockBOC := testBlockBOC(t, blockRoot)
 	collatedData, err := cell.ToBOCWithOptionsErr(
 		[]*cell.Cell{cell.BeginCell().EndCell()},
 		cell.BOCSerializeOptions{WithCRC32C: true},
@@ -268,7 +252,7 @@ func TestSerializeCandidateForBroadcastRejectsInconsistentArtifact(t *testing.T)
 	wrongBlockMode.Block.FileHash = nonCanonicalBlockHash[:]
 	wrongBlockMode.ID = wrongBlockMode.ComputeID(candidate.ID.Slot)
 	if _, err = SerializeCandidateForBroadcast(wrongBlockMode, nonCanonicalBlock, collatedData); err == nil ||
-		!strings.Contains(err.Error(), "not canonical mode 31") {
+		!strings.Contains(err.Error(), "not the canonical serialization of its block") {
 		t.Fatalf("non-canonical block BOC error = %v", err)
 	}
 

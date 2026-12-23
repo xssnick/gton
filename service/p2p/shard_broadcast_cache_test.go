@@ -579,7 +579,7 @@ func testShardBroadcastDownloadedBlock(t *testing.T, seqno uint32, _ uint64) Dow
 	t.Helper()
 
 	root := testPeerBlockRoot(t, 0, seqno)
-	blockBOC := serializeCompressedBlockRoot(root)
+	blockBOC := mustBlockFileBOC(root)
 	rootHash := root.HashKey()
 
 	block := testBlockID(0, topShard, seqno)

@@ -318,7 +318,7 @@ func nextBlocksTestSubscription(
 	ids := make([]ton.BlockIDExt, 0, blockCount)
 	for i := 1; i <= blockCount; i++ {
 		root := testPeerBlockRoot(t, -1, uint32(i))
-		blockData := serializeCompressedBlockRoot(root)
+		blockData := mustBlockFileBOC(root)
 		rootHash := root.HashKey()
 		fileHash := sha256.Sum256(blockData)
 		id := ton.BlockIDExt{

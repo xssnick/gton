@@ -201,8 +201,10 @@ func (c *candidateCodec) encodeForBroadcast(
 	return wire, broadcast, nil
 }
 
-// decode takes ownership of wire for the duration of the call. Returned BOCs
-// are canonical mode-31/mode-2 serializations and are independently owned.
+// decode takes ownership of wire for the duration of the call. The returned
+// block BOC is the block's canonical file serialization (mode 23 or 31 by its
+// own BlockInfo flag), the collated data BOC is mode 2; both are independently
+// owned.
 func (c *candidateCodec) decode(wire []byte, expected *simplex.CandidateID) (*CandidateArtifact, error) {
 	return c.decodeVerified(wire, expected)
 }
@@ -723,15 +725,14 @@ func (c *candidateCodec) finishPayload(
 			blockRoot = preparedBlock.Root()
 		}
 	} else {
-		// This is the byte form emitted by reference std_boc_serialize(root, 31):
-		// its root marker is not set, so WithTopHash must remain disabled.
-		blockBOC, err = roots[0].ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-			WithCRC32C:     true,
-			WithIndex:      true,
-			WithCacheBits:  true,
-			WithIntHashes:  true,
-			CellsCountHint: combinedCellsHint,
-		})
+		// The byte form of reference block::serialize_block(root), which the
+		// consensus payload decoder recreates from the decoded root the same way
+		// (consensus/payload.cpp decompress_candidate_data): std_boc_serialize
+		// in mode 23 when BlockInfo.flags bit 1 is set and in mode 31 otherwise.
+		// The file hash below is taken of these bytes, so the mode is chosen by
+		// the block's own flag and by nothing else; a root that is not a
+		// well-formed block fails here as it fails there.
+		blockBOC, err = cell.ToBlockBOC(roots[0], combinedCellsHint)
 		if err != nil {
 			err = fmt.Errorf("validator runtime: serialize candidate block boc: %w", err)
 		}

@@ -19,8 +19,8 @@ func TestPublicRelayAuthorizesCertificateAndDeduplicatesSources(t *testing.T) {
 	node.zeroStateFileHash = make([]byte, 32)
 	node.publicRebroadcast = true
 	node.publicRebroadcastFanout = 50
-	root := blockPublicationTestRoot()
-	boc := serializeCompressedBlockRoot(root)
+	root := blockPublicationTestRoot(t)
+	boc := mustBlockFileBOC(root)
 	block := blockPublicationTestID(root, boc)
 	pub, err := node.subscriptionForBlock(block)
 	if err != nil {
@@ -96,8 +96,8 @@ func TestPublicPlumtreeFanoutAndEagerMTU(t *testing.T) {
 	node.publicRebroadcast = true
 	node.publicRebroadcastFanout = 50
 	node.zeroStateFileHash = make([]byte, 32)
-	root := blockPublicationTestRoot()
-	block := blockPublicationTestID(root, serializeCompressedBlockRoot(root))
+	root := blockPublicationTestRoot(t)
+	block := blockPublicationTestID(root, mustBlockFileBOC(root))
 	sub, err := node.subscriptionForBlock(block)
 	if err != nil {
 		t.Fatal(err)

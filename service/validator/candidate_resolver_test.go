@@ -361,7 +361,7 @@ func TestCandidateResolverHandsParsedDAGToOneValidation(t *testing.T) {
 	t.Cleanup(resolver.close)
 	resolver.validateCandidates = true
 
-	root := cell.BeginCell().MustStoreUInt(0xb10c, 32).EndCell()
+	root := testBlockRoot(0, cell.BeginCell().MustStoreUInt(0xb10c, 32).EndCell())
 	collated := cell.BeginCell().MustStoreUInt(0xc011, 16).EndCell()
 	prepared, err := corestorage.PrepareBlockCandidate(0, -1<<63, 7, root)
 	if err != nil {

@@ -103,7 +103,11 @@ const (
 	maxBlockDownloadAnswerSize  = 32 << 20
 	maxKeyBlockLookupAnswerSize = 1 << 20
 	maxDecompressedBlockSize    = maxOverlayPayloadSize
-	maxRandomPeerReply          = 4
+	// maxFullBlockBytes is the reference FullNode::max_block_size(): a block
+	// whose file bytes are longer (strictly) is rejected by every network
+	// entry point of the reference node before its file hash is checked.
+	maxFullBlockBytes  = 4 << 20
+	maxRandomPeerReply = 4
 	// maxAdvertisedPeersPerQuery bounds how many nodes one peer-gossip exchange
 	// may teach us. An honest peer sends maxRandomPeerReply of them (C++ answers
 	// with OverlayOptions::nodes_to_send_ = 4), so the headroom is generous; the

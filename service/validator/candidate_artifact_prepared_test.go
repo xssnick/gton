@@ -230,16 +230,8 @@ func benchmarkPreparedArtifact(
 ) *CandidateArtifact {
 	b.Helper()
 
-	blockRoot := benchmarkWideCell(0xb10c, blockCells)
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
+	blockRoot := testBlockRoot(0, benchmarkWideCell(0xb10c, blockCells))
+	blockBOC := testBlockBOC(b, blockRoot)
 	extra := cell.BeginCell().
 		MustStoreUInt(consensusExtraDataTag, 32).
 		MustStoreUInt(0, 32).
