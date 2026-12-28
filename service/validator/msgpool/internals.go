@@ -280,7 +280,7 @@ func (n *destinationState) validateSourceRef(source ShardIdent, ref SourceRef) e
 // of the block top. Entries must be (lt, hash)-sorted and unique by key;
 // queueTotal is the full queue size of that state across all destinations.
 func (n *destinationState) seed(source ShardIdent, top SourceRef, msgs []*InternalMessage, queueTotal uint64) error {
-	if err := validateSorted(msgs, n.owner); err != nil {
+	if _, err := validateSorted(msgs, n.owner, false); err != nil {
 		return err
 	}
 	if err := validateSource(msgs, source, top.Seqno); err != nil {
@@ -368,7 +368,7 @@ func (n *destinationState) applyBlock(source ShardIdent, ref SourceRef, delta *I
 }
 
 func (n *destinationState) applyDeltaLocked(run *sourceRun, source ShardIdent, ref SourceRef, delta *InternalsDelta) error {
-	if err := validateSorted(delta.Added, n.owner); err != nil {
+	if _, err := validateSorted(delta.Added, n.owner, false); err != nil {
 		return err
 	}
 	if err := validateSource(delta.Added, source, ref.Seqno); err != nil {
@@ -588,7 +588,7 @@ func (n *destinationState) addCandidate(request CandidateRequest) error {
 	if request.ID == ([32]byte{}) {
 		return errors.New("msgpool: candidate id is zero")
 	}
-	if err := validateSorted(request.Delta.Added, n.owner); err != nil {
+	if _, err := validateSorted(request.Delta.Added, n.owner, false); err != nil {
 		return err
 	}
 	if err := validateSource(request.Delta.Added, n.owner, request.Seqno); err != nil {
@@ -883,14 +883,14 @@ type Cut struct {
 	// loader, which is the ordinary "the source was truncated" contract.
 	More bool
 
-	loadMore func(int) ([]*InternalMessage, bool)
+	pager *branchCutPager
 }
 
 // CanLoadMore reports whether More is backed by an immutable continuation.
 // More alone also covers deliberately truncated/manual cuts whose tail is not
 // available to this consumer.
 func (c *Cut) CanLoadMore() bool {
-	return c != nil && c.More && c.loadMore != nil
+	return c != nil && c.More && c.pager != nil
 }
 
 // LoadMore appends at most limit messages from the immutable snapshot behind
@@ -903,14 +903,13 @@ func (c *Cut) LoadMore(limit int) int {
 		return 0
 	}
 
-	messages, more := c.loadMore(limit)
-	c.Messages = append(c.Messages, messages...)
-	c.More = more
-	if !more {
-		c.loadMore = nil
+	start := len(c.Messages)
+	c.Messages, c.More = c.pager.next(c.Messages, limit)
+	if !c.More {
+		c.pager = nil
 	}
 
-	return len(messages)
+	return len(c.Messages) - start
 }
 
 // Cut merges the requested source views into the canonical import order.
@@ -1446,33 +1445,58 @@ func CompareLtHash(a, b *InternalMessage) int {
 // prepared message batch. It is the single owner of in-batch uniqueness: every
 // path into a run (seed, applyDeltaLocked, addCandidate) runs it before the
 // batch reaches addValidatedToRun, which therefore only checks the run.
-func validateSorted(msgs []*InternalMessage, owner ShardIdent) error {
-	// The queue key carries no lt, so the strict (lt, hash) order below does not
-	// rule out one key appearing twice in a batch. A batch that got past this
-	// would put the same key in the view twice and feed it to collation.
-	keys := make(map[QueueKey]struct{}, len(msgs))
-	envelopes := make(map[[32]byte]struct{}, len(msgs))
-	for i, msg := range msgs {
-		if msg == nil || msg.EnvelopeCell == nil || msg.Root == nil {
-			return fmt.Errorf("%w: incomplete internal message %d", ErrApplyDisorder, i)
-		}
-		if !owner.ContainsPrefix(msg.Key.NextHop()) {
-			return fmt.Errorf("%w: message %d next hop is outside the owner shard", ErrApplyDisorder, i)
-		}
-		if i > 0 && CompareLtHash(msgs[i-1], msg) >= 0 {
-			return fmt.Errorf("%w: message %d breaks the (lt, hash) order", ErrApplyDisorder, i)
-		}
-		if _, duplicate := keys[msg.Key]; duplicate {
-			return fmt.Errorf("%w: message %d repeats queue key %x", ErrApplyDisorder, i, msg.Key)
-		}
-		if _, duplicate := envelopes[msg.EnvHash]; duplicate {
-			return fmt.Errorf("%w: message %d repeats envelope %x", ErrApplyDisorder, i, msg.EnvHash)
-		}
-		keys[msg.Key] = struct{}{}
-		envelopes[msg.EnvHash] = struct{}{}
+// A branch keeps the index, including canonical order, for future lookups.
+func validateSorted(msgs []*InternalMessage, owner ShardIdent, withOrder bool) (messageIndex, error) {
+	// The queue key carries no LT, so strict (lt, hash) order alone
+	// does not rule out one key appearing twice in a batch.
+	var index messageIndex
+	if len(msgs) > 8 || withOrder {
+		index = newMessageIndex(msgs, withOrder)
 	}
 
-	return nil
+	for i, msg := range msgs {
+		if msg == nil || msg.EnvelopeCell == nil || msg.Root == nil {
+			return messageIndex{}, fmt.Errorf("%w: incomplete internal message %d", ErrApplyDisorder, i)
+		}
+		if !owner.ContainsPrefix(msg.Key.NextHop()) {
+			return messageIndex{}, fmt.Errorf("%w: message %d next hop is outside the owner shard", ErrApplyDisorder, i)
+		}
+		if i > 0 && CompareLtHash(msgs[i-1], msg) >= 0 {
+			return messageIndex{}, fmt.Errorf("%w: message %d breaks the (lt, hash) order", ErrApplyDisorder, i)
+		}
+
+		var repeatedKey, repeatedEnv bool
+		if len(index.keys) == 0 {
+			// For up to eight messages a direct scan is cheaper than
+			// allocating a temporary index that the caller will discard.
+			for _, prev := range msgs[:i] {
+				if prev.Key == msg.Key {
+					repeatedKey = true
+					break
+				}
+				if prev.EnvHash == msg.EnvHash {
+					repeatedEnv = true
+				}
+			}
+		} else {
+			repeatedKey = index.key(&msg.Key, keyHash(&msg.Key), i+1) != nil
+			repeatedEnv = index.env(&msg.EnvHash, envHash(&msg.EnvHash), i+1) != nil
+		}
+
+		if repeatedKey {
+			return messageIndex{}, fmt.Errorf("%w: message %d repeats queue key %x", ErrApplyDisorder, i, msg.Key)
+		}
+		if repeatedEnv {
+			return messageIndex{}, fmt.Errorf("%w: message %d repeats envelope %x", ErrApplyDisorder, i, msg.EnvHash)
+		}
+		if withOrder {
+			// Strict (lt, hash) ordering already proved uniqueness.
+			order := orderKey(msg)
+			index.order(&order, orderHash(&order), i+1)
+		}
+	}
+
+	return index, nil
 }
 
 func validateSource(msgs []*InternalMessage, source ShardIdent, seqno uint32) error {

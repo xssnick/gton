@@ -41,11 +41,11 @@ func referenceLineageCut(t *testing.T, branch *Branch, tip [32]byte) []*Internal
 			messages = append(messages, message)
 		}
 	}
-	for _, message := range node.base.entries {
+	for _, message := range node.base.index.entries {
 		keep(message)
 	}
 	for at := node; at != nil; at = at.parent {
-		for _, message := range at.delta.added {
+		for _, message := range at.delta.insertions.entries {
 			keep(message)
 		}
 	}
@@ -445,8 +445,8 @@ func BenchmarkBranchRebaseBase(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					rebased, err := newBranchBase(sources, mergeBranchCursors(lineageCursors(tip, nil), int(^uint(0)>>1)).Messages)
-					if err != nil || len(rebased.entries) != size {
-						b.Fatalf("rebased base holds %d messages: %v", len(rebased.entries), err)
+					if err != nil || len(rebased.index.entries) != size {
+						b.Fatalf("rebased base holds %d messages: %v", len(rebased.index.entries), err)
 					}
 				}
 			})
