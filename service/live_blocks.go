@@ -36,10 +36,11 @@ func (s *SyncCoordinator) publishLiveBlockArtifacts(downloaded PreparedBlock, st
 	liveArtifacts := artifacts
 	if s.liveBlockCache != nil {
 		if err := s.liveBlockCache.PublishLiveBlockArtifacts(storage.LiveBlockCacheArtifacts{
-			Block:     artifacts.Block,
-			BlockData: artifacts.BlockData,
-			Meta:      artifacts.Meta,
-			Proofs:    artifacts.Proofs,
+			VerifiedRoot: downloaded.BlockRoot,
+			Block:        artifacts.Block,
+			BlockData:    artifacts.BlockData,
+			Meta:         artifacts.Meta,
+			Proofs:       artifacts.Proofs,
 		}); err != nil {
 			s.log.Debug().
 				Err(err).
