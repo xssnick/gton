@@ -1,6 +1,7 @@
 package simplex
 
 import (
+	"context"
 	"crypto/ed25519"
 	"fmt"
 	"sync"
@@ -125,6 +126,7 @@ type recHooks struct {
 
 	validations    []*Candidate
 	validationDone map[CandidateID]func(error)
+	validationCtx  map[CandidateID]context.Context
 	stored         []*Candidate
 	// storeDeferred collects candidates whose store completion the test drives
 	// by hand (env.completeStores); by default stores complete inline.
@@ -148,7 +150,11 @@ type recHooks struct {
 
 func newRecHooks(t *testing.T) *recHooks {
 	t.Helper()
-	return &recHooks{t: t, validationDone: make(map[CandidateID]func(error))}
+	return &recHooks{
+		t:              t,
+		validationDone: make(map[CandidateID]func(error)),
+		validationCtx:  make(map[CandidateID]context.Context),
+	}
 }
 
 type candidateCompletion struct {
@@ -158,17 +164,20 @@ type candidateCompletion struct {
 
 type acceptingHooks struct{}
 
-func (acceptingHooks) ValidateCandidate(_ *Candidate, done func(error)) { done(nil) }
-func (acceptingHooks) StoreCandidate(_ *Candidate, done func(error))    { done(nil) }
-func (acceptingHooks) HandleWindow(Window)                              {}
-func (acceptingHooks) OnNotarized(CandidateID, VerifiedCertificate)     {}
-func (acceptingHooks) OnFinalized(CandidateID, VerifiedCertificate)     {}
-func (acceptingHooks) OnMisbehavior(uint32, Misbehavior)                {}
-func (acceptingHooks) OnFatal(error)                                    {}
+func (acceptingHooks) ValidateCandidate(_ context.Context, _ *Candidate, done func(error)) {
+	done(nil)
+}
+func (acceptingHooks) StoreCandidate(_ *Candidate, done func(error)) { done(nil) }
+func (acceptingHooks) HandleWindow(Window)                           {}
+func (acceptingHooks) OnNotarized(CandidateID, VerifiedCertificate)  {}
+func (acceptingHooks) OnFinalized(CandidateID, VerifiedCertificate)  {}
+func (acceptingHooks) OnMisbehavior(uint32, Misbehavior)             {}
+func (acceptingHooks) OnFatal(error)                                 {}
 
-func (h *recHooks) ValidateCandidate(c *Candidate, done func(error)) {
+func (h *recHooks) ValidateCandidate(ctx context.Context, c *Candidate, done func(error)) {
 	h.validations = append(h.validations, c)
 	h.validationDone[c.ID] = done
+	h.validationCtx[c.ID] = ctx
 }
 
 func (h *recHooks) StoreCandidate(c *Candidate, done func(error)) {

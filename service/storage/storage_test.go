@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tlb"
@@ -540,6 +541,7 @@ func prepareReachableStateUpdateCellsWithMetadata(root *cell.Cell) (StateCellRec
 		if current.GetType() == cell.PrunedCellType {
 			continue
 		}
+		children := make([]*cell.Cell, 0, len(meta.Refs))
 		for i, ref := range meta.Refs {
 			if ref.Lazy {
 				return StateCellRecords{}, fmt.Errorf("ref %d from %x is lazy", i, meta.Hash[:])
@@ -548,8 +550,10 @@ func prepareReachableStateUpdateCellsWithMetadata(root *cell.Cell) (StateCellRec
 			if err != nil {
 				return StateCellRecords{}, err
 			}
-			stack = append(stack, refCell)
+			children = append(children, refCell)
 		}
+		slices.Reverse(children)
+		stack = append(stack, children...)
 	}
 	return NewStateCellRecords(records), nil
 }

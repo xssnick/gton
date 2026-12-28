@@ -17,7 +17,7 @@ import (
 )
 
 func TestAfterMergeFullCollatedProofCarriesChangedAccount(t *testing.T) {
-	for _, version := range []uint32{15, 16} {
+	for _, version := range []uint32{15, 16, classicBlockVersion, compactStateUpdateVersion} {
 		t.Run(fmt.Sprintf("GV%d", version), func(t *testing.T) { testAfterMergeFullCollatedProof(t, version) })
 	}
 }
@@ -65,6 +65,27 @@ func testAfterMergeFullCollatedProof(t *testing.T, version uint32) {
 	if candidate.Stats.Transactions != 1 || candidate.Stats.ExternalIncluded != 1 {
 		t.Fatalf("merge transaction stats = %+v", candidate.Stats)
 	}
+
+	// The update of an after-merge block is rooted at the synthetic split_state
+	// cell over both predecessors. It is not shipped: the validator rebuilds it
+	// from the two collated state proofs and applies the update to that.
+	format := assertCandidateBlockFormat(t, candidate, version)
+	merged, err := MergedPredecessorStates(req.Previous.State.WithoutTrace(), req.Previous2.State.WithoutTrace())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = format.header.CheckOldRoot(merged); err != nil {
+		t.Fatalf("merge update does not name the synthetic merged root: %v", err)
+	}
+	provenMerged, err := MergedPredecessorStates(
+		collatedPreviousStateProof(t, candidate, req.Previous.State),
+		collatedPreviousStateProof(t, candidate, req.Previous2.State),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUpdateAppliesToCollatedProof(t, candidate, provenMerged)
+	assertBothFamiliesApply(t, candidate, req.Previous.State, req.Previous2.State)
 
 	verification := shardVerificationRequest(req, candidate)
 	verification.NeighborShardEndLT = req.NeighborShardEndLT

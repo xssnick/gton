@@ -111,7 +111,12 @@ func applyBlockWithPreviousStates(previous []*tnstore.BlockState, block Prepared
 	} else {
 		result.PreviousRoot, err = previousStateRoot(previous)
 		if err == nil {
-			result.NextRoot, err = cell.ApplyMerkleUpdate(result.PreviousRoot, stateUpdate)
+			// The format comes from the update cell itself, as in the
+			// reference AnyMerkleUpdate::apply: a stored or synced block is
+			// applied the way it was written, whatever the config version.
+			// The reference cancels this apply for candidate validation only,
+			// and a block that reached this point is past that.
+			result.NextRoot, err = cell.ApplyAnyMerkleUpdate(context.Background(), result.PreviousRoot, stateUpdate)
 		}
 	}
 	if err != nil {

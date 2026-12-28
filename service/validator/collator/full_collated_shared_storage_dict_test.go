@@ -39,7 +39,7 @@ import (
 // and the mainnet fixture has no two accounts sharing a dictionary, so nothing
 // else in the suite can reach this shape.
 func TestFullCollatedSharedStorageDictProvesEveryAccount(t *testing.T) {
-	for _, version := range []uint32{15, 16} {
+	for _, version := range []uint32{15, 16, compactStateUpdateVersion} {
 		t.Run(fmt.Sprintf("GV%d", version), func(t *testing.T) { testFullCollatedSharedStorageDict(t, version) })
 	}
 }

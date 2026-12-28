@@ -86,7 +86,14 @@ func (t *StatusTracker) Snapshot(ctx context.Context, network p2p.StatusSnapshot
 func (t *StatusTracker) blockStatusMetrics(ctx context.Context, state *storage.BlockState) statusBlockMetrics {
 	// Status collection is best-effort: a live-cache miss or malformed cached
 	// block must not make the whole status snapshot unavailable.
-	metrics, _, _ := t.liveBlockStatusMetrics(ctx, state.Block)
+	var metrics statusBlockMetrics
+	if t.liveBlockCache != nil {
+		if activity, err := t.liveBlockCache.BlockActivity(state.Block); err == nil {
+			metrics.Utime = int64(activity.GenUTime)
+			metrics.Transactions = activity.Transactions
+			metrics.HasTransactions = activity.HasTransactions
+		}
+	}
 	if state.Parsed != nil && state.Parsed.GenUTime != 0 {
 		metrics.Utime = int64(state.Parsed.GenUTime)
 	} else if metrics.Utime == 0 {
@@ -94,64 +101,6 @@ func (t *StatusTracker) blockStatusMetrics(ctx context.Context, state *storage.B
 	}
 
 	return metrics
-}
-
-func (t *StatusTracker) liveBlockStatusMetrics(ctx context.Context, block ton.BlockIDExt) (statusBlockMetrics, *storage.BlockMeta, error) {
-	meta, err := t.liveBlockMeta(ctx, block)
-	if err != nil {
-		return statusBlockMetrics{}, nil, err
-	}
-
-	metrics := statusBlockMetrics{
-		Utime: int64(meta.GenUTime),
-	}
-	data, err := t.liveBlockData(ctx, block)
-	if err == nil {
-		txCount, err := storage.BlockTransactionCountFromBlockData(block, data)
-		if err == nil {
-			metrics.Transactions = txCount
-			metrics.HasTransactions = true
-		}
-	}
-
-	return metrics, meta, nil
-}
-
-func (t *StatusTracker) liveBlockMeta(ctx context.Context, block ton.BlockIDExt) (*storage.BlockMeta, error) {
-	cache := t.liveBlockCache
-	if cache == nil {
-		return nil, storage.ErrNotFound
-	}
-
-	full, err := cache.BlockFull(ctx, block)
-	if err == nil && full.Meta != nil {
-		meta := full.Meta.Clone()
-		meta.ID = block
-		return meta, nil
-	}
-	if err != nil && !errors.Is(err, storage.ErrNotFound) {
-		return nil, err
-	}
-
-	data, err := cache.BlockData(ctx, block)
-	if err != nil {
-		return nil, err
-	}
-	meta, err := storage.BuildBlockMetaFromBlockData(block, data)
-	if err != nil {
-		return nil, err
-	}
-
-	return meta, nil
-}
-
-func (t *StatusTracker) liveBlockData(ctx context.Context, block ton.BlockIDExt) ([]byte, error) {
-	cache := t.liveBlockCache
-	if cache == nil {
-		return nil, storage.ErrNotFound
-	}
-
-	return cache.BlockData(ctx, block)
 }
 
 func (t *StatusTracker) masterShardBlocks(ctx context.Context, master ton.BlockIDExt) ([]ton.BlockIDExt, error) {

@@ -240,6 +240,9 @@ func (b *Builder) prepareMaster(ctx context.Context, req MasterRequest) (*collat
 
 	usage := cell.NewReadSetSized(req.Previous.State, b.readSetHint(MetricChainMasterchain))
 	storageCells, storageProofCells := b.storageHints(MetricChainMasterchain)
+	// The previous masterchain state's own configuration decides the format,
+	// as it does for a shard block through its masterchain reference.
+	compactUpdate := req.Config.globalVersion >= compactStateUpdateVersion
 	oldRoot := usage.Root()
 	var oldState tlb.ShardStateUnsplit
 	if err := parseExact(&oldState, oldRoot); err != nil {
@@ -420,7 +423,7 @@ func (b *Builder) prepareMaster(ctx context.Context, req MasterRequest) (*collat
 		}},
 		dispatchSourceCount: 1,
 		blockCtx:            blockCtx,
-		limits:              newBlockLimitStatus(limits, header.StartLt, usage, storageCells, storageProofCells),
+		limits:              newBlockLimitStatus(limits, header.StartLt, usage, storageCells, storageProofCells, compactUpdate),
 		hardLTDelta:         limits.ltDelta[3],
 		queueInfo:           queueInfo,
 		queueSize:           queueSize,
@@ -522,6 +525,12 @@ func (b *Builder) makeMasterHeader(
 		header.Flags = 1
 		software := b.software
 		header.GenSoftware = &software
+	}
+	// See makeHeader: req.Config is the configuration of the previous
+	// masterchain state, so the block that changes the version is itself still
+	// written in the old format.
+	if req.Config.globalVersion >= compactStateUpdateVersion {
+		header.Flags |= blockInfoFlagNoIntHashes
 	}
 
 	return header, nil

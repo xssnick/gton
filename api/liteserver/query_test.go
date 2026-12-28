@@ -3031,15 +3031,15 @@ func TestLookupBlockWithProofIncludesMasterStateHeader(t *testing.T) {
 	}
 
 	blockBody := mustUnwrapProof(t, result.ClientMCStateProof, client.RootHash)
-	update, err := blockBody.PeekRef(2)
+	update, err := blockBody.Virtualize(0).PeekRef(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	provedState, err := update.PeekRef(1)
+	updateHeader, err := cell.UnpackMerkleUpdateHeader(update)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stateBody := mustUnwrapProof(t, result.MCBlockProof, provedState.Hash(0))
+	stateBody := mustUnwrapProof(t, result.MCBlockProof, updateHeader.NewHash[:])
 
 	// C++ get_prev_blocks_dict unpacks the shard-state header, including stats,
 	// before reading mc_state_extra. Direct history lookup misses this requirement.
@@ -3182,7 +3182,7 @@ func TestAccountStateReturnsAccountCellAndProofRoots(t *testing.T) {
 		t.Fatalf("unwrap block proof: %v", err)
 	}
 	assertRefType(t, blockProofBody, 0, cell.OrdinaryCellType)
-	assertRefType(t, blockProofBody, 2, cell.MerkleUpdateCellType)
+	assertStateUpdateProofRef(t, blockProofBody)
 	assertRefType(t, blockProofBody, 3, cell.PrunedCellType)
 
 	if accountState.State.HashKey() != wantAccount.HashKey() {
@@ -4962,6 +4962,30 @@ func TestGetTransactionsReturnsPartialAfterChainGap(t *testing.T) {
 	}
 }
 
+func TestTransactionQueriesRejectMismatchedAccountBlockAddress(t *testing.T) {
+	key := bytes.Repeat([]byte{0x11}, 32)
+	address := bytes.Clone(key)
+	address[31] ^= 1
+	tx := testTransactionWithPrev(t, address, 1, 0, make([]byte, 32))
+	root := testBlockWithTransactionsAndInMsgDesc(t, key, address, map[uint64]*cell.Cell{1: tx}, cell.BeginCell().EndCell())
+
+	const mismatch = "account block address does not match dictionary key"
+	for _, includeIDs := range []bool{true, false} {
+		if _, err := listBlockTransactions(root, 7, 1, nil, includeIDs); err == nil || !strings.Contains(err.Error(), mismatch) {
+			t.Fatalf("list transactions with includeIDs=%t: got %v, want address mismatch", includeIDs, err)
+		}
+	}
+
+	if _, err := findBlockTransaction(root, key, 1); err == nil || !strings.Contains(err.Error(), mismatch) {
+		t.Fatalf("find transaction: got %v, want address mismatch", err)
+	}
+
+	block := transactionSearchBlock{root: root}
+	if _, err := block.findTransaction(key, 1); err == nil || !strings.Contains(err.Error(), mismatch) {
+		t.Fatalf("search transaction chain: got %v, want address mismatch", err)
+	}
+}
+
 func TestGetTransactionsCapsLimitAtSixteen(t *testing.T) {
 	account := bytes.Repeat([]byte{0x59}, 32)
 	zeroHash := bytes.Repeat([]byte{0x00}, 32)
@@ -5064,7 +5088,7 @@ func TestListBlockTransactionsMode256ReturnsTransactionMetadata(t *testing.T) {
 	tx, msg := testTransactionWithRefStoredInMsg(t, account, 42)
 	envelope := testMsgEnvelopeWithMetadata(t, msg, initiator, 3, 99)
 	inMsgDesc := testInMsgDescr(t, msg, envelope, tx)
-	root := testBlockWithTransactionsAndInMsgDesc(t, account, map[uint64]*cell.Cell{
+	root := testBlockWithTransactionsAndInMsgDesc(t, account, account, map[uint64]*cell.Cell{
 		42: tx,
 	}, inMsgDesc)
 	id := testBlockIDForRoot(0, masterchainShard, 1, root)
@@ -5106,7 +5130,7 @@ func TestListBlockTransactionsMetadataProofPrunesUnusedTransactionRefs(t *testin
 	tx, msg := testTransactionWithRefStoredInMsg(t, account, 42)
 	envelope := testMsgEnvelopeWithMetadata(t, msg, initiator, 3, 99)
 	inMsgDesc := testInMsgDescr(t, msg, envelope, tx)
-	root := testBlockWithTransactionsAndInMsgDesc(t, account, map[uint64]*cell.Cell{
+	root := testBlockWithTransactionsAndInMsgDesc(t, account, account, map[uint64]*cell.Cell{
 		42: tx,
 	}, inMsgDesc)
 	id := testBlockIDForRoot(0, masterchainShard, 1, root)
@@ -5150,6 +5174,105 @@ func TestListBlockTransactionsMetadataProofPrunesUnusedTransactionRefs(t *testin
 	}
 }
 
+// A transaction without an inbound envelope has no metadata, so its own flags
+// must not announce the optional field.
+func TestListBlockTransactionsMode256FlagsFollowMetadata(t *testing.T) {
+	account := bytes.Repeat([]byte{0x66}, 32)
+	tx, msg := testTransactionWithRefStoredInMsg(t, account, 42)
+	envelope := testMsgEnvelopeWithMetadata(t, msg, account, 3, 99)
+	root := testBlockWithTransactionsAndInMsgDesc(t, account, account, map[uint64]*cell.Cell{
+		42: tx,
+		43: testTransactionWithPrev(t, account, 43, 42, tx.Hash()),
+	}, testInMsgDescr(t, msg, envelope, tx))
+
+	list, err := listBlockTransactions(root, 7|256, 2, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.items) != 2 {
+		t.Fatalf("transaction count = %d, want 2", len(list.items))
+	}
+	if with := list.items[0]; with.Flags != 7|256 || with.Metadata == nil {
+		t.Fatalf("transaction with metadata: flags=%d metadata=%v", with.Flags, with.Metadata)
+	}
+	if without := list.items[1]; without.Flags != 7 || without.Metadata != nil {
+		t.Fatalf("transaction without metadata: flags=%d metadata=%v", without.Flags, without.Metadata)
+	}
+}
+
+// The extended response carries no metadata itself. Its proof must still let
+// the client resolve the metadata of every listed transaction.
+func TestListBlockTransactionsExtProofCarriesMetadata(t *testing.T) {
+	account := bytes.Repeat([]byte{0x66}, 32)
+	tx, msg := testTransactionWithRefStoredInMsg(t, account, 42)
+	envelope := testMsgEnvelopeWithMetadata(t, msg, account, 3, 99)
+	root := testBlockWithTransactionsAndInMsgDesc(t, account, account, map[uint64]*cell.Cell{
+		42: tx,
+	}, testInMsgDescr(t, msg, envelope, tx))
+	id := testBlockIDForRoot(0, masterchainShard, 1, root)
+	srv := testServer(&fakeStore{blocks: map[storage.BlockRootHash][]byte{
+		storage.BlockKey(id): testBlockBOC(root),
+	}})
+
+	resp := srv.handleQuery(context.Background(), ton.ListBlockTransactionsExt{
+		ID:    blockproof.CloneBlockID(id),
+		Mode:  7 | 32 | 256,
+		Count: 1,
+	})
+	list, ok := resp.(ton.BlockTransactionsExt)
+	if !ok {
+		t.Fatalf("response type = %T, want ton.BlockTransactionsExt: %+v", resp, resp)
+	}
+	if len(list.Transactions) != 1 || list.Transactions[0].HashKey() != tx.HashKey() {
+		t.Fatalf("listed %d transactions, want the one in the block", len(list.Transactions))
+	}
+
+	proof, err := cell.FromBOC(list.Proof)
+	if err != nil {
+		t.Fatalf("parse proof: %v", err)
+	}
+	proofBody, err := cell.UnwrapProofVirtualized(proof, id.RootHash)
+	if err != nil {
+		t.Fatalf("unwrap proof: %v", err)
+	}
+	data, err := blockTransactionData(proofBody, true)
+	if err != nil {
+		t.Fatalf("load proof block: %v", err)
+	}
+	proofTx, err := findBlockTransaction(proofBody, account, 42)
+	if err != nil {
+		t.Fatalf("find proof transaction: %v", err)
+	}
+	metadata, err := transactionMetadata(data.inMsgDescr, proofTx)
+	if err != nil {
+		t.Fatalf("resolve metadata from the proof: %v", err)
+	}
+	if metadata == nil || metadata.Depth != 3 || metadata.InitiatorLT != 99 {
+		t.Fatalf("metadata = %+v, want depth=3 lt=99", metadata)
+	}
+}
+
+func TestListBlockTransactionsCapsCount(t *testing.T) {
+	account := bytes.Repeat([]byte{0x66}, 32)
+	tx := testTransactionWithPrev(t, account, 1, 0, make([]byte, 32))
+	txs := make(map[uint64]*cell.Cell, maxListBlockTransactions+1)
+	for i := range maxListBlockTransactions + 1 {
+		txs[uint64(i+1)] = tx
+	}
+	root := testBlockWithTransactions(t, account, txs)
+
+	const want = 256
+	for _, includeIDs := range []bool{true, false} {
+		list, err := listBlockTransactions(root, 7, 1000, nil, includeIDs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := max(len(list.items), len(list.cells)); got != want || !list.incomplete {
+			t.Fatalf("includeIDs=%t: listed %d, incomplete=%t, want a cut at %d", includeIDs, got, list.incomplete, want)
+		}
+	}
+}
+
 func TestListBlockTransactionsMode256ErrorsWhenInMsgDescrEntryMissing(t *testing.T) {
 	account := bytes.Repeat([]byte{0x67}, 32)
 	tx, _ := testTransactionWithInMsg(t, account, 42)
@@ -5157,7 +5280,7 @@ func TestListBlockTransactionsMode256ErrorsWhenInMsgDescrEntryMissing(t *testing
 	otherTx, otherMsg := testTransactionWithInMsg(t, otherAccount, 43)
 	otherEnvelope := testMsgEnvelopeWithMetadata(t, otherMsg, otherAccount, 1, 43)
 	inMsgDesc := testInMsgDescr(t, otherMsg, otherEnvelope, otherTx)
-	root := testBlockWithTransactionsAndInMsgDesc(t, account, map[uint64]*cell.Cell{
+	root := testBlockWithTransactionsAndInMsgDesc(t, account, account, map[uint64]*cell.Cell{
 		42: tx,
 	}, inMsgDesc)
 	id := testBlockIDForRoot(0, masterchainShard, 1, root)
@@ -5195,7 +5318,7 @@ func BenchmarkListBlockTransactionsMetadataProof(b *testing.B) {
 	for i := range transactionCount {
 		txs[uint64(i+1)] = tx
 	}
-	root := testBlockWithTransactionsAndInMsgDesc(b, account, txs, inMsgDesc)
+	root := testBlockWithTransactionsAndInMsgDesc(b, account, account, txs, inMsgDesc)
 
 	var proofSize int
 	b.ReportAllocs()
@@ -5402,7 +5525,7 @@ func TestHandleBlockOutMsgQueueSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unwrap queue block proof: %v", err)
 	}
-	assertRefType(t, blockProofBody, 2, cell.MerkleUpdateCellType)
+	assertStateUpdateProofRef(t, blockProofBody)
 	assertRefType(t, blockProofBody, 3, cell.PrunedCellType)
 }
 
@@ -5867,6 +5990,10 @@ func testBlockForState(t *testing.T, workchain int32, shard int64, seqno uint32,
 
 func testMerkleUpdateCell(t *testing.T, oldRoot *cell.Cell, newRoot *cell.Cell) *cell.Cell {
 	t.Helper()
+
+	if testCompactStateUpdates {
+		return testCompactMerkleUpdateCell(t, oldRoot, newRoot)
+	}
 
 	update, err := cell.BeginCell().
 		MustStoreUInt(uint64(cell.MerkleUpdateCellType), 8).
@@ -6996,12 +7123,12 @@ func testShardStateWithOutMsgQueueSize(t *testing.T, block ton.BlockIDExt, size 
 }
 
 func testBlockWithTransactions(t testing.TB, account []byte, txs map[uint64]*cell.Cell) *cell.Cell {
-	return testBlockWithTransactionsAndInMsgDesc(t, account, txs, cell.BeginCell().EndCell())
+	return testBlockWithTransactionsAndInMsgDesc(t, account, account, txs, cell.BeginCell().EndCell())
 }
 
 func testBlockWithTransactionsAndInMsgDesc(
 	t testing.TB,
-	account []byte,
+	key, account []byte,
 	txs map[uint64]*cell.Cell,
 	inMsgDesc *cell.Cell,
 ) *cell.Cell {
@@ -7030,7 +7157,7 @@ func testBlockWithTransactionsAndInMsgDesc(
 	if err != nil {
 		t.Fatalf("create account blocks dict: %v", err)
 	}
-	if err = accountBlocks.Set(blockproof.AccountKey(account), accountBlock); err != nil {
+	if err = accountBlocks.Set(blockproof.AccountKey(key), accountBlock); err != nil {
 		t.Fatalf("set account block: %v", err)
 	}
 

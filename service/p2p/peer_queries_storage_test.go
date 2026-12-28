@@ -114,7 +114,7 @@ func TestDispatchPeerQueryServesStoredBlockAndProofData(t *testing.T) {
 	full := &tnstore.ServedBlockFull{
 		ID:     next,
 		Proof:  []byte{0xAA, 0xBB},
-		Block:  serializeCompressedBlockRoot(testPeerBlockRoot(t, -1, next.SeqNo)),
+		Block:  mustBlockFileBOC(testPeerBlockRoot(t, -1, next.SeqNo)),
 		IsLink: false,
 	}
 	if err := storage.SaveBlockFull(full); err != nil {
@@ -273,7 +273,7 @@ func TestDispatchPeerQueryServesLiveBlockBeforeCheckpoint(t *testing.T) {
 
 	prev := testStoredMasterBlockID(70)
 	next := testStoredMasterBlockID(71)
-	blockData := serializeCompressedBlockRoot(testPeerBlockRoot(t, -1, next.SeqNo))
+	blockData := mustBlockFileBOC(testPeerBlockRoot(t, -1, next.SeqNo))
 	proofData := []byte{0x71, 0x02}
 	if err := node.liveBlockCache.PublishLiveBlockArtifacts(tnstore.LiveBlockCacheArtifacts{
 		Block:     next,

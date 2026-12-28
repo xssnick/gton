@@ -324,7 +324,7 @@ func TestBlockBroadcastsProducerAppliesToSubscriptionCreatedLater(t *testing.T) 
 
 func TestSerializeBlockCandidateBroadcastUsesImprovedStructureV2(t *testing.T) {
 	root := testPeerBlockRoot(t, 0, 17)
-	blockBOC := serializeCompressedBlockRoot(root)
+	blockBOC := mustBlockFileBOC(root)
 	block := blockPublicationTestID(root, blockBOC)
 	publication := BlockCandidatePublication{
 		Block:            block,
@@ -400,16 +400,11 @@ func TestSerializeAcceptedBlockBroadcastUsesCompressedV2(t *testing.T) {
 		t.Fatalf("signature set = %T %+v, want final simplex", message.SignatureSet, message.SignatureSet)
 	}
 
-	roots, canonical, err := cell.DecompressBOCSerialized(
-		message.DataCompressed,
-		maxDecompressedBlockSize,
-		nil,
-		compressedBlockRootSerializeOptions,
-	)
+	root, canonical, err := cell.DecompressBlockBOC(message.DataCompressed, maxDecompressedBlockSize, nil)
 	if err != nil {
 		t.Fatalf("decompress accepted block: %v", err)
 	}
-	if len(roots) != 1 || !bytes.Equal(roots[0].Hash(), publication.Block.ID.RootHash) ||
+	if !bytes.Equal(root.Hash(), publication.Block.ID.RootHash) ||
 		!bytes.Equal(canonical, publication.Block.BlockBOC) {
 		t.Fatalf("decompressed accepted block does not match publication")
 	}
@@ -494,8 +489,8 @@ func TestBlockBroadcastsAcceptedWithoutFinalityPublishesOnlyBlock(t *testing.T) 
 func TestBlockBroadcastsCandidateCustomPathIsDeduplicated(t *testing.T) {
 	node := newPrivateOverlayTestNode(t)
 	sub, peer := blockPublicationTestCustomOverlay(t, node, "candidate")
-	root := blockPublicationTestRoot()
-	blockBOC := serializeCompressedBlockRoot(root)
+	root := blockPublicationTestRoot(t)
+	blockBOC := mustBlockFileBOC(root)
 	publication := BlockCandidatePublication{
 		Block:            blockPublicationTestID(root, blockBOC),
 		BlockBOC:         blockBOC,
@@ -527,8 +522,8 @@ func TestBlockBroadcastsLegacyFastSyncCandidateAndBlockShareDedupe(t *testing.T)
 		}
 		t.Run(name, func(t *testing.T) {
 			node := newPrivateOverlayTestNode(t)
-			root := blockPublicationTestRoot()
-			blockBOC := serializeCompressedBlockRoot(root)
+			root := blockPublicationTestRoot(t)
+			blockBOC := mustBlockFileBOC(root)
 			block := blockPublicationTestID(root, blockBOC)
 			sub, peer := blockPublicationTestLegacyFastSyncOverlay(t, node, block, name)
 			candidate := BlockCandidatePublication{
@@ -584,8 +579,8 @@ func TestBlockBroadcastsCustomCandidateAndFullBlockShareDedupe(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			node := newPrivateOverlayTestNode(t)
 			sub, peer := blockPublicationTestCustomOverlay(t, node, name)
-			root := blockPublicationTestRoot()
-			blockBOC := serializeCompressedBlockRoot(root)
+			root := blockPublicationTestRoot(t)
+			blockBOC := mustBlockFileBOC(root)
 			block := blockPublicationTestID(root, blockBOC)
 			candidate := BlockCandidatePublication{
 				Block:            block,
@@ -631,8 +626,8 @@ func TestBlockBroadcastsCustomCandidateAndFullBlockShareDedupe(t *testing.T) {
 func TestBlockBroadcastsPlumtreeCustomCandidateAndBlockStayDistinct(t *testing.T) {
 	node := newPrivateOverlayTestNode(t)
 	sub, peer := blockPublicationTestCustomOverlay(t, node, "plumtree-distinct")
-	root := blockPublicationTestRoot()
-	blockBOC := serializeCompressedBlockRoot(root)
+	root := blockPublicationTestRoot(t)
+	blockBOC := mustBlockFileBOC(root)
 	block := blockPublicationTestID(root, blockBOC)
 	candidate := BlockCandidatePublication{
 		Block:            block,
@@ -668,8 +663,8 @@ func TestBlockBroadcastsCandidateFirstSkipsUnroutableFullBlockCompression(t *tes
 	var logs bytes.Buffer
 	node.log = zerolog.New(&logs)
 	blockPublicationTestCustomOverlay(t, node, "skip-full-compression")
-	root := blockPublicationTestRoot()
-	blockBOC := serializeCompressedBlockRoot(root)
+	root := blockPublicationTestRoot(t)
+	blockBOC := mustBlockFileBOC(root)
 	block := blockPublicationTestID(root, blockBOC)
 
 	node.BlockBroadcasts().publishCandidate(BlockCandidatePublication{
@@ -828,8 +823,8 @@ func TestBlockBroadcastsCandidateSignerDoesNotInferRoutes(t *testing.T) {
 	node := newPrivateOverlayTestNode(t)
 	node.zeroStateFileHash = make([]byte, sha256.Size)
 	customSub, customPeer := blockPublicationTestCustomOverlay(t, node, "explicit-candidate-routes")
-	root := blockPublicationTestRoot()
-	blockBOC := serializeCompressedBlockRoot(root)
+	root := blockPublicationTestRoot(t)
+	blockBOC := mustBlockFileBOC(root)
 	block := blockPublicationTestID(root, blockBOC)
 	publicSub, err := node.subscriptionForBlock(block)
 	if err != nil {
@@ -874,8 +869,8 @@ func TestBlockBroadcastsPlumtreeModes(t *testing.T) {
 	}
 	node.SetPlumtreePolicy(NewPlumtreePolicy([]PeerID{issuerID}))
 
-	root := blockPublicationTestRoot()
-	blockBOC := serializeCompressedBlockRoot(root)
+	root := blockPublicationTestRoot(t)
+	blockBOC := mustBlockFileBOC(root)
 	block := blockPublicationTestID(root, blockBOC)
 	publicSub, err := node.subscriptionForBlock(block)
 	if err != nil {
@@ -934,10 +929,10 @@ func TestBlockBroadcastsPublicCandidateForksUseFullBlockID(t *testing.T) {
 	}
 	node.SetPlumtreePolicy(NewPlumtreePolicy([]PeerID{issuerID}))
 
-	firstRoot := blockPublicationTestRoot()
-	secondRoot := cell.BeginCell().MustStoreUInt(1, 1).MustStoreRef(firstRoot).EndCell()
-	firstBOC := serializeCompressedBlockRoot(firstRoot)
-	secondBOC := serializeCompressedBlockRoot(secondRoot)
+	firstRoot := blockPublicationTestRoot(t)
+	secondRoot := blockPublicationTestForkRoot(t, firstRoot)
+	firstBOC := mustBlockFileBOC(firstRoot)
+	secondBOC := mustBlockFileBOC(secondRoot)
 	firstBlock := blockPublicationTestID(firstRoot, firstBOC)
 	secondBlock := blockPublicationTestID(secondRoot, secondBOC)
 	if firstBlock.Workchain != secondBlock.Workchain ||
@@ -989,10 +984,10 @@ func TestBlockBroadcastsFinalityForksUseFullBlockID(t *testing.T) {
 	}
 	node.SetPlumtreePolicy(NewPlumtreePolicy([]PeerID{issuerID}))
 
-	firstRoot := blockPublicationTestRoot()
-	secondRoot := cell.BeginCell().MustStoreUInt(1, 1).MustStoreRef(firstRoot).EndCell()
-	firstBOC := serializeCompressedBlockRoot(firstRoot)
-	secondBOC := serializeCompressedBlockRoot(secondRoot)
+	firstRoot := blockPublicationTestRoot(t)
+	secondRoot := blockPublicationTestForkRoot(t, firstRoot)
+	firstBOC := mustBlockFileBOC(firstRoot)
+	secondBOC := mustBlockFileBOC(secondRoot)
 	firstBlock := blockPublicationTestID(firstRoot, firstBOC)
 	secondBlock := blockPublicationTestID(secondRoot, secondBOC)
 	if firstBlock.Workchain != secondBlock.Workchain ||
@@ -1092,8 +1087,8 @@ func TestBlockBroadcastsSkipsUnroutableFullBlockCompression(t *testing.T) {
 func blockPublicationTestAccepted(t *testing.T, final bool) AcceptedBlockPublication {
 	t.Helper()
 
-	root := blockPublicationTestRoot()
-	blockBOC := serializeCompressedBlockRoot(root)
+	root := blockPublicationTestRoot(t)
+	blockBOC := mustBlockFileBOC(root)
 	block := blockPublicationTestID(root, blockBOC)
 	return blockPublicationTestAcceptedForBlock(t, block, root, blockBOC, final)
 }
@@ -1298,12 +1293,21 @@ func plumtreeHasSimpleState(
 	return sub.plumtree.engine.simpleStates[id] != nil
 }
 
-func blockPublicationTestRoot() *cell.Cell {
-	builder := cell.BeginCell()
-	for i := 0; i < 64; i++ {
-		builder.MustStoreUInt(uint64(i%4), 2)
-	}
-	return builder.EndCell()
+// blockPublicationTestRoot is a real block at the position
+// blockPublicationTestID names: publication bytes are block file bytes, whose
+// serialization mode is read from the block itself.
+func blockPublicationTestRoot(t *testing.T) *cell.Cell {
+	t.Helper()
+
+	return testPeerBlockRoot(t, 0, 17)
+}
+
+// blockPublicationTestForkRoot is another block at the same chain position.
+func blockPublicationTestForkRoot(t *testing.T, root *cell.Cell) *cell.Cell {
+	t.Helper()
+
+	forkState := cell.BeginCell().MustStoreUInt(0xF0, 8).EndCell()
+	return rebuildTestBlock(t, root, 0, testPeerMerkleUpdateCell(t, cell.BeginCell().EndCell(), forkState))
 }
 
 func blockPublicationTestID(root *cell.Cell, blockBOC []byte) ton.BlockIDExt {

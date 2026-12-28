@@ -33,6 +33,7 @@ func TestOverlayPolicyMatrix(t *testing.T) {
 		{"usesV1PeerGossip", (*overlaySpec).usesV1PeerGossip, true, false, false},
 		{"usesFastSyncPeerGossip", (*overlaySpec).usesFastSyncPeerGossip, false, false, true},
 		{"runsFixedPeerProbes", (*overlaySpec).runsFixedPeerProbes, false, true, false},
+		{"membersMayLackRegistryAddress", (*overlaySpec).membersMayLackRegistryAddress, false, true, false},
 		{"statusListsWholeRoster", (*overlaySpec).statusListsWholeRoster, false, true, false},
 		{"followsShardLifecycle", (*overlaySpec).followsShardLifecycle, true, false, false},
 		{"persistsPeerCache", (*overlaySpec).persistsPeerCache, true, false, false},

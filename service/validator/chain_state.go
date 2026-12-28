@@ -84,7 +84,7 @@ func newChainState(request ChainStateRequest, data ChainStateData) (*ChainState,
 		if tip.State == nil {
 			return nil, fmt.Errorf("validator runtime: loaded chain tip %d has no state", i)
 		}
-		// A level-0 ordinary cell is what ApplyMerkleUpdate requires of its
+		// A level-0 ordinary cell is what a state update apply requires of its
 		// source, and the merge root built below is one only when both tip
 		// states are.
 		//
@@ -96,13 +96,32 @@ func newChainState(request ChainStateRequest, data ChainStateData) (*ChainState,
 		// proof root is the shape a caller is most likely to have lying around
 		// and hand over as a state.
 		//
-		// CAVEAT: this still does NOT catch narrowness. A proof root refused
-		// here can be virtualized into an ordinary level-0 tree full of pruned
-		// boundaries, which passes both halves. Only the source walk inside
-		// ApplyMerkleUpdate rejects that.
 		if tip.State.Level() != 0 || tip.State.IsSpecial() {
 			return nil, fmt.Errorf(
 				"validator runtime: loaded chain tip %d state is not an ordinary level-0 cell",
+				i,
+			)
+		}
+		// A proof body virtualized to level 0 passes both halves above: the
+		// view reports level 0 and is not special, yet the tree under it is
+		// full of pruned boundaries. A complete state root is level 0 as
+		// stored, so it is never a view, and a view here is a proof body.
+		//
+		// CAVEAT: this is a check of the root handed in and nothing more; it
+		// is NOT a narrowness check. The successor of an apply over a narrow
+		// parent is a freshly built ordinary cell that passes all three, and
+		// the apply does not refuse such a parent in either format as long as
+		// the parent still holds the cells the update opens: a MERKLE_UPDATE
+		// needs what its own source side carries, a CompactMerkleUpdate the
+		// cells its bitmap marks, and both reuse every other old cell, pruned
+		// boundary included, by hash and depth. Narrowness is excluded by
+		// construction alone: tips are loaded from the store, applies target
+		// this state's own root, LiveSuccessorState.Over demands pointer
+		// identity of the tip states, and a proof-backed verification
+		// releases no live successor at all.
+		if tip.State.IsVirtualized() {
+			return nil, fmt.Errorf(
+				"validator runtime: loaded chain tip %d state is a virtualized view, not a complete state",
 				i,
 			)
 		}
@@ -249,17 +268,29 @@ func (s *ChainState) apply(artifact *CandidateArtifact) (*ChainState, error) {
 	if loader.BitsLeft() != 0 || loader.RefsNum() != 0 {
 		return nil, errors.New("validator runtime: applied block has trailing data")
 	}
-	// One capsule instead of a validate and an apply that each rebuild the same
-	// two update-side walks. The verdict is decided exactly as
-	// ValidateMerkleUpdate decided it — same walks, same order, same errors —
-	// and the apply below then replays what that decision recorded instead of
-	// re-deriving it. This is the path that has no verifier behind it, so the
-	// validation is not optional here.
-	prepared, err := cell.PrepareMerkleUpdatePlanned(block.StateUpdate)
+	// The update's own format decides the apply, never the global version: this
+	// is consensus::ChainState::apply, which goes through AnyMerkleUpdate::apply
+	// for a block no ValidateQuery of this node has seen. It is the path that
+	// has no verifier behind it, so the full check is not optional here.
+	//
+	// A MERKLE_UPDATE is one capsule instead of a validate and an apply that
+	// each rebuild the same two update-side walks. The verdict is decided
+	// exactly as ValidateMerkleUpdate decided it — same walks, same order, same
+	// errors — and the apply then replays what that decision recorded instead of
+	// re-deriving it. A CompactMerkleUpdate has no verdict apart from its apply,
+	// which walks this state's own root under the update's bitmap: one load per
+	// descended cell of a lazy parent, the same cells the other format's source
+	// proof would have named.
+	//
+	// Nothing cancels it, as nothing cancels ChainState::apply: the reference
+	// passes its cancellation token to the apply inside ValidateQuery alone.
+	// The state built here answers a resolver flight that every validation
+	// waiting on this parent shares, so it must not end with any one of them.
+	prepared, err := collator.PrepareStateUpdate(block.StateUpdate, true)
 	if err != nil {
 		return nil, fmt.Errorf("validator runtime: invalid state update: %w", err)
 	}
-	nextRoot, err := prepared.ApplyTo(s.root.WithoutTrace())
+	nextRoot, err := prepared.ApplyTo(context.Background(), s.root.WithoutTrace())
 	if err != nil {
 		return nil, fmt.Errorf("validator runtime: apply state update: %w", err)
 	}
@@ -289,28 +320,18 @@ func (s *ChainState) apply(artifact *CandidateArtifact) (*ChainState, error) {
 type CandidateSuccessor struct {
 	BlockRoot   *cell.Cell
 	StateUpdate *cell.Cell
-	// Prepared is StateUpdate with its verdict already decided, as the verifier
-	// decided it, and with the update-side walks recorded as replayable plans
-	// on the one path that applies here — the proof-backed shard run announce
-	// starts a walk for. Applying through it is the same apply against the same
-	// parent; what it skips is rebuilding what the verifier already knows about
-	// the update itself. Nil on the paths where no verifier produced one, where
-	// the plain apply is used instead.
-	Prepared  *cell.PreparedMerkleUpdate
+	// Prepared is StateUpdate as the verifier decided it, and what is applied
+	// here. For a MERKLE_UPDATE that is the verdict, plus the update-side walks
+	// recorded as replayable plans on the one path that applies here — the
+	// proof-backed shard run announce starts a walk for. For a
+	// CompactMerkleUpdate it is the header alone: the verifier's apply judged
+	// the update over the parent it ran on, and the apply here judges it again
+	// over this one. Either way it is the same apply against the same parent;
+	// what it skips is rebuilding what the verifier already knows about the
+	// update itself.
+	Prepared  *collator.PreparedStateUpdate
 	StateHash cell.Hash
 	Live      collator.LiveSuccessorState
-}
-
-// applyTo is this transition applied to one parent, through the capsule when
-// the verifier handed one back and through the plain apply otherwise. Both
-// forms perform the same source materialization check against the same cells,
-// which is the check a narrow or mispaired parent has to fail.
-func (s CandidateSuccessor) applyTo(from *cell.Cell) (*cell.Cell, error) {
-	if s.Prepared != nil {
-		return s.Prepared.ApplyTo(from)
-	}
-
-	return cell.ApplyMerkleUpdate(from, s.StateUpdate)
 }
 
 // liveSuccessorApply is one candidate's apply of a validated state update onto
@@ -332,11 +353,20 @@ func (s CandidateSuccessor) applyTo(from *cell.Cell) (*cell.Cell, error) {
 // Lifetime: the walk is bounded by the update's own source proof and reports
 // into fields published by closing done, so the goroutine always completes and
 // exits whether or not anyone reads it, and any number of joiners may read the
-// result. Cancelling is therefore abandonment — a rejected candidate, or a dead
-// context, simply leaves the result unread — and cannot leave a goroutine
-// parked on a send or walking forever. ApplyMerkleUpdate takes no context, and
-// threading one through it would put a cancellation check inside the hottest
-// walk in the node for no gain over a walk that already terminates.
+// result. A rejected candidate simply leaves the result unread, and nothing can
+// leave a goroutine parked on a send or walking forever. The bound holds for
+// both formats: a compact update's walk is bounded by its bitmap, which the
+// apply refuses above cell.CompactMerkleUpdateMaxOldBits before it touches the
+// parent.
+//
+// The validation context reaches the walk, and it ends a compact update's walk
+// early: that walk reads one cell of the parent from the node store per bitmap
+// bit it descends on, which is the work the reference interrupts with its
+// cancellation token once consensus has moved past the slot
+// (CompactMerkleUpdate::apply under ValidateQuery::compute_next_state). The
+// interrupted walk reports cell.ErrMerkleUpdateCanceled wrapping the context
+// error, and the join hands it on as the abstention a dead context already is.
+// A MERKLE_UPDATE has no cancellation point, here as in the reference.
 //
 // A handle belongs to the one candidate-validation task: sessionRuntime opens
 // it once before the backend call, and the task can keep it while exact input
@@ -357,7 +387,7 @@ type liveSuccessorApply struct {
 	// comparison a late join makes, and nil until then.
 	update *cell.Cell
 	// prepared is the capsule the walk runs through.
-	prepared *cell.PreparedMerkleUpdate
+	prepared *collator.PreparedStateUpdate
 	// done is closed once root and err are final. Nil until an announcement.
 	done chan struct{}
 	root *cell.Cell
@@ -379,21 +409,21 @@ func (s *ChainState) pendingSuccessor(ctx context.Context) *liveSuccessorApply {
 // apply the join at the end of the call would otherwise perform there. A second
 // announcement for the same handle starts nothing: the one walk in flight is
 // already the one this validation needs.
-func (a *liveSuccessorApply) announce(prepared *cell.PreparedMerkleUpdate) {
+func (a *liveSuccessorApply) announce(prepared *collator.PreparedStateUpdate) {
 	if a == nil || prepared == nil || a.update != nil || a.from == nil {
 		return
 	}
-	if a.ctx != nil && a.ctx.Err() != nil {
-		// The validation this would overlap with is already over. Doing nothing
-		// is the whole of cancellation here: the late path is what runs, and it
-		// is not reached on a dead context.
+	if a.ctx.Err() != nil {
+		// The validation this would overlap with is already over, so there is
+		// nothing to overlap with. The late path is not reached on a dead
+		// context.
 		return
 	}
 	a.update = prepared.Cell()
 	a.prepared = prepared
 	a.done = make(chan struct{})
-	go func(from *cell.Cell, prepared *cell.PreparedMerkleUpdate) {
-		root, err := prepared.ApplyTo(from)
+	go func(from *cell.Cell, prepared *collator.PreparedStateUpdate) {
+		root, err := prepared.ApplyTo(a.ctx, from)
 		a.root, a.err = root, err
 		close(a.done)
 	}(a.from, prepared)
@@ -401,13 +431,14 @@ func (a *liveSuccessorApply) announce(prepared *cell.PreparedMerkleUpdate) {
 
 // successorOf returns the successor of state under update: the announced walk's
 // result when one was started, and the walk performed here otherwise. Both
-// produce ApplyMerkleUpdate over the same two cells, so the result — including
+// apply the same capsule to the same parent cell, so the result — including
 // the error — does not depend on which one ran, nor on whether the early walk
 // finished before or after validation did.
 //
 // A nil handle is the no-hook case: exported entry points, tests and any
 // backend that does not announce. It is the same apply, at the same point in
-// the call, with nothing overlapped.
+// the call, with nothing overlapped — and with no validation task behind it,
+// so nothing that could cancel it either.
 //
 // A handle opened on another state is a wiring fault and is reported as one.
 // The alternative — quietly performing the apply again — is how an announced
@@ -417,13 +448,13 @@ func (a *liveSuccessorApply) announce(prepared *cell.PreparedMerkleUpdate) {
 // what is compared and the walk uses the handle's own cell.
 func (a *liveSuccessorApply) successorOf(state *ChainState, successor CandidateSuccessor) (*cell.Cell, error) {
 	if a == nil {
-		return successor.applyTo(state.root.WithoutTrace())
+		return successor.Prepared.ApplyTo(context.Background(), state.root.WithoutTrace())
 	}
 	if a.state != state {
 		return nil, errors.New("validator runtime: successor apply handle belongs to another chain state")
 	}
 	if a.done == nil {
-		return successor.applyTo(a.from)
+		return successor.Prepared.ApplyTo(a.ctx, a.from)
 	}
 	if successor.StateUpdate == nil || a.update.HashKeyAt(0) != successor.StateUpdate.HashKeyAt(0) {
 		return nil, errors.New("validator runtime: announced successor apply carries another transition")
@@ -438,22 +469,34 @@ func (a *liveSuccessorApply) successorOf(state *ChainState, successor CandidateS
 //
 // The invariant it exists to keep: a ChainState root is always a full live
 // tree, and a proof-backed root never becomes one. The successor is therefore
-// either the result of ApplyMerkleUpdate over this state's own root, or the
-// result of an ApplyMerkleUpdate the verifier already performed over these very
-// cells — Over accepts nothing else, and the parents it is given are this
-// state's own tips. The reference node has only the first form, because it has
-// no verifier that already applied to the same parent: resolve_state_inner is
+// either the result of applying the update to this state's own root, or the
+// result of an apply the verifier already performed over these very cells —
+// Over accepts nothing else, and the parents it is given are this state's own
+// tips. The reference node has only the first form, because it has no verifier
+// that already applied to the same parent: resolve_state_inner is
 // unconditionally an apply onto the predecessor's own state. Taking the result
 // of an apply this node has provably already done is that apply, not a
 // shortcut around it; what it skips is doing it twice.
 //
-// cell.ValidateMerkleUpdate is deliberately not called: it takes only the
-// update cell, so its verdict is a pure function of that cell and cannot change
-// with the parent, and candidate verification already paid that walk. The check
-// that does need doing per parent is the source materialization ApplyMerkleUpdate
-// performs — it descends the update's source proof against this actual tree and
-// compares full boundary identity at every node, which is exactly what a narrow
-// parent fails.
+// What is and is not repeated here depends on the update's format, and the
+// capsule carries the difference. cell.ValidateMerkleUpdate takes only a
+// MERKLE_UPDATE cell, so its verdict is a pure function of that cell, cannot
+// change with the parent, and is not decided again: candidate verification
+// already paid that walk. A CompactMerkleUpdate has no such verdict — the
+// verifier judged it over the parent it ran on, which on the proof-backed path
+// is not this one — so the apply here is a full judgement of the update over
+// this tree, and its failure is reported like any other.
+//
+// What no apply says, in either format, is that the parent is full. Both
+// descend this actual tree only as far as the update opens it — a MERKLE_UPDATE
+// along its own source side, a compact one along its bitmap — and reuse every
+// other old cell by hash and depth, a pruned boundary as readily as a full
+// subtree. A parent pruned where the update needs a cell fails; a narrow parent
+// that still holds those cells succeeds and returns a root that embeds its
+// boundaries. The fullness of the result therefore rests on the parent being
+// full by construction — store-loaded tips (newChainState), s.root as the only
+// apply target, and the pointer identity Over demands — and not on anything the
+// apply checks.
 //
 // The hash comparison is near-tautological: both sides are the update's target
 // hash, the narrow one because verification asserted it and the full one by
@@ -477,7 +520,7 @@ func (s *ChainState) validatedCandidateState(
 	if successor.BlockRoot == nil {
 		return nil, errors.New("validator runtime: validated candidate has no parsed block root")
 	}
-	if successor.StateUpdate == nil {
+	if successor.StateUpdate == nil || successor.Prepared == nil {
 		return nil, errors.New("validator runtime: validated candidate has no state update")
 	}
 	if !cellHashEquals(successor.BlockRoot, artifact.Candidate.Block.RootHash) {
@@ -516,7 +559,7 @@ func (s *ChainState) validatedCandidateState(
 // It is the ONE producer of a published state, and that is deliberate: it can
 // only be called on a ChainState, and every ChainState root is a full tree by
 // construction — newChainState refuses a proof root or a pruned branch, apply and
-// validatedCandidateState each produce the result of an ApplyMerkleUpdate over a
+// validatedCandidateState each produce the result of a state update applied to a
 // full parent, and validatedCandidateState's Over accepts a carried-back
 // successor only over this state's own tips. The narrow root the verifier
 // produces on the proof-backed path is therefore not representable here, which is

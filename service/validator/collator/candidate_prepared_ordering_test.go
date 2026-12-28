@@ -3,6 +3,7 @@ package collator
 import (
 	"errors"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tvm"
@@ -132,7 +133,7 @@ func TestApplyPlansAreRecordedOnlyWhereOneIsApplied(t *testing.T) {
 	if result.Successor.Prepared == nil {
 		t.Fatal("the masterchain path decided no update at all")
 	}
-	if result.Successor.Prepared.Planned() {
+	if result.Successor.Prepared.classic.Planned() {
 		t.Fatal("the masterchain path recorded apply plans nothing applies")
 	}
 
@@ -150,7 +151,7 @@ func TestApplyPlansAreRecordedOnlyWhereOneIsApplied(t *testing.T) {
 	if plain.substituted {
 		t.Fatal("the fixture is proof-backed, so it measures the other path")
 	}
-	if plain.verified.stateUpdate.Planned() {
+	if plain.verified.stateUpdate.classic.Planned() {
 		t.Fatal("a shard candidate whose successor is carried back recorded apply plans")
 	}
 
@@ -171,7 +172,7 @@ func TestApplyPlansAreRecordedOnlyWhereOneIsApplied(t *testing.T) {
 	if !backed.substituted {
 		t.Fatal("the full-collated fixture did not take the proof-backed path")
 	}
-	if !backed.verified.stateUpdate.Planned() {
+	if !backed.verified.stateUpdate.classic.Planned() {
 		t.Fatal("the proof-backed path recorded no plans for the apply the caller still has to make")
 	}
 
@@ -198,7 +199,7 @@ func TestApplyPlansAreRecordedOnlyWhereOneIsApplied(t *testing.T) {
 	if err = master.bindConfig(t.Context(), provenReq.Masterchain.Config); err != nil {
 		t.Fatalf("bind the full-collated candidate to its config: %v", err)
 	}
-	if master.verified.stateUpdate.Planned() {
+	if master.verified.stateUpdate.classic.Planned() {
 		t.Fatal("a candidate that carries full collated data but applies to its resident parent recorded plans")
 	}
 
@@ -219,4 +220,105 @@ func TestApplyPlansAreRecordedOnlyWhereOneIsApplied(t *testing.T) {
 		return capsule
 	})
 	t.Logf("retained per validation call: %d B with plans, %d B without", plannedBytes, plainBytes)
+}
+
+// The apply of a compact update is its whole verdict and runs beside the
+// dictionary walk of the config-bound stage. Overlapping it must not change
+// what the stage reports or when it is allowed to start:
+//
+//   - nothing is applied before the size limits and the format check of this
+//     config have passed;
+//   - a failed apply is reported after every other rejection of the stage, as
+//     the serial code reported it;
+//   - a repeated bind, which already holds the capsule, reaches the same
+//     verdict.
+func TestCompactApplyOverlapKeepsTheStageOrder(t *testing.T) {
+	req, _ := benchMainnetRequest(t, benchMainnetFiller)
+	req = withGlobalVersion(req, compactStateUpdateVersion)
+	candidate, err := testBuilder().BuildShard(t.Context(), req)
+	if err != nil {
+		t.Fatalf("collate the mainnet fixture: %v", err)
+	}
+	assertCandidateBlockFormat(t, candidate, compactStateUpdateVersion)
+
+	prepare := func(previous PreviousBlock) *preparedValidationCandidate {
+		prepared, prepareErr := prepareValidationCandidate(
+			t.Context(), candidateValidationArtifact(candidate), req.CreatedBy,
+			collatedDataPolicy{}, []PreviousBlock{previous},
+		)
+		if prepareErr != nil {
+			t.Fatal(prepareErr)
+		}
+
+		return prepared
+	}
+	unapplied := func(prepared *preparedValidationCandidate, when string) {
+		t.Helper()
+
+		if prepared.stateRoot != nil || prepared.stateApplied || prepared.candidate.State != nil {
+			t.Fatalf("%s: the candidate carries an applied state", when)
+		}
+	}
+
+	prepared := prepare(req.Previous)
+	oversized := *req.Masterchain.Config
+	oversized.maxBlockBytes = uint32(len(candidate.BlockBOC) - 1)
+	if err = prepared.bindConfig(t.Context(), &oversized); !errors.Is(err, ErrSizeLimit) {
+		t.Fatalf("oversized candidate = %v, want ErrSizeLimit", err)
+	}
+	unapplied(prepared, "refused for its size")
+
+	classic := withGlobalVersion(req, classicBlockVersion)
+	err = prepared.bindConfig(t.Context(), classic.Masterchain.Config)
+	if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "wrong serialize_mode_23 flag") {
+		t.Fatalf("compact candidate under a classic config = %v, want the flag rejection", err)
+	}
+	unapplied(prepared, "refused for its format")
+	if prepared.verified.stateUpdate != nil {
+		t.Fatal("a candidate refused for its format left a decided state update behind")
+	}
+
+	// A predecessor the update does not name: the apply fails. With another
+	// rejection present in the same bind, that one is reported.
+	foreign := req.Previous
+	foreign.State = cell.BeginCell().MustStoreUInt(0xbad, 16).EndCell()
+
+	both := prepare(foreign)
+	update := both.candidate.StateUpdate
+	both.candidate.StateUpdate = cell.BeginCell().MustStoreUInt(1, 8).EndCell()
+	err = both.bindConfig(t.Context(), req.Masterchain.Config)
+	if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "candidate state update differs from block") {
+		t.Fatalf("two rejections in one bind = %v, want the earlier one", err)
+	}
+	unapplied(both, "refused before the apply verdict")
+
+	// The repeated bind holds the capsule and applies serially.
+	both.candidate.StateUpdate = update
+	err = both.bindConfig(t.Context(), req.Masterchain.Config)
+	if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "apply state update") {
+		t.Fatalf("repeated bind over a foreign predecessor = %v, want the apply rejection", err)
+	}
+	unapplied(both, "rejected by the serial apply")
+
+	// The first bind reaches the same verdict through the overlapped apply.
+	first := prepare(foreign)
+	err = first.bindConfig(t.Context(), req.Masterchain.Config)
+	if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "apply state update") {
+		t.Fatalf("first bind over a foreign predecessor = %v, want the apply rejection", err)
+	}
+	unapplied(first, "rejected by the overlapped apply")
+
+	// And the candidate itself is accepted, with the successor it was built to.
+	if err = prepared.bindConfig(t.Context(), req.Masterchain.Config); err != nil {
+		t.Fatalf("bind the compact candidate to its config: %v", err)
+	}
+	if !prepared.stateApplied || prepared.stateRoot == nil {
+		t.Fatal("the accepted candidate carries no applied state")
+	}
+	if prepared.stateRoot.HashKeyAt(0) != candidate.State.HashKeyAt(0) {
+		t.Fatal("the overlapped apply produced another state")
+	}
+	if prepared.sourceRoot != req.Previous.State.HashKeyAt(0) {
+		t.Fatal("the overlapped apply recorded another source root")
+	}
 }

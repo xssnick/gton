@@ -80,9 +80,11 @@ type Store struct {
 	nonFinalCache      int
 	nonFinalPending    map[storage.BlockRootHash]liveNonfinalPending
 	nonFinalOrder      []storage.BlockRootHash
-	nonFinalOrderIndex map[storage.BlockRootHash]int
+	nonFinalOrderIndex map[storage.BlockRootHash]*int
 	nonFinalWaiting    map[storage.BlockRootHash]liveNonfinalWaiting
-	nonFinalCellIndex  map[cell.Hash][]liveNonfinalCellIndexEntry
+	nonFinalCellIndex  map[uint64]*liveNonfinalCellIndexEntry
+	nonFinalIndexLarge bool
+	nonFinalSingle     storage.StateCellRecords
 	nonFinalCellLoader cell.LazyCellLoader
 	// acceptedStates holds the blocks this node finalized itself and published
 	// before their commit, with acceptedOrder giving the release order. See
@@ -251,9 +253,8 @@ func New(store Backing, opts ...Options) *Store {
 		nonFinalEnabled:    cfg.NonFinalEnabled,
 		nonFinalCache:      cfg.NonFinalCache,
 		nonFinalPending:    map[storage.BlockRootHash]liveNonfinalPending{},
-		nonFinalOrderIndex: map[storage.BlockRootHash]int{},
+		nonFinalOrderIndex: map[storage.BlockRootHash]*int{},
 		nonFinalWaiting:    map[storage.BlockRootHash]liveNonfinalWaiting{},
-		nonFinalCellIndex:  map[cell.Hash][]liveNonfinalCellIndexEntry{},
 		nonFinalCellLoader: nonFinalCellLoader,
 		acceptedStates:     map[storage.BlockRootHash]ton.BlockIDExt{},
 		acceptedCacheSize:  acceptedStateCacheSize(cfg.AcceptedStateCache),

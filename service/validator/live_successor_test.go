@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/xssnick/gton/service/shard"
+	"github.com/xssnick/gton/service/validator/collator"
 	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/simplex"
 	"github.com/xssnick/tonutils-go/ton"
@@ -30,7 +31,7 @@ type liveSuccessorFixture struct {
 	// prepared is update as the verifier hands it back: the verdict decided
 	// once and the update-side walks recorded, which is what every production
 	// caller of announce and validatedCandidateState now carries.
-	prepared     *cell.PreparedMerkleUpdate
+	prepared     *collator.PreparedStateUpdate
 	successor    *cell.Cell
 	untouchedBit uint64
 }
@@ -81,7 +82,7 @@ func newLiveSuccessorFixture(tb testing.TB, marker uint64) liveSuccessorFixture 
 		tb.Fatalf("load the update source proof: %v", err)
 	}
 
-	prepared, err := cell.PrepareMerkleUpdatePlanned(update)
+	prepared, err := collator.PrepareStateUpdate(update, true)
 	if err != nil {
 		tb.Fatalf("prepare the fixture state update: %v", err)
 	}
@@ -238,7 +239,7 @@ func TestChainStateValidatedSuccessorRejectsAMisroutedTransition(t *testing.T) {
 	}{
 		{
 			name:      "no block root",
-			successor: CandidateSuccessor{StateUpdate: valid.StateUpdate, StateHash: valid.StateHash},
+			successor: CandidateSuccessor{StateUpdate: valid.StateUpdate, Prepared: valid.Prepared, StateHash: valid.StateHash},
 			want:      "no parsed block root",
 		},
 		{
@@ -251,6 +252,7 @@ func TestChainStateValidatedSuccessorRejectsAMisroutedTransition(t *testing.T) {
 			successor: CandidateSuccessor{
 				BlockRoot:   testTipBlock(0x2f),
 				StateUpdate: valid.StateUpdate,
+				Prepared:    valid.Prepared,
 				StateHash:   valid.StateHash,
 			},
 			want: "differs from the candidate id",
@@ -260,6 +262,7 @@ func TestChainStateValidatedSuccessorRejectsAMisroutedTransition(t *testing.T) {
 			successor: CandidateSuccessor{
 				BlockRoot:   valid.BlockRoot,
 				StateUpdate: valid.StateUpdate,
+				Prepared:    valid.Prepared,
 				StateHash:   fixture.parent.HashKeyAt(0),
 			},
 			want: "live successor differs from the validated state",
@@ -269,6 +272,7 @@ func TestChainStateValidatedSuccessorRejectsAMisroutedTransition(t *testing.T) {
 			successor: CandidateSuccessor{
 				BlockRoot:   valid.BlockRoot,
 				StateUpdate: newLiveSuccessorFixture(t, 0x21).update,
+				Prepared:    testPreparedStateUpdate(t, newLiveSuccessorFixture(t, 0x21).update),
 				StateHash:   valid.StateHash,
 			},
 			want: "apply validated candidate to the live parent",
@@ -362,6 +366,7 @@ func TestChainStateValidatedSuccessorFromEveryParentShape(t *testing.T) {
 		next, err := state.validatedCandidateState(artifact, CandidateSuccessor{
 			BlockRoot:   testTipBlockFor(artifact.Candidate.Block),
 			StateUpdate: update,
+			Prepared:    testPreparedStateUpdate(t, update),
 			StateHash:   successor.HashKeyAt(0),
 		}, nil)
 		if err != nil {
@@ -490,7 +495,9 @@ func TestChainStateAnnouncedSuccessorMatchesTheInlineApply(t *testing.T) {
 	}
 
 	// A dead context starts nothing, and the join still produces the same
-	// answer on its own.
+	// answer on its own: the fixture's update is a MERKLE_UPDATE, whose apply
+	// has no cancellation point. A compact update's late apply ends on the
+	// context instead; TestLiveParentApplyEndsWithTheValidationContext.
 	dead, cancel := context.WithCancel(context.Background())
 	cancel()
 	cancelled := state.pendingSuccessor(dead)
@@ -650,6 +657,7 @@ func TestStateResolverSpeculativeChildValidatesWithoutNodeStore(t *testing.T) {
 		_, err = resolved.State.validatedCandidateState(child, CandidateSuccessor{
 			BlockRoot:   testTipBlockFor(child.Candidate.Block),
 			StateUpdate: update,
+			Prepared:    testPreparedStateUpdate(t, update),
 			StateHash:   stateHash,
 		}, nil)
 		if err == nil {
@@ -671,6 +679,7 @@ func TestStateResolverSpeculativeChildValidatesWithoutNodeStore(t *testing.T) {
 			CandidateSuccessor{
 				BlockRoot:   testTipBlockFor(parentArtifact.Candidate.Block),
 				StateUpdate: fixture.update,
+				Prepared:    testPreparedStateUpdate(t, fixture.update),
 				StateHash:   fixture.successor.HashKeyAt(0),
 			},
 			nil,
@@ -689,6 +698,7 @@ func TestStateResolverSpeculativeChildValidatesWithoutNodeStore(t *testing.T) {
 		next, err := resolved.State.validatedCandidateState(child, CandidateSuccessor{
 			BlockRoot:   testTipBlockFor(child.Candidate.Block),
 			StateUpdate: update,
+			Prepared:    testPreparedStateUpdate(t, update),
 			StateHash:   stateHash,
 		}, nil)
 		if err != nil {
@@ -701,4 +711,17 @@ func TestStateResolverSpeculativeChildValidatesWithoutNodeStore(t *testing.T) {
 			t.Fatalf("a speculative lineage read the store %d times after start", *afterStart)
 		}
 	})
+}
+
+// testPreparedStateUpdate is update as candidate verification hands it to the
+// runtime: every successor that is applied here arrives prepared.
+func testPreparedStateUpdate(tb testing.TB, update *cell.Cell) *collator.PreparedStateUpdate {
+	tb.Helper()
+
+	prepared, err := collator.PrepareStateUpdate(update, false)
+	if err != nil {
+		tb.Fatalf("prepare the fixture state update: %v", err)
+	}
+
+	return prepared
 }

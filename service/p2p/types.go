@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -103,7 +104,11 @@ const (
 	maxBlockDownloadAnswerSize  = 32 << 20
 	maxKeyBlockLookupAnswerSize = 1 << 20
 	maxDecompressedBlockSize    = maxOverlayPayloadSize
-	maxRandomPeerReply          = 4
+	// maxFullBlockBytes is the reference FullNode::max_block_size(): a block
+	// whose file bytes are longer (strictly) is rejected by every network
+	// entry point of the reference node before its file hash is checked.
+	maxFullBlockBytes  = 4 << 20
+	maxRandomPeerReply = 4
 	// maxAdvertisedPeersPerQuery bounds how many nodes one peer-gossip exchange
 	// may teach us. An honest peer sends maxRandomPeerReply of them (C++ answers
 	// with OverlayOptions::nodes_to_send_ = 4), so the headroom is generous; the
@@ -111,11 +116,20 @@ const (
 	// directory write, and one query used to be allowed to carry 300.
 	maxAdvertisedPeersPerQuery = 16
 
+	// The proto versions are answered to tonNode.getCapabilities. They follow
+	// FullNode::PROTO_VERSION_MAJOR and PROTO_VERSION_MINOR of the reference
+	// node (validator/full-node.h).
 	masterchainProtoVersionMajor   = 3
-	masterchainProtoVersionMinor   = 4
+	masterchainProtoVersionMinor   = 5
 	shardchainProtoVersionMajor    = 3
-	shardchainProtoVersionMinor    = 4
+	shardchainProtoVersionMinor    = 5
 	ordinarySimpleBroadcastMaxSize = 768
+
+	// The minimum peer proto version is the lowest tonNode.capabilities answer
+	// with which a probed peer is still admitted to an overlay, as in the
+	// reference OverlayImpl::process_pending_peer (overlay/overlay-peers.cpp).
+	minPeerProtoVersionMajor = 3
+	minPeerProtoVersionMinor = 4
 
 	peerStopUnreliability = 5.0
 	peerFailUnreliability = 10.0
@@ -222,7 +236,9 @@ type Options struct {
 	// Certificates are keyed by the public overlay short ID. Values are boxed TL.
 	PublicRebroadcastCertificates map[PeerID][]byte
 	ValidatorOrCollator           bool
-	LocalExternalFanout           int
+	// A standalone collator must also have its own matching registry endpoint.
+	CollatorADNLID      PeerID
+	LocalExternalFanout int
 	// RelayEgressBitsPerSecond bounds the FEC parts this node forwards on the
 	// public overlays; zero takes the default, a negative value disables the
 	// bound. See relay_budget.go.
@@ -367,6 +383,9 @@ type CustomOverlayNodeConfig struct {
 	MsgSenderPriority int
 	BlockSender       bool
 	AcceptQueries     bool
+	// QUICEndpoint is the member's fixed address, or the zero value when the
+	// member is found through the registry or the DHT.
+	QUICEndpoint netip.AddrPort
 }
 
 type CustomOverlayShard struct {

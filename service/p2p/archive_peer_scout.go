@@ -623,12 +623,13 @@ func (p *archivePeerPool) scoutTransientArchivePeer(offer archivePeerOffer) {
 func (p *archivePeerPool) scoutConnectedTransientArchivePeer(peer *overlayPeer, probes []archivePeerProbe, forceProbe bool) bool {
 	if p.sub.spec.QueryCapabilities {
 		capabilities, err := peer.probeCapabilities(p.ctx, true)
-		if err != nil || !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, 3, 3) {
+		if err != nil || !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor) {
 			p.scout.rememberPeer(peer.id)
 			return false
 		}
 		peer.applyCapabilities(capabilities)
-		p.sub.recordDirectoryCompatibility(peer.id, true)
+		// Archive availability is independent of admission to public gossip.
+		p.sub.admitPublicPeer(peer.id, nil)
 	}
 	var randomPeers sync.WaitGroup
 	var randomReachable bool

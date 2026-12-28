@@ -62,8 +62,9 @@ func (c generationCells) Save(ctx context.Context, records []*storage.CellRecord
 	return c.store.saveCellsInGeneration(ctx, c.generation, records)
 }
 
-func (c generationCells) SaveEncoded(ctx context.Context, records []storage.EncodedCellRecord, sync bool) error {
-	return c.store.saveEncodedCellsInGeneration(ctx, c.generation, records, sync)
+func (c generationCells) SaveEncoded(ctx context.Context, records storage.StateCellRecords, sync bool) error {
+	_, err := c.store.saveCellRecordSet(ctx, records, sync, c.generation, true)
+	return err
 }
 
 func (c generationCells) Record(ctx context.Context, hash []byte) (*storage.CellRecord, error) {

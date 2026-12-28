@@ -455,7 +455,7 @@ func TestValidationAnnouncesNothingBeforeItCanSucceed(t *testing.T) {
 		},
 		BlockBOC:           candidate.BlockBOC,
 		CollatedData:       candidate.CollatedData,
-		AnnounceTransition: func(*cell.PreparedMerkleUpdate) { announced++ },
+		AnnounceTransition: func(*PreparedStateUpdate) { announced++ },
 	}
 	if _, err = acquisition.ValidateCandidate(t.Context(), request); !errors.Is(err, ErrAcquisitionNotReady) {
 		t.Fatalf("validation = %v, want ErrAcquisitionNotReady", err)
@@ -467,7 +467,7 @@ func TestValidationAnnouncesNothingBeforeItCanSucceed(t *testing.T) {
 	// And with the view resolved and the candidate accepted, the masterchain
 	// path still announces nothing: it hands its successor back instead.
 	resolvable, resolvableRequest, _ := advSessionValidation(t)
-	resolvableRequest.AnnounceTransition = func(*cell.PreparedMerkleUpdate) { announced++ }
+	resolvableRequest.AnnounceTransition = func(*PreparedStateUpdate) { announced++ }
 	result, err := resolvable.ValidateCandidate(t.Context(), resolvableRequest)
 	if err != nil {
 		t.Fatalf("validate a masterchain candidate: %v", err)
@@ -893,15 +893,15 @@ type probeApplyResult struct {
 // named function of this package on the stack. It is deliberately a package
 // function rather than a closure: a closure is reported as collator.<closure>
 // and would be indistinguishable from the collator's own.
-func probeLiveSuccessorApply(from *cell.Cell, update *cell.PreparedMerkleUpdate, done chan<- probeApplyResult) {
-	root, err := update.ApplyTo(from)
+func probeLiveSuccessorApply(from *cell.Cell, update *PreparedStateUpdate, done chan<- probeApplyResult) {
+	root, err := update.ApplyTo(context.Background(), from)
 	done <- probeApplyResult{root: root, err: err}
 }
 
 // probeJoinedSuccessorApply is the same apply performed where the validation
 // call ends, which is what happens when no hook is supplied.
-func probeJoinedSuccessorApply(from *cell.Cell, update *cell.PreparedMerkleUpdate) (*cell.Cell, error) {
-	return update.ApplyTo(from)
+func probeJoinedSuccessorApply(from *cell.Cell, update *PreparedStateUpdate) (*cell.Cell, error) {
+	return update.ApplyTo(context.Background(), from)
 }
 
 func advLazySiteLoads(l *advLazifier, function string) int {
@@ -954,7 +954,7 @@ func TestLiveSuccessorApplyLazyLoadBudget(t *testing.T) {
 		t,
 		lazyReq,
 		candidate,
-		func(*cell.PreparedMerkleUpdate) { announced++ },
+		func(*PreparedStateUpdate) { announced++ },
 		NewSemanticVerifier(tvm.NewTVM()),
 		nil,
 	)
@@ -1106,7 +1106,7 @@ func TestLiveSuccessorApplyLazyLoadBudgetOnProofBackedValidation(t *testing.T) {
 		t,
 		announcedReq,
 		candidate,
-		func(update *cell.PreparedMerkleUpdate) {
+		func(update *PreparedStateUpdate) {
 			announcements++
 			go probeLiveSuccessorApply(announcedReq.Previous.State, update, done)
 		},
@@ -1160,7 +1160,7 @@ func TestLiveSuccessorApplyLazyLoadBudgetOnProofBackedValidation(t *testing.T) {
 		t,
 		residentReq,
 		candidate,
-		func(update *cell.PreparedMerkleUpdate) {
+		func(update *PreparedStateUpdate) {
 			go probeLiveSuccessorApply(req.Previous.State, update, residentDone)
 		},
 		NewSemanticVerifier(tvm.NewTVM()),

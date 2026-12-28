@@ -117,7 +117,7 @@ func TestPrivateNetworkFastSyncLoopbackRegistryAndBlockServing(t *testing.T) {
 		t.Fatalf("FastSync receiver leaked onto primary identity: %v", err)
 	}
 	store := node.peerStorage.(*testPeerStore)
-	full := &storage.ServedBlockFull{ID: block, Block: serializeCompressedBlockRoot(testPeerBlockRoot(t, block.Workchain, block.SeqNo)), Proof: []byte{5, 6, 7}}
+	full := &storage.ServedBlockFull{ID: block, Block: mustBlockFileBOC(testPeerBlockRoot(t, block.Workchain, block.SeqNo)), Proof: []byte{5, 6, 7}}
 	if err = store.SaveBlockFull(full); err != nil {
 		t.Fatal(err)
 	}

@@ -70,7 +70,7 @@ func (s *Store) publishLiveBlockArtifacts(artifacts storage.LiveBlockArtifacts, 
 	prepared.accepted = accepted
 	published, ready := s.publishLiveBlockArtifactsPreparedLocked(prepared)
 	// Exact block/state waiters are driven by sync publications, including a
-	// non-current shard or a non-final candidate. They must not depend on the
+	// non-current shard or a non-final block. They must not depend on the
 	// publication also advancing CurrentState or the ready masterchain seqno.
 	s.signalBlockArtifactsLocked()
 	if published || ready {

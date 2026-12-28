@@ -86,6 +86,10 @@ type Store interface {
 
 	MasterchainSeqnoReady(seqno uint32) bool
 	WaitMasterchainSeqno(ctx context.Context, seqno uint32, timeout time.Duration) error
+	// NonfinalPendingShardBlocks lists the pending shard blocks that carry a
+	// final signature set. The second result is the list of unsigned
+	// candidates of the liteServer.nonfinal schema; no state is published
+	// from an unsigned candidate, so it is always empty.
 	NonfinalPendingShardBlocks(filter *storage.ShardKey) ([]ton.BlockIDExt, []ton.BlockIDExt)
 	LazyCellLoader() cell.LazyCellLoader
 

@@ -66,7 +66,12 @@ func advSite() string {
 	for {
 		f, more := frames.Next()
 		name := f.Function
-		if strings.Contains(name, "/service/validator/collator.") {
+		// PreparedStateUpdate.ApplyTo is the format dispatch in front of the
+		// library apply, not a reader of its own: the load belongs to whoever
+		// asked for the apply, as it did when that caller reached the library
+		// directly.
+		if strings.Contains(name, "/service/validator/collator.") &&
+			!strings.HasSuffix(name, "(*PreparedStateUpdate).ApplyTo") {
 			short := name[strings.LastIndex(name, ".")+1:]
 			if !strings.HasPrefix(short, "func") {
 				return "collator." + short

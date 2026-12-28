@@ -2,9 +2,10 @@ package p2p
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 	"math/rand/v2"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl/overlay"
@@ -241,7 +242,7 @@ func (p *overlayPeer) downloadSuccess(bytes int64, elapsed time.Duration, slowTh
 }
 
 func (p *overlayPeer) noteSuccessLocked(now time.Time) bool {
-	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, 3, 3)
+	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor)
 	if promoted {
 		p.pending = false
 	}
@@ -267,7 +268,7 @@ func (p *overlayPeer) noteReceive() bool {
 	p.statsMx.Lock()
 	defer p.statsMx.Unlock()
 
-	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, 3, 3)
+	promoted := p.pending && peerEligibleVersion(p.versionMajor, p.versionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor)
 	if promoted {
 		p.pending = false
 	}
@@ -330,129 +331,158 @@ func announcedNodeIsFresh(node *overlay.NodeV2, now time.Time) bool {
 	return !nodeTime.Before(now.Add(-overlayPeerTTL)) && !nodeTime.After(now.Add(overlayFutureSkew))
 }
 
-func (s *overlaySubscription) preferredPeers(requiredVersionMajor, requiredVersionMinor int32) []*overlayPeer {
+func (s *overlaySubscription) eligiblePeers(major, minor int32) []*overlayPeer {
 	known := s.knownPeersSnapshot()
-	candidates := make([]*overlayPeer, 0, len(known))
+	candidates := known[:0]
 	for _, peer := range known {
-		if !peerEligible(peer.statsSnapshot(), requiredVersionMajor, requiredVersionMinor) {
-			continue
+		if peer.eligibleVersion(major, minor) {
+			candidates = append(candidates, peer)
 		}
-		candidates = append(candidates, peer)
 	}
-	return s.orderPreferredPeers(candidates, requiredVersionMajor, requiredVersionMinor)
+	return candidates
 }
 
+// Keep the sort and repeated draws independent of the much larger peerStats.
 type rankedPeer struct {
-	peer  *overlayPeer
-	stats peerStats
+	peer                       *overlayPeer
+	versionMajor, versionMinor int32
+	roundtrip                  time.Duration
+	unreliability              float64
+	weight                     int
 }
 
-func (s *overlaySubscription) orderPreferredPeers(candidates []*overlayPeer, requiredVersionMajor, requiredVersionMinor int32) []*overlayPeer {
+func (p *overlayPeer) rankingSnapshot() rankedPeer {
+	p.statsMx.Lock()
+	defer p.statsMx.Unlock()
+
+	return rankedPeer{
+		peer:          p,
+		versionMajor:  p.versionMajor,
+		versionMinor:  p.versionMinor,
+		roundtrip:     p.roundtrip,
+		unreliability: p.unreliability,
+	}
+}
+
+func rankPeers(peers []*overlayPeer) []rankedPeer {
+	ranked := make([]rankedPeer, len(peers))
+	for i, p := range peers {
+		ranked[i] = p.rankingSnapshot()
+	}
+	return ranked
+}
+
+func (s *overlaySubscription) orderPreferredPeers(candidates []*overlayPeer, major, minor int32) []*overlayPeer {
 	if len(candidates) == 0 {
 		return nil
 	}
-
-	remaining := make([]rankedPeer, len(candidates))
-	for i, peer := range candidates {
-		remaining[i] = rankedPeer{peer: peer, stats: peer.statsSnapshot()}
+	if len(candidates) == 1 {
+		return []*overlayPeer{candidates[0]}
 	}
 
+	remaining := rankPeers(candidates)
 	selected := make([]*overlayPeer, 0, len(candidates))
-	for len(remaining) > 0 {
-		// The weighted draw is quadratic, and no consumer randomises deeper
-		// than a couple of dozen candidates (the largest peer limit in the
-		// tree is 24, and hedgedQueryCandidates already re-sorts the tail
-		// deterministically). Past the limit fall through to the same
-		// preference sort the ineligible-tail branch below uses.
-		idx := -1
-		if len(selected) < weightedPeerDrawLimit {
-			idx = s.choosePeerIndex(remaining, requiredVersionMajor, requiredVersionMinor)
-		}
-		if idx < 0 {
-			sortRankedPeersByPreference(remaining)
-			for _, ranked := range remaining {
-				selected = append(selected, ranked.peer)
-			}
-			break
-		}
-
-		selected = append(selected, remaining[idx].peer)
-		// Swap-remove: every scan below is order-independent, and the fallback
-		// sort tie-breaks on peer id (a total order), so compacting the slice
-		// would only pay an O(n) memmove per selected peer for nothing.
+	weights := s.peerWeights(remaining, major, minor)
+	for len(selected) < weightedPeerDrawLimit && weights.total > 0 {
+		// A single uniform ticket partitions the sum into intervals of length
+		// weight[i], so each neighbour is drawn with probability
+		// w_i / sum(w) for one random number per selection.
+		idx := peerIndexForTicket(remaining, rand.IntN(weights.total))
+		chosen := remaining[idx]
+		selected = append(selected, chosen.peer)
 		remaining[idx] = remaining[len(remaining)-1]
 		remaining = remaining[:len(remaining)-1]
+		if len(remaining) == 0 || len(selected) == weightedPeerDrawLimit {
+			break
+		}
+		if weights.remove(chosen) {
+			weights = s.peerWeights(remaining, major, minor)
+		}
+	}
+
+	sortRankedPeersByPreference(remaining)
+	for i := range remaining {
+		selected = append(selected, remaining[i].peer)
 	}
 	return selected
 }
 
-func (s *overlaySubscription) choosePeerIndex(peers []rankedPeer, requiredVersionMajor, requiredVersionMinor int32) int {
-	if len(peers) == 0 {
-		return -1
-	}
+// The two minima include all version-eligible peers, even those currently
+// over the failure threshold. Track ties so a draw only invalidates the
+// remaining weights when it removes the last holder of a minimum.
+type peerWeights struct {
+	minUnreliability        float64
+	minRTT                  time.Duration
+	bestCount, fastestCount int
+	total                   int
+}
 
-	// Everything below iterates by index: rankedPeer embeds peerStats (five
-	// time.Time fields), so ranging by value copies ~200 bytes per peer per
-	// scan, and this runs once per selected peer — quadratic in the roster,
-	// which is now 300 rather than 20.
-	minUnreliability := math.MaxFloat64
+func (w *peerWeights) remove(chosen rankedPeer) bool {
+	w.total -= chosen.weight
+	if chosen.unreliability == w.minUnreliability {
+		w.bestCount--
+	}
+	if w.minRTT > 0 && chosen.roundtrip == w.minRTT {
+		w.fastestCount--
+	}
+	return w.bestCount == 0 || w.minRTT > 0 && w.fastestCount == 0
+}
+
+func (s *overlaySubscription) peerWeights(peers []rankedPeer, major, minor int32) peerWeights {
+	w := peerWeights{minUnreliability: math.MaxFloat64}
 	for i := range peers {
-		stats := &peers[i].stats
-		if !peerEligibleVersion(stats.versionMajor, stats.versionMinor, requiredVersionMajor, requiredVersionMinor) {
+		p := &peers[i]
+		if !peerEligibleVersion(p.versionMajor, p.versionMinor, major, minor) {
 			continue
 		}
-		if stats.unreliability < minUnreliability {
-			minUnreliability = stats.unreliability
+		if p.unreliability < w.minUnreliability {
+			w.minUnreliability = p.unreliability
+		}
+		if p.roundtrip > 0 && (w.minRTT == 0 || p.roundtrip < w.minRTT) {
+			w.minRTT = p.roundtrip
 		}
 	}
-	if minUnreliability == math.MaxFloat64 {
-		return -1
+	if w.minUnreliability == math.MaxFloat64 {
+		return w
 	}
-	minRoundtrip := minRankedPeerRoundtrip(peers, requiredVersionMajor, requiredVersionMinor)
 
-	best := -1
-	var sum uint32
-	for idx := range peers {
-		stats := &peers[idx].stats
-		if !peerEligibleVersion(stats.versionMajor, stats.versionMinor, requiredVersionMajor, requiredVersionMinor) {
+	for i := range peers {
+		p := &peers[i]
+		p.weight = 0
+		if !peerEligibleVersion(p.versionMajor, p.versionMinor, major, minor) {
 			continue
 		}
-
-		unr := uint32(math.Max(0, stats.unreliability-minUnreliability))
-		if stats.versionMajor < s.spec.ProtoVersionMajor {
+		if p.unreliability == w.minUnreliability {
+			w.bestCount++
+		}
+		if p.roundtrip == w.minRTT {
+			w.fastestCount++
+		}
+		unr := uint32(math.Max(0, p.unreliability-w.minUnreliability))
+		if p.versionMajor < s.spec.ProtoVersionMajor {
 			unr += 4
-		} else if stats.versionMajor == s.spec.ProtoVersionMajor && stats.versionMinor < s.spec.ProtoVersionMinor {
+		} else if p.versionMajor == s.spec.ProtoVersionMajor && p.versionMinor < s.spec.ProtoVersionMinor {
 			unr += 2
 		}
-		unr += peerRoundtripPenalty(stats.roundtrip, minRoundtrip)
-
+		unr += peerRoundtripPenalty(p.roundtrip, w.minRTT)
 		if unr > uint32(peerFailUnreliability) {
 			continue
 		}
-
-		weight := uint32(1) << (uint32(peerFailUnreliability) - unr)
-		sum += weight
-		if sum == weight || rand.IntN(int(sum)) < int(weight) {
-			best = idx
-		}
+		p.weight = 1 << (uint32(peerFailUnreliability) - unr)
+		w.total += p.weight
 	}
-
-	return best
+	return w
 }
 
-func minRankedPeerRoundtrip(peers []rankedPeer, requiredVersionMajor, requiredVersionMinor int32) time.Duration {
-	var minRTT time.Duration
+// ticket is in [0, sum of weights).
+func peerIndexForTicket(peers []rankedPeer, ticket int) int {
 	for i := range peers {
-		stats := &peers[i].stats
-		if stats.roundtrip <= 0 ||
-			!peerEligibleVersion(stats.versionMajor, stats.versionMinor, requiredVersionMajor, requiredVersionMinor) {
-			continue
-		}
-		if minRTT == 0 || stats.roundtrip < minRTT {
-			minRTT = stats.roundtrip
+		ticket -= peers[i].weight
+		if ticket < 0 {
+			return i
 		}
 	}
-	return minRTT
+	panic("peer ticket outside weight sum")
 }
 
 func peerRoundtripPenalty(roundtrip, minRoundtrip time.Duration) uint32 {
@@ -472,8 +502,11 @@ func peerRoundtripPenalty(roundtrip, minRoundtrip time.Duration) uint32 {
 	return penalty
 }
 
-func peerEligible(stats peerStats, requiredVersionMajor, requiredVersionMinor int32) bool {
-	return peerEligibleVersion(stats.versionMajor, stats.versionMinor, requiredVersionMajor, requiredVersionMinor)
+func (p *overlayPeer) eligibleVersion(major, minor int32) bool {
+	p.statsMx.Lock()
+	defer p.statsMx.Unlock()
+
+	return peerEligibleVersion(p.versionMajor, p.versionMinor, major, minor)
 }
 
 func peerEligibleVersion(versionMajor, versionMinor, requiredVersionMajor, requiredVersionMinor int32) bool {
@@ -499,51 +532,37 @@ func sortPeersByPreference(peers []*overlayPeer) {
 	if len(peers) < 2 {
 		return
 	}
-
-	ranked := make([]rankedPeer, len(peers))
-	for i, peer := range peers {
-		ranked[i] = rankedPeer{peer: peer, stats: peer.statsSnapshot()}
-	}
+	ranked := rankPeers(peers)
 	sortRankedPeersByPreference(ranked)
-	for i, entry := range ranked {
-		peers[i] = entry.peer
+	for i := range ranked {
+		peers[i] = ranked[i].peer
 	}
 }
 
 func sortRankedPeersByPreference(peers []rankedPeer) {
-	sort.SliceStable(peers, func(i, j int) bool {
-		left := peers[i].stats
-		right := peers[j].stats
-		if left.unreliability != right.unreliability {
-			return left.unreliability < right.unreliability
+	// Both the neighbour set and the known-peer map have unique IDs. The
+	// final ID comparison gives a total order, so no stable merge is needed.
+	slices.SortFunc(peers, func(a, b rankedPeer) int {
+		if a.unreliability != b.unreliability {
+			return cmp.Compare(a.unreliability, b.unreliability)
 		}
-		if left.versionMajor != right.versionMajor {
-			return left.versionMajor > right.versionMajor
+		if a.versionMajor != b.versionMajor {
+			return cmp.Compare(b.versionMajor, a.versionMajor)
 		}
-		if left.versionMinor != right.versionMinor {
-			return left.versionMinor > right.versionMinor
+		if a.versionMinor != b.versionMinor {
+			return cmp.Compare(b.versionMinor, a.versionMinor)
 		}
-		if peerRoundtripLess(left, right) {
-			return true
+		if a.roundtrip != b.roundtrip {
+			if a.roundtrip == 0 {
+				return 1
+			}
+			if b.roundtrip == 0 {
+				return -1
+			}
+			return cmp.Compare(a.roundtrip, b.roundtrip)
 		}
-		if peerRoundtripLess(right, left) {
-			return false
-		}
-		return bytes.Compare(peers[i].peer.id[:], peers[j].peer.id[:]) < 0
+		return bytes.Compare(a.peer.id[:], b.peer.id[:])
 	})
-}
-
-func peerRoundtripLess(left, right peerStats) bool {
-	if left.roundtrip == right.roundtrip {
-		return false
-	}
-	if left.roundtrip == 0 {
-		return false
-	}
-	if right.roundtrip == 0 {
-		return true
-	}
-	return left.roundtrip < right.roundtrip
 }
 
 func nextDHTSeedCooldownDelay() time.Duration {
@@ -581,7 +600,8 @@ func (s *overlaySubscription) refreshTargets() []*overlayPeer {
 
 func (s *overlaySubscription) publicQueryCandidates(requiredVersionMajor, requiredVersionMinor int32) []*overlayPeer {
 	neighbours := s.preferredNeighbourPeers(requiredVersionMajor, requiredVersionMinor)
-	others := s.preferredPeers(requiredVersionMajor, requiredVersionMinor)
+	candidates := s.eligiblePeers(requiredVersionMajor, requiredVersionMinor)
+	others := s.orderPreferredPeers(candidates, requiredVersionMajor, requiredVersionMinor)
 	peers := mergePeerCandidates(neighbours, others)
 	if len(peers) > 0 {
 		return peers
@@ -615,19 +635,20 @@ func (s *overlaySubscription) hedgedQueryCandidates(requiredVersionMajor, requir
 	seen := make(map[PeerID]struct{}, limit)
 	res = appendUniquePeerCandidates(res, seen, neighbours[:neighbourSlots], limit)
 
-	preferred := s.preferredPeers(requiredVersionMajor, requiredVersionMinor)
+	// This tail is deterministically sorted, so no weighted draw is needed.
+	preferred := s.eligiblePeers(requiredVersionMajor, requiredVersionMinor)
 	sortPeersByPreference(preferred)
 	return appendUniquePeerCandidates(res, seen, preferred, limit)
 }
+
+// weightedPeerDrawLimit caps the random prefix. Any remaining candidates
+// follow in deterministic preference order.
+const weightedPeerDrawLimit = 32
 
 // broadcastTargetsTTL bounds how stale the cached broadcast fan-out peer set
 // may be: FEC relay peer sets are consulted for every received FEC part, so
 // the set is rebuilt at most once per TTL instead of per part. Membership
 // changes additionally invalidate the cache via notifyPeersChangedLocked.
-// weightedPeerDrawLimit bounds how many peers are drawn with the O(n) weighted
-// selection; the remainder is appended in deterministic preference order.
-const weightedPeerDrawLimit = 32
-
 const broadcastTargetsTTL = 200 * time.Millisecond
 
 var noBroadcastTargets broadcastTargetsSnapshot

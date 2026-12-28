@@ -76,7 +76,7 @@ type runnerHooks struct {
 	spw     uint32
 }
 
-func (h *runnerHooks) ValidateCandidate(_ *Candidate, done func(error)) {
+func (h *runnerHooks) ValidateCandidate(_ context.Context, _ *Candidate, done func(error)) {
 	go done(nil)
 }
 

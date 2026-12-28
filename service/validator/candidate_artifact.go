@@ -201,8 +201,10 @@ func (c *candidateCodec) encodeForBroadcast(
 	return wire, broadcast, nil
 }
 
-// decode takes ownership of wire for the duration of the call. Returned BOCs
-// are canonical mode-31/mode-2 serializations and are independently owned.
+// decode takes ownership of wire for the duration of the call. The returned
+// block BOC is the block's canonical file serialization (mode 23 or 31 by its
+// own BlockInfo flag), the collated data BOC is mode 2; both are independently
+// owned.
 func (c *candidateCodec) decode(wire []byte, expected *simplex.CandidateID) (*CandidateArtifact, error) {
 	return c.decodeVerified(wire, expected)
 }
@@ -529,7 +531,7 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 		payload = *pointer
 	}
 
-	var source, rootHash []byte
+	var rootHash []byte
 	var round int32
 	var roots []*cell.Cell
 	// The cell count the receiver gets for free. The combined payload holds the
@@ -544,7 +546,10 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 	var combinedRootBytes int64
 	switch compressed := payload.(type) {
 	case simplex.ValidatorSessionCompressedCandidate:
-		source, round, rootHash = compressed.Source, compressed.Round, compressed.RootHash
+		if err := checkCandidateSource(compressed.Source); err != nil {
+			return decodedCandidatePayload{}, err
+		}
+		round, rootHash = compressed.Round, compressed.RootHash
 		if compressed.DecompressedSize < 0 || uint64(compressed.DecompressedSize) > maxCombined {
 			return decodedCandidatePayload{}, errors.New("validator runtime: decompressed candidate is too large")
 		}
@@ -568,7 +573,10 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 			combinedRootBytes = candidateDecodedBOCBytes(decompressed)
 		}
 	case simplex.ValidatorSessionCompressedCandidateV2:
-		source, round, rootHash = compressed.Source, compressed.Round, compressed.RootHash
+		if err := checkCandidateSource(compressed.Source); err != nil {
+			return decodedCandidatePayload{}, err
+		}
+		round, rootHash = compressed.Round, compressed.RootHash
 		if uint64(len(compressed.Data)) > maxCombined {
 			return decodedCandidatePayload{}, errors.New("validator runtime: compressed candidate is too large")
 		}
@@ -592,7 +600,7 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 		return decodedCandidatePayload{}, fmt.Errorf("validator runtime: decode combined candidate boc: %w", err)
 	}
 
-	result, err := c.finishPayload(source, round, rootHash, roots, combinedCellsHint)
+	result, err := c.finishPayload(round, rootHash, roots, combinedCellsHint)
 	if err != nil {
 		return decodedCandidatePayload{}, err
 	}
@@ -634,15 +642,11 @@ func (c *candidateCodec) decodePayload(data []byte) (decodedCandidatePayload, er
 //     only by resolveType(), which the serializer never calls — it reads through
 //     GetType(), which computes without caching when the field is unset.
 func (c *candidateCodec) finishPayload(
-	source []byte,
 	round int32,
 	rootHash []byte,
 	roots []*cell.Cell,
 	combinedCellsHint int,
 ) (decodedCandidatePayload, error) {
-	if len(source) != 32 || !allZeroBytes(source) {
-		return decodedCandidatePayload{}, errors.New("validator runtime: candidate source must be zero")
-	}
 	if len(rootHash) != 32 {
 		return decodedCandidatePayload{}, errors.New("validator runtime: candidate root hash length is invalid")
 	}
@@ -721,15 +725,14 @@ func (c *candidateCodec) finishPayload(
 			blockRoot = preparedBlock.Root()
 		}
 	} else {
-		// This is the byte form emitted by reference std_boc_serialize(root, 31):
-		// its root marker is not set, so WithTopHash must remain disabled.
-		blockBOC, err = roots[0].ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-			WithCRC32C:     true,
-			WithIndex:      true,
-			WithCacheBits:  true,
-			WithIntHashes:  true,
-			CellsCountHint: combinedCellsHint,
-		})
+		// The byte form of reference block::serialize_block(root), which the
+		// consensus payload decoder recreates from the decoded root the same way
+		// (consensus/payload.cpp decompress_candidate_data): std_boc_serialize
+		// in mode 23 when BlockInfo.flags bit 1 is set and in mode 31 otherwise.
+		// The file hash below is taken of these bytes, so the mode is chosen by
+		// the block's own flag and by nothing else; a root that is not a
+		// well-formed block fails here as it fails there.
+		blockBOC, err = cell.ToBlockBOC(roots[0], combinedCellsHint)
 		if err != nil {
 			err = fmt.Errorf("validator runtime: serialize candidate block boc: %w", err)
 		}
@@ -888,14 +891,13 @@ func candidateIDFromTL(value any) (simplex.CandidateID, error) {
 	return id, nil
 }
 
-func allZeroBytes(data []byte) bool {
-	for _, value := range data {
-		if value != 0 {
-			return false
-		}
+// Both candidate envelopes reserve src. Reject it before allocating the
+// decompression buffer or decoding the candidate's cell graph.
+func checkCandidateSource(src []byte) error {
+	if len(src) != 32 || [32]byte(src) != [32]byte{} {
+		return errors.New("validator runtime: candidate source must be zero")
 	}
-
-	return true
+	return nil
 }
 
 func cellHashEquals(root *cell.Cell, expected []byte) bool {

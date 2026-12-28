@@ -307,6 +307,8 @@ type CustomOverlayNode struct {
 	MsgSenderPriority int    `json:"msg_sender_priority"`
 	BlockSender       bool   `json:"block_sender"`
 	AcceptQueries     bool   `json:"accept_queries"`
+	QUICIP            string `json:"quic_ip,omitempty"`
+	QUICPort          int    `json:"quic_port,omitempty"`
 }
 
 type CustomOverlayShard struct {

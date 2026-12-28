@@ -29,15 +29,8 @@ func (s l3Shape) combined() []*cell.Cell {
 func newL3Shape(t testing.TB, name string, blockRoot *cell.Cell, collatedRoots []*cell.Cell) l3Shape {
 	t.Helper()
 
-	blockBOC, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	blockRoot = testBlockRoot(0, blockRoot)
+	blockBOC := testBlockBOC(t, blockRoot)
 	collatedData, err := cell.ToBOCWithOptionsErr(collatedRoots, cell.BOCSerializeOptions{WithCRC32C: true})
 	if err != nil {
 		t.Fatal(err)

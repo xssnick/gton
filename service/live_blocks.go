@@ -36,10 +36,11 @@ func (s *SyncCoordinator) publishLiveBlockArtifacts(downloaded PreparedBlock, st
 	liveArtifacts := artifacts
 	if s.liveBlockCache != nil {
 		if err := s.liveBlockCache.PublishLiveBlockArtifacts(storage.LiveBlockCacheArtifacts{
-			Block:     artifacts.Block,
-			BlockData: artifacts.BlockData,
-			Meta:      artifacts.Meta,
-			Proofs:    artifacts.Proofs,
+			VerifiedRoot: downloaded.BlockRoot,
+			Block:        artifacts.Block,
+			BlockData:    artifacts.BlockData,
+			Meta:         artifacts.Meta,
+			Proofs:       artifacts.Proofs,
 		}); err != nil {
 			s.log.Debug().
 				Err(err).
@@ -68,6 +69,13 @@ func (s *SyncCoordinator) publishLiveBlockArtifacts(downloaded PreparedBlock, st
 // store consumes the already extracted state update: it verifies that the
 // update applies to the resident predecessor and retains only the destination
 // cells, instead of walking or serializing the complete resulting state.
+//
+// The local ingress is trusted and block acceptance submits a block only with
+// a verified certificate, so every block here has a kind. One accepted on its
+// notarization alone is an ancestor that a later final certificate finalized:
+// consensus reads its state back before the masterchain commit
+// (stateResolver.loadFinalizedChainState) and the state of the finally signed
+// block is built on it, so it is published as well, unlisted.
 func (s *SyncCoordinator) publishInternalNonfinalShardBlock(block VerifiedBlock, finalized bool) {
 	// Recovery can accept a shard block without retaining its full state. Its
 	// proof must still be readable by the next shard-top description, otherwise
@@ -97,7 +105,7 @@ func (s *SyncCoordinator) publishInternalNonfinalShardBlock(block VerifiedBlock,
 		return
 	}
 
-	kind := storage.LiveBlockNonfinalCandidate
+	kind := storage.LiveBlockNonfinalNotarized
 	if finalized {
 		kind = storage.LiveBlockNonfinalSigned
 	}

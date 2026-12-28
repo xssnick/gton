@@ -95,9 +95,10 @@ func (a *LocalAcquisition) AcquireShard(ctx context.Context, request BuildReques
 	if err != nil {
 		return ShardRequest{}, err
 	}
-	beforeSplit, err := deriveBeforeSplit(
-		selected.view.context,
-		header,
+	beforeSplit, err := applyBeforeSplitWindow(
+		&header,
+		selected.view.context.GenUtime,
+		time.Now(),
 		request.Session.Shard,
 		selected.registered,
 	)
@@ -207,9 +208,12 @@ func (a *LocalAcquisition) AcquireShard(ctx context.Context, request BuildReques
 	return result, nil
 }
 
-func deriveBeforeSplit(
-	master MasterchainContext,
-	header HeaderParams,
+// applyBeforeSplitWindow runs after clampLocalHeaderTime has applied the
+// version-dependent predecessor bound. The FSM start is always inclusive.
+func applyBeforeSplitWindow(
+	header *HeaderParams,
+	masterTime uint32,
+	wallTime time.Time,
 	target groups.ShardID,
 	registered []groups.ShardDescription,
 ) (bool, error) {
@@ -232,17 +236,27 @@ func deriveBeforeSplit(
 
 	start := uint64(description.FSM.UTime)
 	end := start + uint64(description.FSM.Interval)
-	// C++ consults wall time before init_utime and later serializes the
-	// consensus slot time. The slot time is the deterministic protocol input
-	// with the same accept-set; using it here keeps local and remote collation
-	// reproducible while retaining both C++ safety margins.
-	tmpNow := max(uint64(master.GenUtime), uint64(header.GenUtime))
-	return splitWindowAllowsBeforeSplit(tmpNow, uint64(header.GenUtime), start, end), nil
-}
+	if end > math.MaxUint32 {
+		return false, fmt.Errorf("%w: registered split interval exceeds the protocol range", ErrInvalidInput)
+	}
 
-func splitWindowAllowsBeforeSplit(tmpNow, blockNow, start, end uint64) bool {
-	return tmpNow >= start && tmpNow+beforeSplitTriggerMargin < end &&
-		blockNow+beforeSplitBlockMargin <= end
+	// The reference collator decides whether to split using the wall clock
+	// and the masterchain. A consensus slot can lead or lag both clocks.
+	now := uint64(max(int64(masterTime), wallTime.Unix()))
+	if now < start || now+beforeSplitTriggerMargin >= end {
+		return false, nil
+	}
+
+	upper := end - beforeSplitBlockMargin
+	if uint64(header.GenUtime) > upper {
+		return false, fmt.Errorf("%w: candidate time %d exceeds before-split limit %d", ErrInvalidInput, header.GenUtime, upper)
+	}
+	if header.GenUtime < description.FSM.UTime {
+		header.GenUtime = description.FSM.UTime
+		header.GenUtimeMS = start * 1000
+	}
+
+	return true, nil
 }
 
 func (a *LocalAcquisition) AcquireMaster(ctx context.Context, request BuildRequest) (MasterRequest, error) {
@@ -1143,9 +1157,14 @@ func applyCandidateStateUpdate(
 	if err != nil {
 		return nil, tlb.ShardStateUnsplit{}, none, err
 	}
-	stateRoot, err := cell.ApplyMerkleUpdate(oldRoot.WithoutTrace(), update)
+	// The block's own format decides the apply, never the global version: this
+	// replays a candidate that was already produced or stored, as the reference
+	// ChainState::apply does through AnyMerkleUpdate::apply. It does so without
+	// a cancellation token, and so does this: the replay belongs to a commit or
+	// a restore, not to the validation of one slot.
+	stateRoot, err := cell.ApplyAnyMerkleUpdate(context.Background(), oldRoot.WithoutTrace(), update)
 	if err != nil {
-		return nil, tlb.ShardStateUnsplit{}, none, fmt.Errorf("%w: apply state update: %v", ErrInvalidInput, err)
+		return nil, tlb.ShardStateUnsplit{}, none, candidateStateUpdateError("apply state update", err)
 	}
 	var state tlb.ShardStateUnsplit
 	if err = parseExact(&state, stateRoot); err != nil {
@@ -1156,8 +1175,9 @@ func applyCandidateStateUpdate(
 }
 
 func applyPreparedCandidateStateUpdate(
+	ctx context.Context,
 	previous []PreviousBlock,
-	update *cell.PreparedMerkleUpdate,
+	update *PreparedStateUpdate,
 ) (*cell.Cell, tlb.ShardStateUnsplit, cell.Hash, error) {
 	var none cell.Hash
 	if update == nil {
@@ -1167,9 +1187,9 @@ func applyPreparedCandidateStateUpdate(
 	if err != nil {
 		return nil, tlb.ShardStateUnsplit{}, none, err
 	}
-	stateRoot, err := update.ApplyTo(oldRoot.WithoutTrace())
+	stateRoot, err := update.ApplyTo(ctx, oldRoot.WithoutTrace())
 	if err != nil {
-		return nil, tlb.ShardStateUnsplit{}, none, fmt.Errorf("%w: apply state update: %v", ErrInvalidInput, err)
+		return nil, tlb.ShardStateUnsplit{}, none, candidateStateUpdateError("apply state update", err)
 	}
 	var state tlb.ShardStateUnsplit
 	if err = parseExact(&state, stateRoot); err != nil {

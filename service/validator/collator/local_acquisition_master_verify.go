@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 
@@ -64,6 +65,12 @@ func (a *LocalAcquisition) masterValidationTops(
 		}
 		description, parseErr := parseValidationTopBlockDescr(ctx, master, descriptor, block)
 		if parseErr != nil {
+			// The cancellation of this validation says nothing about the
+			// candidate and must not be reported as its rejection.
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(parseErr, ctxErr) {
+				return nil, nil, parseErr
+			}
+
 			return nil, nil, fmt.Errorf(
 				"%w: validate TopBlockDescr for %d:%016x:%d: %v",
 				ErrInvalidInput,

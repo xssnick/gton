@@ -3,10 +3,12 @@ package packfile
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 
 	"github.com/xssnick/tonutils-go/ton"
 )
@@ -46,15 +48,21 @@ type Appender struct {
 }
 
 func EntryName(kind string, id ton.BlockIDExt) string {
-	return fmt.Sprintf(
-		"%s_(%d,%016x,%d):%x:%x",
-		kind,
-		id.Workchain,
-		uint64(id.Shard),
-		id.SeqNo,
-		id.RootHash,
-		id.FileHash,
-	)
+	var buf [192]byte
+	var shard [8]byte
+	binary.BigEndian.PutUint64(shard[:], uint64(id.Shard))
+	dst := append(buf[:0], kind...)
+	dst = append(dst, '_', '(')
+	dst = strconv.AppendInt(dst, int64(id.Workchain), 10)
+	dst = append(dst, ',')
+	dst = hex.AppendEncode(dst, shard[:])
+	dst = append(dst, ',')
+	dst = strconv.AppendUint(dst, uint64(id.SeqNo), 10)
+	dst = append(dst, ')', ':')
+	dst = hex.AppendEncode(dst, id.RootHash)
+	dst = append(dst, ':')
+	dst = hex.AppendEncode(dst, id.FileHash)
+	return string(dst)
 }
 
 func Read(ctx context.Context, r io.Reader, handle func(Entry) error) error {
@@ -236,18 +244,24 @@ func (a *Appender) Append(name string, data []byte) (Pointer, error) {
 	entryOffset := a.offset
 	dataOffset := entryOffset + EntryHeaderSize + int64(len(name))
 
-	var header [EntryHeaderSize]byte
-	binary.LittleEndian.PutUint32(header[:4], uint32(EntryMagic)|uint32(len(name))<<16)
-	binary.LittleEndian.PutUint32(header[4:], uint32(len(data)))
-
-	if _, err := a.file.WriteAt(header[:], entryOffset); err != nil {
+	// Keep write-through and rollback semantics. Coalesce the header
+	// and name, and include small proof payloads when they fit. Large
+	// BOCs still go straight to the file without copying their body.
+	var buf [1024]byte
+	binary.LittleEndian.PutUint32(buf[:4], uint32(EntryMagic)|uint32(len(name))<<16)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(data)))
+	frame := append(buf[:EntryHeaderSize], name...)
+	inline := len(data) <= cap(frame)-len(frame)
+	if inline {
+		frame = append(frame, data...)
+	}
+	if _, err := a.file.WriteAt(frame, entryOffset); err != nil {
 		return Pointer{}, rollbackAppend(a.file, entryOffset, err)
 	}
-	if _, err := a.file.WriteAt([]byte(name), entryOffset+EntryHeaderSize); err != nil {
-		return Pointer{}, rollbackAppend(a.file, entryOffset, err)
-	}
-	if _, err := a.file.WriteAt(data, dataOffset); err != nil {
-		return Pointer{}, rollbackAppend(a.file, entryOffset, err)
+	if !inline {
+		if _, err := a.file.WriteAt(data, dataOffset); err != nil {
+			return Pointer{}, rollbackAppend(a.file, entryOffset, err)
+		}
 	}
 
 	a.offset = dataOffset + int64(len(data))

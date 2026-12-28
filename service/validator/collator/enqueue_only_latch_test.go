@@ -17,7 +17,7 @@ func TestEnqueueOnlyIsStickyAcrossNewMessagePasses(t *testing.T) {
 		ltDelta:      limitThresholds{1, 1 << 30, 1 << 31, 1 << 32},
 		collatedData: limitThresholds{1, 1 << 30, 1 << 31, 1 << 32},
 	}
-	c := &collation{limits: newBlockLimitStatus(roomy, 0, nil, 0, 0)}
+	c := &collation{limits: newBlockLimitStatus(roomy, 0, nil, 0, 0, false)}
 	if err := c.processNewMessages(false); err != nil {
 		t.Fatal(err)
 	}

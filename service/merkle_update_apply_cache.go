@@ -13,17 +13,10 @@ import (
 )
 
 type stateCellEncodedCache struct {
-	mu      sync.RWMutex
-	records []storage.EncodedCellRecord
-	// decoded memoizes the lazy cell decoded from records[i].Data. Slots are
-	// read and written under mu (either mode): the slice only grows under the
-	// write lock, and concurrent readers race benignly on Store because the
-	// decoded content is identical for identical record data. A slot is reset
-	// whenever setRecordLocked replaces the record data.
-	decoded []atomic.Pointer[cell.Cell]
-	index   stateCellCacheIndex
-	bytes   uint64
-	// layers are staged blocks not yet folded into the base map above, newest
+	mu    sync.RWMutex
+	index stateCellCacheIndex
+	bytes uint64
+	// layers are staged blocks not yet folded into the base index, newest
 	// last. Staging is an O(1) append reusing the records' own hash index, so
 	// appliers never hold the write lock for a per-record walk; loads search
 	// layers newest-first, which resolves a re-staged hash to its newest
@@ -46,7 +39,7 @@ const (
 	// stateCellWindowMaxStagedLayers is the applier-side valve: past this many
 	// unfolded layers a load miss (one index probe per layer) starts to rival a
 	// base-store read, and an unfolded layer also pins its block's prepared
-	// index map, which folding releases. The commit stage folds to zero on
+	// record index, which folding releases. The commit stage folds to zero on
 	// every master commit, so at the live head appliers never trip this; it
 	// engages on pipelines without a per-block commit fold, such as archive
 	// catch-up.
@@ -132,14 +125,7 @@ func (l *stateCellRecordLayer) dataAt(idx int) []byte {
 }
 
 func newStateCellEncodedCache(capacity int) *stateCellEncodedCache {
-	if capacity < 1 {
-		capacity = 1
-	}
-	return &stateCellEncodedCache{
-		records: make([]storage.EncodedCellRecord, 0, capacity),
-		decoded: make([]atomic.Pointer[cell.Cell], 0, capacity),
-		index:   newStateCellCacheIndex(capacity),
-	}
+	return &stateCellEncodedCache{index: stateCellCacheIndex{hint: max(capacity, 1)}}
 }
 
 // stateCellWindowCache overlays recently applied state cells on top of a base
@@ -217,7 +203,7 @@ func (c *stateCellEncodedCache) stageLayer(layer *stateCellRecordLayer, prewrite
 	return request
 }
 
-// foldLayers folds the oldest staged layers into the base map until either
+// foldLayers folds the oldest staged layers into the base index until either
 // remove of them are fully folded or budget records were processed. It reports
 // how many layers it fully folded and whether the budget ran out with folding
 // still owed, so the caller can resume. The budget keeps a single exclusive
@@ -237,16 +223,7 @@ func (c *stateCellEncodedCache) foldLayers(remove, budget int) (int, bool) {
 		next := min(len(flat), c.layerFolded+budget)
 		for i := c.layerFolded; i < next; i++ {
 			c.layerBytes -= uint64(len(flat[i].Data))
-			c.setRecordLocked(flat[i].Hash, flat[i].Data)
-
-			// The layer's decoded cell came from exactly the bytes just folded, so
-			// it moves into the base slot instead of being dropped with the layer
-			// and decoded again on the next read. A cell the base already holds
-			// for the same bytes stays; a replaced record had its slot reset above.
-			if decoded := layer.decoded[i].Load(); decoded != nil {
-				idx, _ := c.index.indexOf(c.records, flat[i].Hash)
-				c.decoded[idx].CompareAndSwap(nil, decoded)
-			}
+			c.foldRecordLocked(flat[i], layer.decoded[i].Load())
 		}
 		budget -= next - c.layerFolded
 		c.layerFolded = next
@@ -269,24 +246,38 @@ func (c *stateCellEncodedCache) stagedLayers() int {
 	return len(c.layers)
 }
 
-func (c *stateCellEncodedCache) setRecordLocked(hash cell.Hash, encoded []byte) bool {
-	if len(encoded) == 0 {
+// Keep an existing memo for identical bytes. On replacement only a cell
+// decoded from the new layer can be reused. No readers hold a slot across mu.
+func (c *stateCellEncodedCache) foldRecordLocked(record storage.EncodedCellRecord, decoded *cell.Cell) bool {
+	if len(record.Data) == 0 {
 		return false
 	}
-	if idx, err := c.index.indexOf(c.records, hash); err == nil {
-		if bytes.Equal(c.records[idx].Data, encoded) {
+	if c.index.pages == nil {
+		c.index.reserve(c.layers)
+	}
+
+	bucket := stateCellBucket(&record.Hash)
+	idx, slot := c.index.lookup(record.Hash, bucket)
+	if idx < 0 {
+		idx = c.index.append(record, bucket, slot)
+		if decoded != nil {
+			c.index.memo(idx).Store(decoded)
+		}
+	} else {
+		prev := c.index.record(idx)
+		if bytes.Equal(prev.Data, record.Data) {
+			if decoded != nil && c.index.memo(idx).Load() == nil {
+				c.index.memo(idx).Store(decoded)
+			}
 			return false
 		}
-		c.bytes -= uint64(len(c.records[idx].Data))
-		c.records[idx].Data = encoded
-		c.bytes += uint64(len(encoded))
-		c.decoded[idx].Store(nil)
-		return true
+
+		c.bytes -= uint64(len(prev.Data))
+		prev.Data = record.Data
+		c.index.memo(idx).Store(decoded)
 	}
-	c.index.insert(hash, len(c.records))
-	c.records = append(c.records, storage.EncodedCellRecord{Hash: hash, Data: encoded})
-	c.decoded = append(c.decoded, atomic.Pointer[cell.Cell]{})
-	c.bytes += uint64(len(encoded))
+
+	c.bytes += uint64(len(record.Data))
 	return true
 }
 
@@ -329,7 +320,7 @@ func (c *stateCellEncodedCache) loadWith(hash cell.Hash, loader cell.LazyCellLoa
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	// Newest layer first, then the folded base map. The decode is written out
+	// Newest layer first, then the folded base index. The decode is written out
 	// here instead of behind a layer method on purpose: a hash handed to a
 	// callee that retains it (the decoded record keeps hash[:]) is heap-copied
 	// on entry to that callee, so probing N layers through one would allocate N
@@ -358,16 +349,16 @@ func (c *stateCellEncodedCache) loadWith(hash cell.Hash, loader cell.LazyCellLoa
 		return loaded, nil
 	}
 
-	idx, err := c.index.indexOf(c.records, hash)
-	if err != nil || len(c.records[idx].Data) == 0 {
+	idx, _ := c.index.lookup(hash, stateCellBucket(&hash))
+	if idx < 0 {
 		return nil, storage.ErrNotFound
 	}
-	slot := &c.decoded[idx]
+	slot := c.index.memo(idx)
 	if cached := slot.Load(); cached != nil {
 		return cached, nil
 	}
 
-	loaded, err := cachedLazyCell(hash, c.records[idx].Data, loader)
+	loaded, err := cachedLazyCell(hash, c.index.record(idx).Data, loader)
 	if err != nil {
 		return nil, fmt.Errorf("create cached lazy cell %x: %w", hash, err)
 	}
@@ -402,13 +393,12 @@ func (c *stateCellEncodedCache) appendRecordChunks(chunks [][]storage.EncodedCel
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	// Base first, then layers oldest to newest: batch writers consume chunks
-	// in order, so on a duplicated hash the newest staged encoding lands last
-	// and wins, matching the load path. A partially folded layer re-emits its
-	// folded prefix; the duplicate write is a same-key overwrite.
-	if len(c.records) > 0 {
-		chunks = append(chunks, c.records)
-	}
+	// Base first, then layers oldest to newest. Block writes overwrite, so on
+	// a duplicated hash the newest staged encoding lands last and wins, matching
+	// the load path. Generation writes deduplicate and keep the first one, which
+	// is safe because one hash always encodes the same data. A partially folded
+	// layer re-emits its folded prefix as such duplicates.
+	chunks = c.index.appendChunks(chunks)
 	for _, layer := range c.layers {
 		if len(layer.flat) > 0 {
 			chunks = append(chunks, layer.flat)
@@ -421,7 +411,7 @@ func (c *stateCellEncodedCache) len() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	total := len(c.records)
+	total := c.index.count
 	for _, layer := range c.layers {
 		total += len(layer.flat)
 	}
@@ -440,7 +430,7 @@ func (c *stateCellEncodedCache) prewriteTarget() (uint64, bool) {
 	// Staged layers hold records too: reporting an empty cache while a layer is
 	// unfolded would drop this cache's prewrite token from the checkpoint's
 	// wait target and let metadata commit ahead of its cells.
-	if len(c.records) == 0 && len(c.layers) == 0 {
+	if c.index.count == 0 && len(c.layers) == 0 {
 		return 0, true
 	}
 	if c.prewritePending > 0 || c.prewriteToken == 0 {
@@ -454,7 +444,12 @@ func (w *stateCellWindowCache) applyBlockStateUpdate(previous []*storage.BlockSt
 }
 
 func (w *stateCellWindowCache) applyPreparedMerkleUpdate(previous []*storage.BlockState, update *cell.Cell, prepared storage.StateCellRecords) (stateUpdateApplyResult, error) {
-	updateTo, err := storage.MerkleUpdateTarget(update)
+	// Like the reference build_next_state this never walks the previous state:
+	// the header binds the update to its parent by hash and depth, and the new
+	// state is the update's own right side. Both update formats go the same
+	// way; whether the update is internally sound is the business of whoever
+	// vouched for the block, not of this path.
+	header, err := cell.UnpackMerkleUpdateHeader(update)
 	if err != nil {
 		return stateUpdateApplyResult{}, err
 	}
@@ -465,7 +460,12 @@ func (w *stateCellWindowCache) applyPreparedMerkleUpdate(previous []*storage.Blo
 		return stateUpdateApplyResult{}, err
 	}
 
-	if err = cell.MayApplyMerkleUpdate(currentRoot, update); err != nil {
+	if err = header.CheckOldRoot(currentRoot); err != nil {
+		return stateUpdateApplyResult{}, err
+	}
+
+	updateTo, err := cell.MerkleUpdateNewRoot(update)
+	if err != nil {
 		return stateUpdateApplyResult{}, err
 	}
 
@@ -520,7 +520,7 @@ func (w *stateCellWindowCache) addPreparedRecords(records storage.StateCellRecor
 		return err
 	}
 	// Commit-side staging: fold every staged layer while on the commit
-	// goroutine, so the apply hot path never pays for the base-map inserts.
+	// goroutine, so the apply hot path never pays for the base-index inserts.
 	// Folding before the backpressure wait keeps the window compact even when
 	// the wait parks this goroutine.
 	w.compactStagedLayers(0)
@@ -567,7 +567,7 @@ func (w *stateCellWindowCache) stageLayer(layer *stateCellRecordLayer) (func() e
 	return wait, nil
 }
 
-// compactStagedLayers folds staged layers of the active cache into its base map
+// compactStagedLayers folds staged layers of the active cache into its base index
 // until at most target remain, in bounded slices so concurrent loaders and
 // stagers get the lock between slices. The layer count is sampled once, so an
 // applier staging new layers meanwhile cannot keep this goroutine folding.
@@ -666,13 +666,8 @@ func (w *stateCellWindowCache) loaderSources() stateCellWindowLoaderSources {
 }
 
 func (w *stateCellWindowCache) beginCheckpoint() *stateCellCheckpointCache {
-	// Fold before freezing: a frozen cache is immutable, so any layer left
-	// unfolded here stays unfolded for the checkpoint's whole lifetime, and its
-	// readers then have to flatten base plus layers into a fresh copy of every
-	// record. Pipelines that never fold on a commit goroutine (cell generation
-	// rotation, archive import) would otherwise pay that copy at every
-	// checkpoint. Checkpoint boundaries are not the apply hot path, and the
-	// work is bounded by the staged-layer valve.
+	// Fold before freezing so staged indexes can be released and checkpoint
+	// writers can consume the immutable pages directly.
 	w.compactStagedLayers(0)
 
 	w.mu.Lock()
@@ -750,24 +745,6 @@ func cachedLazyCell(hash cell.Hash, encoded []byte, loader cell.LazyCellLoader) 
 	return storage.DecodeLazyCellRecordTrusted(hash[:], encoded, loader)
 }
 
-func (c *stateCellCheckpointCache) records() []storage.EncodedCellRecord {
-	if len(c.caches) == 1 {
-		// beginCheckpoint detaches this cache from the active writer, so its
-		// record slice and staged layers stay immutable until complete removes
-		// it from pending. The zero-copy path needs everything in one slice,
-		// which holds only when no staged layer is left unfolded.
-		cache := c.caches[0]
-		cache.mu.RLock()
-		records := cache.records
-		layered := len(cache.layers) > 0
-		cache.mu.RUnlock()
-		if !layered {
-			return records
-		}
-	}
-	return c.cells().AppendTo(nil)
-}
-
 func (c *stateCellCheckpointCache) cells() storage.StateCellRecords {
 	if len(c.caches) == 0 {
 		return storage.StateCellRecords{}
@@ -775,13 +752,15 @@ func (c *stateCellCheckpointCache) cells() storage.StateCellRecords {
 
 	total := 0
 	for _, cache := range c.caches {
-		total += cache.len()
+		cache.mu.RLock()
+		total += len(cache.index.pages) + len(cache.layers)
+		cache.mu.RUnlock()
 	}
 	if total == 0 {
 		return storage.StateCellRecords{}
 	}
 
-	chunks := make([][]storage.EncodedCellRecord, 0, len(c.caches))
+	chunks := make([][]storage.EncodedCellRecord, 0, total)
 	var bytes uint64
 	for _, cache := range c.caches {
 		var chunkBytes uint64

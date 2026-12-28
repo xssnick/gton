@@ -298,9 +298,8 @@ func (s *overlaySubscription) pingPeer(ctx context.Context, peer *overlayPeer) {
 		return
 	}
 
-	compatible := peerEligibleVersion(res.VersionMajor, res.VersionMinor, 3, 3)
-	s.recordDirectoryCompatibility(peer.id, compatible)
-	if !compatible {
+	compatible := peerEligibleVersion(res.VersionMajor, res.VersionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor)
+	if !compatible || !s.admitPublicPeer(peer.id, peer) {
 		s.removePeerIfCurrent(peer)
 		return
 	}

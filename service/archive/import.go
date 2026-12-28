@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xssnick/gton/service/archive/packfile"
@@ -25,8 +25,6 @@ const (
 	proofEntryKind = packfile.KindProof
 	proofLinkKind  = packfile.KindProofLink
 )
-
-var entryNameRE = regexp.MustCompile(`^(block|proof|prooflink)_\((-?\d+),([0-9a-fA-F]{16}),(\d+)\):([0-9a-fA-F]{64}):([0-9a-fA-F]{64})$`)
 
 type entryRef struct {
 	kind string
@@ -230,20 +228,22 @@ func prepareImportedBlock(id ton.BlockIDExt, data []byte) (PreparedBlock, error)
 	if block.StateUpdate == nil {
 		return PreparedBlock{}, fmt.Errorf("block state update is missing")
 	}
-	if err = cell.ValidateMerkleUpdate(block.StateUpdate); err != nil {
+	// The update format is the block's own, never derived from a version or a
+	// height. A MERKLE_UPDATE proves by itself which previous-state cells the
+	// new state reuses, so it is checked here, before anything is staged. A
+	// compact update has no parent-independent check beyond its header (the
+	// reference import does the same: may_apply and no validation); what makes
+	// its cells safe to persist is that the importer applies a block only once
+	// it is bound to the already-verified chain by its proof.
+	header, err := storage.ValidateStateUpdateWithoutParent(block.StateUpdate)
+	if err != nil {
 		return PreparedBlock{}, fmt.Errorf("validate block state update: %w", err)
 	}
 	meta, err := storage.BuildBlockMetaFromParsedBlock(id, block)
 	if err != nil {
 		return PreparedBlock{}, err
 	}
-
-	updateTo, err := block.StateUpdate.PeekRef(1)
-	if err != nil {
-		return PreparedBlock{}, fmt.Errorf("load block state update target: %w", err)
-	}
-	stateRoot := updateTo.Virtualize(0)
-	stateRootHash := stateRoot.HashKeyAt(0)
+	stateRootHash := header.NewHash
 
 	started := time.Now()
 	cells, err := storage.PrepareStateUpdateCells(block.StateUpdate)
@@ -311,41 +311,56 @@ func buildBlockLinks(blocks []ton.BlockIDExt) []storage.ServedBlockLink {
 	return links
 }
 
+func archiveDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseEntryName(name string) (entryRef, error) {
-	matches := entryNameRE.FindStringSubmatch(name)
-	if matches == nil {
+	kind, rest, ok := strings.Cut(name, "_(")
+	if !ok || kind != blockEntryKind && kind != proofEntryKind && kind != proofLinkKind {
 		return entryRef{}, storage.ErrNotFound
 	}
 
-	workchain, err := strconv.ParseInt(matches[2], 10, 32)
+	// A malformed name belongs to unrelated archive data and is not found.
+	// Only a well-formed name with an out-of-range number is a hard error,
+	// so check the whole shape before parsing the numbers.
+	wc, rest, _ := strings.Cut(rest, ",")
+	shardText, rest, _ := strings.Cut(rest, ",")
+	seq, pair, _ := strings.Cut(rest, "):")
+	if len(shardText) != 16 || len(pair) != 129 || pair[64] != ':' ||
+		!archiveDecimal(strings.TrimPrefix(wc, "-")) || !archiveDecimal(seq) {
+		return entryRef{}, storage.ErrNotFound
+	}
+	shard, err := strconv.ParseUint(shardText, 16, 64)
+	if err != nil {
+		return entryRef{}, storage.ErrNotFound
+	}
+	var hashes [64]byte
+	if _, err = hex.Decode(hashes[:32], []byte(pair[:64])); err != nil {
+		return entryRef{}, storage.ErrNotFound
+	}
+	if _, err = hex.Decode(hashes[32:], []byte(pair[65:])); err != nil {
+		return entryRef{}, storage.ErrNotFound
+	}
+
+	workchain, err := strconv.ParseInt(wc, 10, 32)
 	if err != nil {
 		return entryRef{}, fmt.Errorf("parse archive workchain from %q: %w", name, err)
 	}
-	shard, err := strconv.ParseUint(matches[3], 16, 64)
-	if err != nil {
-		return entryRef{}, fmt.Errorf("parse archive shard from %q: %w", name, err)
-	}
-	seqno, err := strconv.ParseUint(matches[4], 10, 32)
+	seqno, err := strconv.ParseUint(seq, 10, 32)
 	if err != nil {
 		return entryRef{}, fmt.Errorf("parse archive seqno from %q: %w", name, err)
 	}
-	rootHash, err := hex.DecodeString(matches[5])
-	if err != nil {
-		return entryRef{}, fmt.Errorf("parse archive root hash from %q: %w", name, err)
-	}
-	fileHash, err := hex.DecodeString(matches[6])
-	if err != nil {
-		return entryRef{}, fmt.Errorf("parse archive file hash from %q: %w", name, err)
-	}
-
-	return entryRef{
-		kind: matches[1],
-		id: ton.BlockIDExt{
-			Workchain: int32(workchain),
-			Shard:     int64(shard),
-			SeqNo:     uint32(seqno),
-			RootHash:  rootHash,
-			FileHash:  fileHash,
-		},
-	}, nil
+	return entryRef{kind: kind, id: ton.BlockIDExt{
+		Workchain: int32(workchain), Shard: int64(shard), SeqNo: uint32(seqno),
+		RootHash: hashes[:32:32], FileHash: hashes[32:],
+	}}, nil
 }

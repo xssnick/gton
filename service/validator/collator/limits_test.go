@@ -135,7 +135,7 @@ func TestProofSizeEstimateParticipatesInAdmission(t *testing.T) {
 		gas:          loose,
 		ltDelta:      loose,
 		collatedData: limitThresholds{1, 2, 3, 4},
-	}, 1, cell.NewReadSet(nil), 0, 0)
+	}, 1, cell.NewReadSet(nil), 0, 0, false)
 	c := collation{config: &Config{}, limits: status, fullCollated: true, collatedProofEstimate: estimator}
 	c.updateCollatedEstimate()
 	if status.collatedData != estimator.size() {
@@ -335,23 +335,23 @@ func TestProofSeenHashSetMatchesTheMapItReplaced(t *testing.T) {
 	}
 }
 
-// The fingerprint is four bytes of the hash and it only selects the slot; the
-// full 32-byte compare is what decides identity. Nothing in the random-hash
-// test above can reach that distinction — at 4000 sha256 keys a fingerprint
-// collision has a ~0.2% chance of ever occurring — so a set that compared the
-// fingerprint alone would pass it. These two hashes agree on exactly the four
-// bytes the fingerprint reads and differ immediately after, which is the shape
-// the comment on proofSeenHashSet calls consensus-critical: charging the second
-// cell as already-seen would change how many bytes the block is charged and
-// therefore which messages it admits.
+// The fingerprint is four bytes and it only selects the slot; the full 32-byte
+// compare is what decides identity. Nothing in the random-hash test above can
+// reach that distinction — at 4000 sha256 keys a fingerprint collision has a
+// ~0.2% chance of ever occurring — so a set that compared the fingerprint alone
+// would pass it. These two hashes agree on the whole word the fingerprint is
+// mixed from, so they share it under any process seed, and differ immediately
+// after, which is the shape the comment on proofSeenHashSet calls
+// consensus-critical: charging the second cell as already-seen would change how
+// many bytes the block is charged and therefore which messages it admits.
 func TestProofSeenHashSetComparesEveryByte(t *testing.T) {
 	var first, second cell.Hash
-	for i := range 4 {
+	for i := range 8 {
 		first[i], second[i] = byte(0xA0+i), byte(0xA0+i)
 	}
-	first[4], second[4] = 0x01, 0x02
+	first[8], second[8] = 0x01, 0x02
 
-	if proofCellFingerprint(first) != proofCellFingerprint(second) {
+	if cell.TableFingerprint(first) != cell.TableFingerprint(second) {
 		t.Fatal("fixture is wrong: the two hashes must share a fingerprint")
 	}
 

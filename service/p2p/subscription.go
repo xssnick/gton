@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"crypto/ed25519"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,11 @@ type overlaySubscription struct {
 	// localSendDropLog is log sampled to one entry per localSendDropLogPeriod,
 	// for own broadcasts that missed a recipient (noteLocalSendFailure).
 	localSendDropLog zerolog.Logger
+	// twoStepRefusalLog is log sampled to one entry per
+	// twoStepRefusalLogPeriod, for two-step broadcasts of a private overlay
+	// that the receiver itself refused before delivery, as opposed to the owner
+	// of the overlay (Node.handleQUICMessage).
+	twoStepRefusalLog zerolog.Logger
 
 	mx                  sync.Mutex
 	cancel              context.CancelFunc
@@ -45,6 +51,7 @@ type overlaySubscription struct {
 	liveNextPeers       map[PeerID]*liveNextPeerState
 	peerNotify          chan struct{}
 	directory           map[PeerID]*directoryEntry
+	admittedPerIPv4     map[netip.Addr]uint8
 	peerCacheMu         sync.Mutex
 	peerCachePrev       map[PeerID]*peerCacheEntry
 	peerCacheSeedOnce   sync.Once
@@ -239,6 +246,8 @@ func (s *overlaySubscription) closeInner() {
 		peers = append(peers, peer)
 	}
 	s.peers = map[PeerID]*overlayPeer{}
+	s.directory = nil
+	s.admittedPerIPv4 = nil
 	s.neighbours = nil
 	s.notifyPeersChangedLocked()
 	twoStepQueue := s.twoStepQueue

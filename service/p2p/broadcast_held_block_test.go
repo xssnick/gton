@@ -71,7 +71,7 @@ func holdBlockInLiveCache(t *testing.T, node *Node, block ton.BlockIDExt) {
 
 	if err := node.liveBlockCache.PublishLiveBlockArtifacts(tnstore.LiveBlockCacheArtifacts{
 		Block:     block,
-		BlockData: serializeCompressedBlockRoot(testPeerBlockRoot(t, block.Workchain, block.SeqNo)),
+		BlockData: mustBlockFileBOC(testPeerBlockRoot(t, block.Workchain, block.SeqNo)),
 	}); err != nil {
 		t.Fatalf("publish live block: %v", err)
 	}

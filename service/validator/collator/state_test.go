@@ -918,7 +918,7 @@ func idleLimitStatus() *blockLimitStatus {
 		gas:          thresholds,
 		ltDelta:      thresholds,
 		collatedData: thresholds,
-	}, 1, cell.NewReadSet(nil), 0, 0)
+	}, 1, cell.NewReadSet(nil), 0, 0, false)
 }
 
 func TestExistingQueueSizeRejectsNonZeroSizeForEmptyQueue(t *testing.T) {

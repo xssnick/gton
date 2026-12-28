@@ -302,15 +302,16 @@ func stateUpdateFromHash(block ton.BlockIDExt, update *cell.Cell) (cell.Hash, er
 	if update == nil {
 		return cell.Hash{}, fmt.Errorf("block proof %s has no state update", tnstore.FormatBlockRef(block))
 	}
-	if update.GetType() != cell.MerkleUpdateCellType {
-		return cell.Hash{}, fmt.Errorf("block proof %s has non-merkle state update", tnstore.FormatBlockRef(block))
-	}
 
-	oldState, err := update.PeekRef(0)
+	// The update sits in a raw proof body, hence the level-0 view. The old
+	// state hash is a header field in both update formats; a compact header is
+	// accepted only when the proof also reveals its right MERKLE_PROOF child,
+	// as in the reference CheckProof::init_parse.
+	header, err := cell.UnpackMerkleUpdateHeader(update.Virtualize(0))
 	if err != nil {
-		return cell.Hash{}, fmt.Errorf("read old state hash from %s: %w", tnstore.FormatBlockRef(block), err)
+		return cell.Hash{}, fmt.Errorf("read state update header from %s: %w", tnstore.FormatBlockRef(block), err)
 	}
-	return oldState.HashKeyAt(0), nil
+	return header.OldHash, nil
 }
 
 func (s *SyncCoordinator) masterchainValidatorsForConsensus(current *tnstore.BlockState, blockID ton.BlockIDExt, key masterchainValidatorCacheKey) (*blockproof.PreparedValidatorSet, error) {

@@ -197,12 +197,16 @@ func BenchmarkPebbleSaveStateBOCViewParallel(b *testing.B) {
 	}
 	store := openBenchmarkStore(b, Options{})
 	block := benchmarkBlockID(2)
+	generation, err := store.activeCellGenerationID()
+	if err != nil {
+		b.Fatalf("select active generation: %v", err)
+	}
 	workers := stateBOCImportWorkerCount(view.Cells())
 
 	b.ReportAllocs()
 
 	for b.Loop() {
-		if err := store.saveStateBOCView(context.Background(), 0, block, view); err != nil {
+		if err := store.saveStateBOCView(context.Background(), generation, block, view); err != nil {
 			b.Fatalf("save boc view state cells: %v", err)
 		}
 	}

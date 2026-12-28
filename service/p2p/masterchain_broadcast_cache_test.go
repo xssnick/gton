@@ -244,7 +244,7 @@ func testMasterchainBroadcastDownloadedBlock(t *testing.T, prev ton.BlockIDExt, 
 	if err != nil {
 		t.Fatalf("build masterchain block root: %v", err)
 	}
-	blockBOC := serializeCompressedBlockRoot(root)
+	blockBOC := mustBlockFileBOC(root)
 	rootHash := root.HashKey()
 
 	block := testBlockID(-1, topShard, seqno)

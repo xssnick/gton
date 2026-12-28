@@ -69,7 +69,9 @@ func (d persistentStateSnapshotDownloader) downloadQUICStateFile(ctx context.Con
 	// A validator roster may rotate during a transfer. A configured
 	// acceptor must still satisfy its overlay's query cooldown.
 	if d.sub.fastSync != nil {
-		if !d.sub.fastSync.ready() {
+		// The protected overlay keeps its alive-validator quorum only while a
+		// public overlay can serve the snapshot instead, as selectValidator does.
+		if d.sub.protectedQueriesRequireMinPeers() && !d.sub.fastSync.ready() {
 			known = nil
 		} else {
 			known = slices.DeleteFunc(known, func(peer *overlayPeer) bool { return !d.sub.fastSync.validatorAlive(peer.id) })

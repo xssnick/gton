@@ -138,7 +138,10 @@ Common values:
 - `kind`: `block`, `empty`.
 - `origin`: `local`, `remote`; local means the candidate leader is this
   session's validator identity.
-- validation `result`: `success`, `rejected`, `canceled`, `deadline`, `error`.
+- validation `result`: `success`, `rejected`, `canceled`, `deadline`, `error`,
+  `superseded`; superseded means the network finalized past the slot while this
+  node was still validating it. It is not a failure, and the
+  validator-engine-compatible validation counters ignore it.
 - validation-task `result`: `success`, `rejected`, `not_ready`, `canceled`, `deadline`,
   `error`.
 - session-spec `role`: `validator`, `observer`.

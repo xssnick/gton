@@ -299,6 +299,7 @@ type referenceStateCellRecordRefs struct {
 
 func referenceReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, error) {
 	var builder stateCellRecordBuilder
+	seen := make(map[cell.Hash]struct{})
 	stack := []*cell.Cell{root.Virtualize(0)}
 	for len(stack) > 0 {
 		current := stack[len(stack)-1]
@@ -316,7 +317,7 @@ func referenceReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, erro
 		}
 
 		hash := current.HashKey()
-		if _, ok := builder.index[hash]; ok {
+		if _, ok := seen[hash]; ok {
 			continue
 		}
 
@@ -353,9 +354,10 @@ func referenceReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, erro
 		if err != nil {
 			return StateCellRecords{}, fmt.Errorf("build reachable state update cell record %x: %w", hash, err)
 		}
+		seen[hash] = struct{}{}
 		builder.add(record)
 
-		for i := range refs.count {
+		for i := refs.count - 1; i >= 0; i-- {
 			stack = append(stack, refs.items[i].cell)
 		}
 	}

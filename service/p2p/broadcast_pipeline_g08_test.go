@@ -153,7 +153,7 @@ func testRawBlockCandidate(t *testing.T, seqno uint32) (tonnodeapi.NewBlockCandi
 	t.Helper()
 
 	blockCell := testPeerBlockRoot(t, 0, seqno)
-	blockBOC := serializeCompressedBlockRoot(blockCell)
+	blockBOC := mustBlockFileBOC(blockCell)
 	blockHash := blockCell.HashKey()
 	block := ton.BlockIDExt{
 		Workchain: 0,

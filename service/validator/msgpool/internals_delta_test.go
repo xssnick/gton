@@ -134,10 +134,14 @@ func regularNext(bits uint8) tlb.IntermediateAddress {
 // deltaBlockRoot wraps an OutMsgDescr cell into a minimal block root.
 func deltaBlockRoot(t testing.TB, outDescr *cell.Cell) *cell.Cell {
 	t.Helper()
+	return blockWithDescriptors(cell.BeginCell().EndCell(), outDescr)
+}
+
+func blockWithDescriptors(inDescr, outDescr *cell.Cell) *cell.Cell {
 	stub := cell.BeginCell().EndCell()
 	extra := cell.BeginCell().
 		MustStoreUInt(blockExtraMagic, 32).
-		MustStoreRef(stub). // in_msg_descr
+		MustStoreRef(inDescr).
 		MustStoreRef(outDescr).
 		MustStoreRef(stub). // account_blocks
 		MustStoreSlice(make([]byte, 64), 512).

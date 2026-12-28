@@ -306,15 +306,6 @@ func ParseVerifiedBlockCell(id ton.BlockIDExt, root *cell.Cell) (*tlb.Block, err
 	return &block, nil
 }
 
-func BlockTransactionCountFromBlockData(id ton.BlockIDExt, data []byte) (uint32, error) {
-	root, err := cell.FromBOC(data)
-	if err != nil {
-		return 0, fmt.Errorf("parse block boc: %w", err)
-	}
-
-	return BlockTransactionCountFromBlockCell(id, root)
-}
-
 func BlockTransactionCountFromBlockCell(id ton.BlockIDExt, root *cell.Cell) (uint32, error) {
 	block, err := ParseVerifiedBlockCell(id, root)
 	if err != nil {
@@ -353,28 +344,29 @@ func countBlockTransactions(root *cell.Cell) (uint32, error) {
 	// Walk leaf values without materializing account keys and count each
 	// inline transaction dict in place: this runs on every imported block.
 	var total uint64
-	err = shardAccounts.Accounts.ForEachValueExtra(func(value, _ *cell.Slice) (bool, error) {
+	err = shardAccounts.Accounts.ForEachValueBorrowed(func(value cell.Slice) error {
 		// acc_trans#5 account_addr:bits256 transactions:(HashmapAug 64 ^Transaction CurrencyCollection)
 		magic, err := value.LoadUInt(4)
 		if err != nil {
-			return false, fmt.Errorf("load account block magic: %w", err)
+			return fmt.Errorf("load account block magic: %w", err)
 		}
 		if magic != 0x5 {
-			return false, fmt.Errorf("invalid account block magic %x", magic)
+			return fmt.Errorf("invalid account block magic %x", magic)
 		}
 		if err = value.SkipBits(256); err != nil {
-			return false, fmt.Errorf("load account block address: %w", err)
+			return fmt.Errorf("load account block address: %w", err)
 		}
 
 		txCount, err := value.CountInlineDictLeaves(64)
 		if err != nil {
-			return false, fmt.Errorf("load account transactions: %w", err)
+			return fmt.Errorf("load account transactions: %w", err)
 		}
+
 		total += uint64(txCount)
 		if total > uint64(^uint32(0)) {
-			return false, fmt.Errorf("transaction count overflows uint32")
+			return fmt.Errorf("transaction count overflows uint32")
 		}
-		return true, nil
+		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("load shard account dictionary: %w", err)
@@ -414,16 +406,16 @@ func BuildBlockMetaFromParsedBlock(id ton.BlockIDExt, block *tlb.Block) (*BlockM
 		meta.Mark(BlockMetaIsKeyBlock)
 	}
 	if block.StateUpdate != nil {
-		stateUpdate, err := block.StateUpdate.BeginParse()
+		// The new state hash is a header field in both update formats; the
+		// second reference names the state only in a MERKLE_UPDATE (in a
+		// compact update it is a MERKLE_PROOF cell with a hash of its own). A
+		// block parsed out of a proof carries the update as a raw proof-body
+		// cell, hence the level-0 view; for a full block it is the cell itself.
+		header, err := cell.UnpackMerkleUpdateHeader(block.StateUpdate.Virtualize(0))
 		if err != nil {
-			return nil, fmt.Errorf("load block state update: %w", err)
+			return nil, fmt.Errorf("read block state update header: %w", err)
 		}
-		nextState, err := stateUpdate.PeekRefCellAt(1)
-		if err != nil {
-			return nil, fmt.Errorf("load block state update target: %w", err)
-		}
-		nextStateHash := nextState.HashKeyAt(0)
-		meta.StateRootHash = nextStateHash[:]
+		meta.StateRootHash = header.NewHash[:]
 	}
 	if block.BlockInfo.NotMaster {
 		if block.BlockInfo.MasterRef == nil {

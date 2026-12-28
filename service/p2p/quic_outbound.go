@@ -388,6 +388,15 @@ func resolveQUICRoute(
 	publicKey ed25519.PublicKey,
 	route *peerroute.Route,
 ) (string, error) {
+	// A configured member is never looked up in the DHT, not even while the
+	// public network is available: the operator fixed its address.
+	if node.usesCustomQUICEndpoint(id) {
+		addr := node.customQUICEndpoints[id].String()
+		if addr != route.QUICAddress() || route.QUICAddressStale() {
+			route.RefreshQUICAddress(addr)
+		}
+		return addr, nil
+	}
 	if registry := node.chainNode().protectedRegistry.Load(); registry != nil {
 		if entry, ok := registry.Addresses[id]; ok {
 			if !bytes.Equal(entry.PublicKey, publicKey) {
@@ -446,7 +455,9 @@ func resolveQUICRoute(
 
 // quicPeerPath is the single owner of outbound QUIC dialing for a peer. id is
 // the peer's precomputed 32-byte ADNL short id (every roster and handshake
-// identity is derived that way), so dials skip re-hashing the public key.
+// identity is derived that way) and is what a dial authenticates. publicKey
+// guards the address lookup; it is absent only while connectConfiguredNode
+// learns it, for a member whose address needs no lookup.
 type quicPeerPath struct {
 	node      *Node
 	id        PeerID
@@ -459,6 +470,9 @@ type quicPeerPath struct {
 // endpoint or an authoritative registry address to take effect immediately.
 func (p quicPeerPath) cachedDiscoveryError(now time.Time) error {
 	if p.route.QUICAddress() != "" && !p.route.QUICAddressStale() {
+		return nil
+	}
+	if p.node.usesCustomQUICEndpoint(p.id) {
 		return nil
 	}
 	resolver := &p.node.peerAddresses
@@ -641,10 +655,9 @@ func (p quicPeerPath) awaitQUICDialTurn(ctx context.Context) (quicDialTurn, erro
 // only through dialForMessage's background attempt, under quicRelayDialTimeout
 // on the node context.
 func (p quicPeerPath) dialClaimed(ctx context.Context) (*adnlquic.Peer, error) {
-	peer, err := p.node.quicGateway.DialDefaultResolvedID(
+	peer, err := p.node.quicGateway.DialDefaultResolvedPeerID(
 		ctx,
 		p.id[:],
-		p.publicKey,
 		func(ctx context.Context) (string, error) {
 			return resolveQUICRoute(
 				ctx,

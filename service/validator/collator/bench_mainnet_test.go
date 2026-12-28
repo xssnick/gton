@@ -323,7 +323,7 @@ func buildBenchMainnetWorkload(tb testing.TB, variant benchMainnetVariant) *benc
 
 		return &benchMainnetWorkload{req: req, mcState: mcState, mcBlock: mcBlock}
 	}
-	base := emptyCandidateRequest(tb)
+	base := benchAtGlobalVersion(tb, emptyCandidateRequest(tb))
 	if variant.mint {
 		now, floorLT := benchMainnetTimeBase(tb)
 		base = benchRebaseTime(tb, base, now, floorLT)
@@ -427,7 +427,7 @@ func buildBenchMainnetFixtureRequest(tb testing.TB, repeat int) (ShardRequest, *
 	tb.Helper()
 
 	now, floorLT := benchMainnetTimeBase(tb)
-	base := benchRebaseTime(tb, emptyCandidateRequest(tb), now, floorLT)
+	base := benchRebaseTime(tb, benchAtGlobalVersion(tb, emptyCandidateRequest(tb)), now, floorLT)
 	mcBlock := benchMasterchainBlock(tb, base)
 	mcHash := mcBlock.HashKey()
 	base.Masterchain.ID.RootHash = mcHash[:]
@@ -723,6 +723,58 @@ func benchMainnetExportRepeat() int {
 		}
 	}
 	return benchMainnetHeavyRepeat
+}
+
+// benchGlobalVersionEnv moves the mainnet workloads and the exported fixtures to
+// another global version: GTON_BENCH_GLOBAL_VERSION=19 collates them with a
+// compact state update into a block written without per-cell hashes. Unset, the
+// workloads run at the version of the configuration they were captured with.
+//
+// The version is written into configuration parameter 8 itself rather than set
+// on the prepared Config, because the exported fixture has to carry it: the
+// reference collator reads it from the masterchain state the export writes.
+const benchGlobalVersionEnv = "GTON_BENCH_GLOBAL_VERSION"
+
+func benchGlobalVersion(tb testing.TB) uint32 {
+	tb.Helper()
+
+	raw := os.Getenv(benchGlobalVersionEnv)
+	if raw == "" {
+		return 0
+	}
+	version, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || version == 0 {
+		tb.Fatalf("%s=%q is not a global version", benchGlobalVersionEnv, raw)
+	}
+
+	return uint32(version)
+}
+
+// benchAtGlobalVersion re-prepares the request's configuration with the global
+// version benchGlobalVersionEnv asks for, capabilities unchanged. It has to run
+// before anything is derived from the configuration root.
+func benchAtGlobalVersion(tb testing.TB, req ShardRequest) ShardRequest {
+	tb.Helper()
+
+	version := benchGlobalVersion(tb)
+	if version == 0 {
+		return req
+	}
+	req.Masterchain.Config = testConfigAtGlobalVersion(tb, req.Masterchain.Config, version)
+
+	return req
+}
+
+func testConfigAtGlobalVersion(tb testing.TB, config *Config, version uint32) *Config {
+	tb.Helper()
+
+	parameter, err := tlb.ToCell(&tlb.GlobalVersion{Version: version, Capabilities: config.capabilities})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	root := masterBuildConfigWithParam(tb, config.execution.Root(), int64(tlb.ConfigParamGlobalVersion), parameter)
+
+	return testPrepareConfig(tb, root)
 }
 
 func BenchmarkCollateMainnetHeavy(b *testing.B) {

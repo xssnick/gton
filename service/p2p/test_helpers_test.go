@@ -261,7 +261,7 @@ func (s *overlaySubscription) aliveNeighbourPeers(requiredVersionMajor, required
 		if !s.isAliveKnownOverlayPeer(peer, now) {
 			continue
 		}
-		if !peerEligible(peer.statsSnapshot(), requiredVersionMajor, requiredVersionMinor) {
+		if !peer.eligibleVersion(requiredVersionMajor, requiredVersionMinor) {
 			continue
 		}
 		alive = append(alive, peer)

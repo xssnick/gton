@@ -187,12 +187,9 @@ func (s *StateLifecycle) startCellGenerationCandidateCheckpoint(ctx context.Cont
 	current := storage.CloneCurrentState(candidate.current)
 	done := make(chan error, 1)
 	s.runAsync(func() {
-		records := checkpoint.records()
-		if len(records) > 0 {
-			if err := candidate.generationCells.SaveEncoded(ctx, records, true); err != nil {
-				done <- fmt.Errorf("flush cell generation candidate checkpoint at %s: %w", storage.FormatBlockRef(current.Masterchain.Block), err)
-				return
-			}
+		if err := candidate.generationCells.SaveEncoded(ctx, checkpoint.cells(), true); err != nil {
+			done <- fmt.Errorf("flush cell generation candidate checkpoint at %s: %w", storage.FormatBlockRef(current.Masterchain.Block), err)
+			return
 		}
 		if err := store.SaveCellGenerationMigrationProgress(ctx, generation, current); err != nil {
 			done <- fmt.Errorf("save cell generation migration progress at %s: %w", storage.FormatBlockRef(current.Masterchain.Block), err)
@@ -311,11 +308,8 @@ func (s *StateLifecycle) flushCellGenerationCandidate(ctx context.Context, candi
 		return nil
 	}
 
-	records := checkpoint.records()
-	if len(records) > 0 {
-		if err := candidate.generationCells.SaveEncoded(ctx, records, true); err != nil {
-			return err
-		}
+	if err := candidate.generationCells.SaveEncoded(ctx, checkpoint.cells(), true); err != nil {
+		return err
 	}
 	checkpoint.complete()
 	return nil

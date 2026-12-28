@@ -5,10 +5,13 @@ import (
 	"container/heap"
 	"context"
 	"sync"
+	"sync/atomic"
+	"weak"
 
 	"github.com/xssnick/gton/service/shard"
 
 	"github.com/xssnick/tonutils-go/ton"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 const (
@@ -17,7 +20,7 @@ const (
 )
 
 // LiveBlockCache keeps recently published block artifacts in memory. Reads are
-// lock-free: entries are immutable once stored, publishers replace them
+// lock-free: publications are immutable once stored, publishers replace them
 // wholesale under publishMu, and eviction runs in publish order (blocks age out
 // naturally, so FIFO matches the access pattern without touching on reads).
 // The eviction heaps contain only removable entries: pinned checkpoint blocks
@@ -85,6 +88,28 @@ func (h *liveBlockCacheEvictionHeap) Pop() any {
 }
 
 type LiveBlockCacheBlock struct {
+	liveBlockPublication
+	activity atomic.Pointer[liveBlockActivityMemo]
+}
+
+// Most archive entries are evicted before anybody asks for status. Keep
+// their publication small. Only verified roots and queries need this memo.
+type liveBlockActivityMemo struct {
+	root  weak.Pointer[cell.Cell]
+	once  sync.Once
+	value LiveBlockActivity
+}
+
+func (b *LiveBlockCacheBlock) rootHint() weak.Pointer[cell.Cell] {
+	if m := b.activity.Load(); m != nil {
+		return m.root
+	}
+	return weak.Pointer[cell.Cell]{}
+}
+
+// Only the immutable publication is copied by writers. Each replacement
+// gets a fresh calculation, including metadata-only and proof-only changes.
+type liveBlockPublication struct {
 	id              ton.BlockIDExt
 	data            []byte
 	meta            *BlockMeta
@@ -99,6 +124,9 @@ type liveBlockCacheNext struct {
 }
 
 type LiveBlockCacheArtifacts struct {
+	// VerifiedRoot is the optional, already checked root of BlockData.
+	// Status may reuse it while another owner keeps it alive.
+	VerifiedRoot    *cell.Cell
 	Block           ton.BlockIDExt
 	BlockData       []byte
 	Meta            *BlockMeta
@@ -135,33 +163,54 @@ func (c *LiveBlockCache) PublishLiveBlockArtifacts(artifacts LiveBlockCacheArtif
 	}
 	incomingProofs := liveBlockCacheProofs(artifacts.Proofs)
 
+	root := artifacts.VerifiedRoot
+	var hint weak.Pointer[cell.Cell]
+	if len(artifacts.BlockData) > 0 && root != nil && !root.IsLazy() && !root.IsVirtualized() && root.Trace() == nil {
+		hint = weak.Make(root)
+	}
+
 	c.publishMu.Lock()
 	defer c.publishMu.Unlock()
 
-	block := &LiveBlockCacheBlock{id: artifacts.Block, transient: artifacts.Transient}
+	block := &LiveBlockCacheBlock{liveBlockPublication: liveBlockPublication{
+		id:        artifacts.Block,
+		transient: artifacts.Transient,
+	}}
 	entry := c.entries[key]
 	if entry != nil {
 		loaded, _ := c.blocks.Load(key)
-		*block = *loaded.(*LiveBlockCacheBlock)
+		old := loaded.(*LiveBlockCacheBlock)
+		block.liveBlockPublication = old.liveBlockPublication
+		if len(artifacts.BlockData) == 0 {
+			hint = old.rootHint()
+		}
 		block.transient = block.transient && artifacts.Transient
 	}
 	block.artifactFlushed = block.artifactFlushed || artifacts.ArtifactFlushed
 	if len(artifacts.BlockData) > 0 {
 		block.data = artifacts.BlockData
 	}
+
+	if hint != (weak.Pointer[cell.Cell]{}) {
+		block.activity.Store(&liveBlockActivityMemo{root: hint})
+	}
+
 	if incomingMeta != nil {
-		block.meta = MergeBlockMeta(block.meta, incomingMeta)
-		block.meta.ID = artifacts.Block
+		// The incoming copy already belongs to this publication.
+		if block.meta == nil {
+			block.meta = incomingMeta
+		} else {
+			block.meta = MergeBlockMeta(block.meta, incomingMeta)
+			block.meta.ID = artifacts.Block
+		}
 	}
 	if len(incomingProofs) > 0 {
-		proofs := make(map[ServedProofKind][]byte, len(block.proofs)+len(incomingProofs))
 		for kind, data := range block.proofs {
-			proofs[kind] = data
+			if _, replaced := incomingProofs[kind]; !replaced {
+				incomingProofs[kind] = data
+			}
 		}
-		for kind, data := range incomingProofs {
-			proofs[kind] = data
-		}
-		block.proofs = proofs
+		block.proofs = incomingProofs
 	}
 
 	c.blocks.Store(key, block)
@@ -276,6 +325,74 @@ func (c *LiveBlockCache) BlockMeta(_ context.Context, block ton.BlockIDExt) (*Bl
 	}
 
 	return meta, nil
+}
+
+// LiveBlockActivity is the best-effort data needed for node status.
+// A zero count is meaningful only if HasTransactions is set.
+type LiveBlockActivity struct {
+	GenUTime        uint32
+	Transactions    uint32
+	HasTransactions bool
+}
+
+// BlockActivity computes time and count from one immutable publication.
+// Readers of the same block share the result, never a parsed BOC or an error
+// referring to it. No publication lock is held during decoding.
+func (c *LiveBlockCache) BlockActivity(id ton.BlockIDExt) (LiveBlockActivity, error) {
+	entry, err := c.cachedBlock(id)
+	if err != nil || len(entry.data) == 0 {
+		return LiveBlockActivity{}, ErrNotFound
+	}
+
+	memo := entry.activity.Load()
+	if memo == nil {
+		memo = &liveBlockActivityMemo{}
+		if !entry.activity.CompareAndSwap(nil, memo) {
+			memo = entry.activity.Load()
+		}
+	}
+
+	memo.once.Do(func() { memo.value = entry.readActivity(memo.root.Value()) })
+	return memo.value, nil
+}
+
+func (b *LiveBlockCacheBlock) readActivity(root *cell.Cell) LiveBlockActivity {
+	// Cached metadata is authoritative only for a complete block with a
+	// proof, and stays useful even when counting fails. For data-only
+	// entries derive both values from the same parse.
+	var a LiveBlockActivity
+	_, proofErr := liveBlockCacheProofKind(b)
+	full := proofErr == nil && b.meta != nil
+	if full {
+		a.GenUTime = b.meta.GenUTime
+	}
+
+	// A weak root may already have been reclaimed. Decode the immutable
+	// bytes once for this publication in that case.
+	if root == nil || root.HashKey() != cell.Hash(b.id.RootHash) {
+		var err error
+		root, err = cell.FromBOCWithOptions(b.data, cell.BOCParseOptions{NoCopyPayload: true})
+		if err != nil {
+			return a
+		}
+	}
+
+	parsed, err := ParseVerifiedBlockCell(b.id, root)
+	if err != nil {
+		return a
+	}
+	if !full {
+		meta, err := BuildBlockMetaFromParsedBlock(b.id, parsed)
+		if err != nil {
+			return a
+		}
+		a.GenUTime = meta.GenUTime
+	}
+	if n, err := BlockTransactionCountFromParsed(b.id, parsed); err == nil {
+		a.Transactions = n
+		a.HasTransactions = true
+	}
+	return a
 }
 
 func (c *LiveBlockCache) BlockData(ctx context.Context, block ton.BlockIDExt) ([]byte, error) {

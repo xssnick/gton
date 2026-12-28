@@ -254,7 +254,7 @@ func testBlockFinalityCandidate(t *testing.T, seqno uint32) DownloadedBlock {
 	t.Helper()
 
 	root := testPeerBlockRoot(t, 0, seqno)
-	blockBOC := serializeCompressedBlockRoot(root)
+	blockBOC := mustBlockFileBOC(root)
 	rootHash := root.HashKey()
 	id := ton.BlockIDExt{
 		Workchain: 0,

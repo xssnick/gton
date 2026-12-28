@@ -84,12 +84,6 @@ func BenchmarkProtocol1CandidateCacheWorker(b *testing.B) {
 	if sourceRoot == root || sourceRoot.HashKey() != root.HashKey() {
 		b.Fatal("prepared handoff did not create a hash-equivalent detached graph")
 	}
-	canonicalOptions := cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	}
 
 	b.Run("detach_reachable_graph", func(b *testing.B) {
 		b.ReportAllocs()
@@ -111,7 +105,7 @@ func BenchmarkProtocol1CandidateCacheWorker(b *testing.B) {
 		b.SetBytes(int64(len(blockBOC)))
 
 		for b.Loop() {
-			artifactBOC, serializeErr := sourceRoot.ToBOCWithOptionsErr(canonicalOptions)
+			artifactBOC, serializeErr := cell.ToBlockBOC(sourceRoot, 0)
 			if serializeErr != nil {
 				b.Fatal(serializeErr)
 			}

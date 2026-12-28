@@ -767,6 +767,15 @@ func addAggregateGas(counter *uint64, used, limit uint64) error {
 // replayAccount replays one account block. It reads only inputs that are final
 // before the lanes start and writes exclusively through lane.
 func (r *semanticReplay) replayAccount(lane *semanticAccountLane) error {
+	// The reference polls its limits — cancellation, then the deadline — at the
+	// top of every account check (CheckAccountTxs::try_check) and of every
+	// transaction (check_one_transaction). The transaction loop below has the
+	// second poll; this is the first, ahead of the account load and the storage
+	// proof binding a lane does before it reaches its first transaction.
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+
 	// Not a candidate check: decodeAccountLanes sets entry on every lane it
 	// produces, and nothing else feeds this. It is here because a nil dereference
 	// on the validation path takes the node down, and a rejected candidate does

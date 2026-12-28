@@ -83,8 +83,8 @@ func NewSelectedBaseState(
 	if parsed.BlockInfo.Shard != state.ShardIdent || parsed.BlockInfo.SeqNo != state.Seqno {
 		return nil, fmt.Errorf("%w: selected base block header differs from state", ErrInvalidInput)
 	}
-	target, err := parsed.StateUpdate.PeekRef(1)
-	if err != nil || target.HashKeyAt(0) != stateRoot.HashKeyAt(0) {
+	updateHeader, err := cell.UnpackMerkleUpdateHeader(parsed.StateUpdate)
+	if err != nil || updateHeader.CheckNewRoot(stateRoot) != nil {
 		return nil, fmt.Errorf("%w: selected base block does not produce supplied state", ErrInvalidInput)
 	}
 	queueSize, err := exactOutQueueSize(state.OutMsgQueueInfo)

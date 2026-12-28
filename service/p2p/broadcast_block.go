@@ -3,7 +3,6 @@ package p2p
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -51,7 +50,7 @@ func (n *Node) decodeBroadcastBlock(ctx context.Context, msg any, proofRoot *cel
 		if proofRoot == nil || signatures == nil {
 			return decodeBroadcastBlock(msg)
 		}
-		block, err := decodeRawDownloadedBlockWithShape("tonNode.blockBroadcast", data.ID, data.Proof, data.Data, broadcastProofIsLink(data.ID), proofRoot, false)
+		block, err := verifyDownloadedBlock("tonNode.blockBroadcast", data.ID, data.Proof, data.Data, broadcastProofIsLink(data.ID), blockDecodeOptions{proofRoot: proofRoot, skipStateUpdateValidation: true})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -149,24 +148,27 @@ func decodeBlockCandidateBroadcast(msg any) (*DownloadedBlock, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decompress tonNode.newBlockCandidateBroadcastCompressed: %w", err)
 		}
+		defer decompressed.release()
 
 		// the wire payload is a mode-2 re-serialization (see the C++ sender),
-		// while FileHash covers the canonical mode-31 bytes — parse and
-		// re-serialize in one pass over the parser's cell graph
-		roots, blockBOC, err := cell.ReserializeBOC(decompressed, compressedBlockRootSerializeOptions)
+		// while FileHash covers the canonical file bytes of the block, whose
+		// mode follows its own BlockInfo flag — parse and re-serialize in one
+		// pass over the parser's cell graph
+		root, blockBOC, err := cell.ReserializeBlockBOC(decompressed)
 		if err != nil {
 			return nil, fmt.Errorf("parse tonNode.newBlockCandidateBroadcastCompressed block: %w", err)
 		}
-		if len(roots) != 1 {
-			return nil, fmt.Errorf("expected 1 root in tonNode.newBlockCandidateBroadcastCompressed, got %d", len(roots))
-		}
-		downloaded, err := newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressed", data.ID, blockBOC, roots[0])
+		downloaded, err := newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressed", data.ID, blockBOC, root)
 		if errors.Is(err, errBlockFileHashMismatch) {
 			// the graph fast path keeps sender-side duplicate cells while the
 			// reference node deduplicates on re-serialization; retry with the
 			// canonical serializer before rejecting, so a candidate a C++ node
 			// would accept is not dropped here
-			downloaded, err = newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressed", data.ID, serializeCompressedBlockRoot(roots[0]), roots[0])
+			blockBOC, err = cell.ToBlockBOC(root, 0)
+			if err != nil {
+				return nil, fmt.Errorf("serialize tonNode.newBlockCandidateBroadcastCompressed block: %w", err)
+			}
+			downloaded, err = newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressed", data.ID, blockBOC, root)
 		}
 		return downloaded, err
 	case tonnodeapi.NewBlockCandidateBroadcastCompressedV2:
@@ -181,23 +183,30 @@ func decodeBlockCandidateBroadcast(msg any) (*DownloadedBlock, error) {
 }
 
 func decodeRawBlockCandidateBroadcast(kind string, id ton.BlockIDExt, data []byte) (*DownloadedBlock, error) {
+	if err := checkDownloadedBlockFile(kind, id, data); err != nil {
+		return nil, err
+	}
+	return decodeCheckedCandidateFile(kind, id, data)
+}
+
+// The raw broadcast ingress checks the file even on cache hits, before
+// relaying the payload. Reuse that check when the block needs decoding.
+func decodeCheckedCandidateFile(kind string, id ton.BlockIDExt, data []byte) (*DownloadedBlock, error) {
 	root, err := parseDownloadedBlockData(data)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s block: %w", kind, err)
 	}
-	return newVerifiedBlockCandidateBroadcast(kind, id, data, root)
+	return verifyCandidateRoot(kind, id, data, root)
 }
 
-const maxBroadcastBlockBytes = 4 << 20 // FullNode::max_block_size
-
 func newVerifiedBlockCandidateBroadcast(kind string, id ton.BlockIDExt, data []byte, root *cell.Cell) (*DownloadedBlock, error) {
-	if len(data) == 0 {
-		return nil, fmt.Errorf("%s block is empty", kind)
+	if err := checkDownloadedBlockFile(kind, id, data); err != nil {
+		return nil, err
 	}
-	if len(data) > maxBroadcastBlockBytes {
-		return nil, fmt.Errorf("%s block exceeds %d bytes", kind, maxBroadcastBlockBytes)
-	}
+	return verifyCandidateRoot(kind, id, data, root)
+}
 
+func verifyCandidateRoot(kind string, id ton.BlockIDExt, data []byte, root *cell.Cell) (*DownloadedBlock, error) {
 	effectiveRoot, err := effectiveDownloadedBlockRoot(id, false, root)
 	if err != nil {
 		return nil, fmt.Errorf("%s block root: %w", kind, err)
@@ -206,11 +215,6 @@ func newVerifiedBlockCandidateBroadcast(kind string, id ton.BlockIDExt, data []b
 	rootHash := effectiveRoot.HashKey()
 	if !bytes.Equal(rootHash[:], id.RootHash) {
 		return nil, fmt.Errorf("%s root hash mismatch for %s", kind, tnstore.FormatBlockRef(id))
-	}
-
-	sum := sha256.Sum256(data)
-	if !bytes.Equal(sum[:], id.FileHash) {
-		return nil, fmt.Errorf("%s %w for %s", kind, errBlockFileHashMismatch, tnstore.FormatBlockRef(id))
 	}
 
 	return newParsedBlockCandidateBroadcast(kind, id, data, effectiveRoot)
@@ -232,8 +236,9 @@ func newParsedBlockCandidateBroadcast(kind string, id ton.BlockIDExt, data []byt
 	// The standalone merkle-update walk is intentionally skipped: candidate
 	// content is anchored by the root/file hash checks above, the finality
 	// assemble path only pairs candidates whose full ID matches a
-	// signature-verified block, and the liveview non-final store validates
-	// candidate-origin updates itself before building speculative state.
+	// signature-verified block, and no state is built from an unsigned
+	// candidate: it reaches the non-final store only once paired with a
+	// verified certificate.
 	meta, err := tnstore.BuildBlockMetaFromParsedBlock(id, parsed)
 	if err != nil {
 		return nil, fmt.Errorf("%s build block meta %s: %w", kind, tnstore.FormatBlockRef(id), err)
@@ -255,6 +260,7 @@ func decodeBlockBroadcastCompressed(data tonnodeapi.BlockBroadcastCompressed) (*
 	if err != nil {
 		return nil, nil, fmt.Errorf("decompress tonNode.blockBroadcastCompressed: %w", err)
 	}
+	defer decompressed.release()
 
 	var payload tonnodeapi.BlockBroadcastCompressedData
 	left, err := tl.Parse(&payload, decompressed, true)
@@ -279,18 +285,18 @@ func decodeBlockBroadcastCompressed(data tonnodeapi.BlockBroadcastCompressed) (*
 	}
 
 	proof := cell.ToBOCWithOptions([]*cell.Cell{roots[0]}, cell.BOCSerializeOptions{WithCRC32C: false})
-	blockBOC := serializeCompressedBlockRoot(roots[1])
+	blockBOC, err := cell.ToBlockBOC(roots[1], 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("serialize tonNode.blockBroadcastCompressed block: %w", err)
+	}
 
-	block, err := newVerifiedDownloadedBlockWithShape(
+	block, err := verifyDownloadedBlock(
 		"tonNode.blockBroadcastCompressed",
 		data.ID,
 		proof,
 		blockBOC,
 		broadcastProofIsLink(data.ID),
-		roots[0],
-		roots[1],
-		false,
-		false,
+		blockDecodeOptions{proofRoot: roots[0], blockRoot: roots[1], skipStateUpdateValidation: true},
 	)
 	if err != nil {
 		return nil, nil, err
@@ -331,10 +337,14 @@ func (n *Node) decodeBlockBroadcastCompressedV2WithProofRoot(ctx context.Context
 	return downloaded, sigSet, err
 }
 
-// scheduleCompressedStateChain applies the just-decoded merkle update to the
+// scheduleCompressedStateChain applies the just-decoded state update to the
 // state it was decompressed against and remembers the resulting materialized
 // next-state tree, so the following block's state-aware decompression finds
-// an in-memory root instead of walking lazy celldb cells. The pool decode now
+// an in-memory root instead of walking lazy celldb cells. The update is
+// applied in its own format: a compact update is an ordinary cell, so its
+// state-aware payload restores nothing from the state, but the stream still
+// demands one and the chain keeps supplying it ahead of the apply pipeline.
+// The pool decode now
 // runs concurrently with the validator-signature check, so this can be reached
 // for a block whose signatures later fail; the chain does not depend on that
 // ordering: the content is pinned by the block's root/file hash checks, so
@@ -351,12 +361,12 @@ func (n *Node) scheduleCompressedStateChain(prevState *cell.Cell, downloaded *Do
 	update := downloaded.StateUpdate
 	stateRootHash := append([]byte(nil), meta.StateRootHash...)
 	n.runAsync(func() {
-		next, err := cell.ApplyMerkleUpdate(prevState, update)
+		next, err := cell.ApplyAnyMerkleUpdate(context.Background(), prevState, update)
 		if err != nil {
 			n.log.Debug().
 				Err(err).
 				Str("block", tnstore.FormatBlockRef(block)).
-				Msg("skip compressed state chain: merkle update does not apply")
+				Msg("skip compressed state chain: state update does not apply")
 			return
 		}
 		nextHash := next.HashKeyAt(0)
@@ -381,8 +391,9 @@ func (n *Node) scheduleCompressedStateChain(prevState *cell.Cell, downloaded *Do
 // payload; a non-nil one was already built and Final-checked by predecode.
 // The caller resolved the state requirement: state is nil only for payloads
 // that do not need one. The state-update consistency check is skipped here —
-// the block content is anchored by root/file hash and validator signatures,
-// and the apply path re-validates the merkle update against the actual state.
+// the block content is anchored by root/file hash and validator signatures.
+// The apply path does not re-validate the update: it checks the update's
+// old-root hash and depth against the actual state and takes the right side.
 func decodeBlockBroadcastCompressedV2WithProofRoot(data tonnodeapi.BlockBroadcastCompressedV2, state *cell.Cell, proofRoot *cell.Cell, signatures *blockproof.ValidatorSignatureSet) (*DownloadedBlock, *blockproof.ValidatorSignatureSet, error) {
 	if signatures == nil {
 		var err error
@@ -395,24 +406,18 @@ func decodeBlockBroadcastCompressedV2WithProofRoot(data tonnodeapi.BlockBroadcas
 		}
 	}
 
-	roots, blockBOC, err := cell.DecompressBOCSerialized(data.DataCompressed, maxDecompressedBlockSize, state, compressedBlockRootSerializeOptions)
+	root, blockBOC, err := cell.DecompressBlockBOC(data.DataCompressed, maxDecompressedBlockSize, state)
 	if err != nil {
 		return nil, nil, fmt.Errorf("decompress tonNode.blockBroadcastCompressedV2: %w", err)
 	}
-	if len(roots) != 1 {
-		return nil, nil, fmt.Errorf("expected 1 root in tonNode.blockBroadcastCompressedV2, got %d", len(roots))
-	}
 
-	block, err := newVerifiedDownloadedBlockWithShape(
+	block, err := verifyDownloadedBlock(
 		"tonNode.blockBroadcastCompressedV2",
 		data.ID,
 		data.Proof,
 		blockBOC,
 		broadcastProofIsLink(data.ID),
-		proofRoot,
-		roots[0],
-		false,
-		false,
+		blockDecodeOptions{proofRoot: proofRoot, blockRoot: root, skipStateUpdateValidation: true},
 	)
 	if err != nil {
 		return nil, nil, err

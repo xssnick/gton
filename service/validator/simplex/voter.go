@@ -1,8 +1,10 @@
 package simplex
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/xssnick/tonutils-go/ton"
@@ -34,10 +36,30 @@ type voterSlot struct {
 	validated         bool
 }
 
+// ErrSlotFinalized is the cancellation cause of a slot validation context that
+// ended because finalization advanced past the slot. A context the engine ends
+// for any other reason — it stops, it fails, or the validation was answered —
+// carries context.Canceled, so the hooks can tell a validation the network
+// outran from one that ended with the session.
+var ErrSlotFinalized = errors.New("simplex: finalization advanced past the slot")
+
+// slotValidation is one candidate validation the hooks have not answered yet,
+// with the cancel func of the context it runs under.
+type slotValidation struct {
+	slot   uint32
+	cancel context.CancelCauseFunc
+}
+
 // voterState is the voting policy: when to notarize, finalize and skip. It
 // exists only on validators.
 type voterState struct {
 	slots *slotMap[voterSlot]
+	// validations are the validations in flight, at most one per slot. The
+	// reference keeps a CancellationTokenSource in each SlotState and lets the
+	// destruction of the slot state cancel it; the slots here are pruned by
+	// range without being visited, so the few validations that are actually
+	// running are listed on their own and cancelled as their slots go.
+	validations []slotValidation
 
 	timeoutBase              time.Time
 	timeoutSlot              uint32
@@ -184,7 +206,34 @@ func (e *Engine) voterNotarizationObserved(id CandidateID) {
 }
 
 func (e *Engine) voterFinalizationObserved(id CandidateID) {
+	e.voter.cancelValidations(id.Slot, ErrSlotFinalized)
 	e.voter.slots.notifyFinalized(id.Slot)
+}
+
+// cancelValidations cancels and forgets the in-flight validation of every slot
+// up to and including last, and records cause as the reason their contexts
+// ended. A verdict for one of them could only be dropped by completeValidation,
+// so the work that would produce it is stopped instead.
+func (v *voterState) cancelValidations(last uint32, cause error) {
+	kept := v.validations[:0]
+	for _, validation := range v.validations {
+		if validation.slot > last {
+			kept = append(kept, validation)
+			continue
+		}
+		validation.cancel(cause)
+	}
+	clear(v.validations[len(kept):])
+	v.validations = kept
+}
+
+// abandonValidations cancels every in-flight validation of an engine that is
+// halting: run drops their verdicts from here on. No slot was finalized, so the
+// contexts end with the plain cancellation and not with ErrSlotFinalized.
+func (e *Engine) abandonValidations() {
+	if e.voter != nil {
+		e.voter.cancelValidations(math.MaxUint32, context.Canceled)
+	}
 }
 
 // fireVoterAlarm skips every not-yet-finalized slot from the overdue one to
@@ -282,8 +331,15 @@ func (e *Engine) startSlotValidation(c *Candidate, slot *voterSlot) {
 		return
 	}
 	slot.validationStarted = true
+	// The context is bound to the slot here, not when the hook is delivered:
+	// the hook goes through the notification queue, and should a notification
+	// ahead of it finalize the slot, the hook starts on a context that is
+	// already over — the reference checks its token right before it publishes
+	// the validation request.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	e.voter.validations = append(e.voter.validations, slotValidation{slot: c.ID.Slot, cancel: cancel})
 	validationDone := e.candidateDone(c.ID, e.completeValidation)
-	e.enqueue(func() { e.hooks.ValidateCandidate(c, validationDone) })
+	e.enqueue(func() { e.hooks.ValidateCandidate(ctx, c, validationDone) })
 }
 
 // Start only for the exact preceding candidate in the same live leader window.
@@ -301,10 +357,21 @@ func (e *Engine) tryEarlyValidation(c *Candidate, slot *voterSlot) {
 }
 
 // completeValidation resumes the pipeline with the validation verdict.
+//
+// A validation context ends in three places, and in none of them can what the
+// validation still reports become a vote, a rejection or an abstention:
+//   - finalization advanced past the slot: the context is cancelled together
+//     with the removal of the slot, a removed slot does not come back, and the
+//     slot lookup below drops the report;
+//   - the engine stopped or failed: run drops every completion of a failed
+//     engine, so this function is not reached at all;
+//   - the validation was answered: the context is released here, after its one
+//     verdict was delivered, and a slot starts at most one validation.
 func (e *Engine) completeValidation(id CandidateID, verdict error) {
 	if e.voter == nil {
 		return
 	}
+	e.voter.releaseValidation(id.Slot)
 	slot := e.voter.slots.at(id.Slot)
 	if slot == nil || slot.pending == nil || slot.pending.ID != id {
 		return
@@ -327,6 +394,24 @@ func (e *Engine) completeValidation(id CandidateID, verdict error) {
 		}
 	}
 	e.maybeVoteNotar(id, slot)
+}
+
+// releaseValidation forgets the answered validation of slot and releases its
+// context with the plain cancellation: the verdict is in, nothing superseded
+// it. A validation cancelled earlier is no longer listed.
+func (v *voterState) releaseValidation(slot uint32) {
+	for i, validation := range v.validations {
+		if validation.slot != slot {
+			continue
+		}
+		validation.cancel(context.Canceled)
+		last := len(v.validations) - 1
+		v.validations[i] = v.validations[last]
+		v.validations[last] = slotValidation{}
+		v.validations = v.validations[:last]
+
+		return
+	}
 }
 
 // completeStore resumes the pipeline with the outcome of the durable store.

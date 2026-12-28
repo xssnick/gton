@@ -247,7 +247,7 @@ func (s *Store) saveStateCellTreesDFSBatch(ctx context.Context, trees []stateCel
 	stack := make([]*cell.Cell, 0, len(trees))
 	visited := make(map[cell.Hash]struct{}, cellVisitSetCapacity(totalCells))
 	for _, tree := range trees {
-		rootHash := stateCellStorageHash(tree.root)
+		rootHash := tree.root.HashKey()
 		if _, ok := visited[rootHash]; ok {
 			continue
 		}
@@ -255,6 +255,7 @@ func (s *Store) saveStateCellTreesDFSBatch(ctx context.Context, trees []stateCel
 		stack = append(stack, tree.root)
 	}
 
+	var scratch stateCellRefScratch
 	for len(stack) > 0 {
 		if progress.processed&0x3fff == 0 {
 			select {
@@ -267,14 +268,14 @@ func (s *Store) saveStateCellTreesDFSBatch(ctx context.Context, trees []stateCel
 		idx := len(stack) - 1
 		current := stack[idx]
 		stack = stack[:idx]
-		currentMeta := current.GetMetadata()
-		currentHash := currentMeta.Hash
+		currentHash := current.HashKey()
 
 		if current.IsLazy() {
 			progress.processed++
 			continue
 		}
-		refs, refCells, err := stateCellRefs(current, currentMeta)
+
+		refs, refCells, err := scratch.refs(current)
 		if err != nil {
 			return stateCellSaveStats{}, fmt.Errorf(
 				"load state cell refs hash=%x lazy=%t virtual=%t type=%d: %w",
@@ -285,8 +286,9 @@ func (s *Store) saveStateCellTreesDFSBatch(ctx context.Context, trees []stateCel
 				err,
 			)
 		}
-		for i := 0; i < len(refs); i++ {
-			ref := refs[i]
+
+		for i := range refs {
+			ref := &refs[i]
 			refHash := ref.Hash
 			if _, ok := visited[refHash]; ok {
 				continue
@@ -303,7 +305,7 @@ func (s *Store) saveStateCellTreesDFSBatch(ctx context.Context, trees []stateCel
 			stack = append(stack, refCell)
 		}
 
-		if err := writer.addWithHash(currentMeta.Hash, current, refs); err != nil {
+		if err := writer.addWithHash(currentHash, current, refs); err != nil {
 			return stateCellSaveStats{}, err
 		}
 		progress.processed++
@@ -406,6 +408,47 @@ func (p *stateCellSaveProgress) logProgress(done bool, now time.Time, pendingCel
 	event.Msg("state to cell db import progress")
 }
 
+// A plain level-zero edge needs one hash and depth. GetMetadata allocates
+// buffers for the entire parent and all edges; these four scratch entries
+// live only up to the synchronous addWithHash call.
+type stateCellRefScratch struct {
+	items  [4]cell.RefMetadata
+	hashes [4]cell.Hash
+	depths [4]uint16
+}
+
+func (s *stateCellRefScratch) refs(cl *cell.Cell) ([]cell.RefMetadata, [4]*cell.Cell, error) {
+	if cl.IsSpecial() || cl.LevelMask().Mask != 0 || cl.IsVirtualized() || cl.Trace() != nil {
+		// Preserve the library's effective levels and tracing behavior.
+		return stateCellRefs(cl, cl.GetMetadata())
+	}
+
+	n := int(cl.RefsNum())
+	var children [4]*cell.Cell
+	for i := range n {
+		ref, err := cl.PeekRef(i)
+		if err != nil {
+			return nil, children, err
+		}
+
+		// Logical boundaries and projected levels use the full metadata path.
+		if ref == nil || ref.IsLazy() || ref.LevelMask().Mask != 0 || ref.IsVirtualized() || ref.Trace() != nil || ref.IsSpecial() {
+			return stateCellRefs(cl, cl.GetMetadata())
+		}
+
+		children[i] = ref
+		s.hashes[i] = ref.HashKey()
+		s.depths[i] = ref.Depth(0)
+		s.items[i] = cell.RefMetadata{
+			Hash:   s.hashes[i],
+			Hashes: s.hashes[i : i+1 : i+1],
+			Depths: s.depths[i : i+1 : i+1],
+		}
+	}
+
+	return s.items[:n:n], children, nil
+}
+
 func stateCellRefs(cl *cell.Cell, meta cell.Metadata) ([]cell.RefMetadata, [4]*cell.Cell, error) {
 	if len(meta.Refs) > 4 {
 		return nil, [4]*cell.Cell{}, fmt.Errorf("cell refs count is too large: %d", len(meta.Refs))
@@ -462,10 +505,6 @@ func stateCellRefsForBOCView(view *cell.BOCView, cl cell.BOCCellView, refs *stat
 		refs.items[i] = cell.BOCCellMeta{}
 	}
 	return nil
-}
-
-func stateCellStorageHash(cl *cell.Cell) cell.Hash {
-	return cl.GetMetadata().Hash
 }
 
 func cellVisitSetCapacity(totalCells uint64) int {

@@ -68,7 +68,8 @@ func zeroStateBlockIDExt(id ton.ZeroStateIDExt) blockIDExt {
 }
 
 func tonHash(hash []byte) string {
-	return base64.StdEncoding.EncodeToString(hash)
+	var buf [44]byte
+	return string(base64.StdEncoding.AppendEncode(buf[:0], hash))
 }
 
 func cloneZeroState(id ton.ZeroStateIDExt) ton.ZeroStateIDExt {

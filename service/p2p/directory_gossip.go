@@ -34,32 +34,25 @@ func (s *overlaySubscription) directoryGossipTargets() []*directoryEntry {
 	now := time.Now()
 
 	s.mx.Lock()
-	candidates := make([]*directoryEntry, 0, len(s.directory))
-	for id, entry := range s.directory {
-		if entry.live {
+	// Reservoir-sample under the lock and copy only the selected peers.
+	candidates := make([]*directoryEntry, 0, directoryGossipFanout)
+	seen := 0
+	for _, entry := range s.directory {
+		if !s.directoryCandidateLocked(entry, now) {
 			continue
 		}
-		if _, attached := s.peers[id]; attached {
-			continue
+		seen++
+		if len(candidates) < directoryGossipFanout {
+			candidates = append(candidates, entry)
+		} else if i := rand.IntN(seen); i < directoryGossipFanout {
+			candidates[i] = entry
 		}
-		// Only rows whose announcement is still fresh: a stale row cannot be
-		// re-advertised anyway, and the peer is probably gone.
-		if entry.announced == nil || !announcedNodeIsFresh(entry.announced, now) {
-			continue
-		}
-		if !s.directoryEntryReachableLocked(entry) {
-			continue
-		}
-		candidates = append(candidates, entry.clone())
+	}
+	for i, entry := range candidates {
+		candidates[i] = entry.clone()
 	}
 	s.mx.Unlock()
 
-	rand.Shuffle(len(candidates), func(i, j int) {
-		candidates[i], candidates[j] = candidates[j], candidates[i]
-	})
-	if len(candidates) > directoryGossipFanout {
-		candidates = candidates[:directoryGossipFanout]
-	}
 	return candidates
 }
 
@@ -85,10 +78,12 @@ func (s *overlaySubscription) exchangeRandomPeersEphemeral(ctx context.Context, 
 
 	if !entry.quicCompatible {
 		capabilities, err := peer.probeCapabilities(ctx, true)
-		if err != nil || !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, 3, 3) {
+		if err != nil || !peerEligibleVersion(capabilities.VersionMajor, capabilities.VersionMinor, minPeerProtoVersionMajor, minPeerProtoVersionMinor) {
 			return
 		}
-		s.recordDirectoryCompatibility(entry.id, true)
+		if !s.admitPublicPeer(entry.id, nil) {
+			return
+		}
 	}
 
 	advertised, err := s.randomPeerAdvertisement()

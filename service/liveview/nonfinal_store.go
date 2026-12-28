@@ -2,6 +2,7 @@ package liveview
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"sort"
 
@@ -23,25 +24,37 @@ type liveNonfinalPending struct {
 	cells storage.StateCellRecords
 }
 
+// Allocate one array per pending block. All entries for the block are
+// unlinked together. Their shared position is updated on middle deletes
+// under Store.mu, so lookups never need a second map search per hit.
 type liveNonfinalCellIndexEntry struct {
-	block storage.BlockRootHash
-	data  []byte
+	position *int
+	record   *storage.EncodedCellRecord
+	next     *liveNonfinalCellIndexEntry
+}
+
+func nonfinalCellBucket(hash cell.Hash) uint64 {
+	// Only the bucket address uses the prefix. Always compare all 32 bytes.
+	return binary.LittleEndian.Uint64(hash[:8])
 }
 
 type liveNonfinalWaiting struct {
-	artifacts            storage.LiveBlockArtifacts
-	kind                 storage.LiveBlockNonfinalKind
-	validatedStateUpdate *cell.Cell
+	artifacts storage.LiveBlockArtifacts
+	kind      storage.LiveBlockNonfinalKind
 }
 
 type liveNonfinalWaitingSnapshot struct {
-	artifacts            storage.LiveBlockArtifacts
-	kind                 storage.LiveBlockNonfinalKind
-	validatedStateUpdate *cell.Cell
+	artifacts storage.LiveBlockArtifacts
+	kind      storage.LiveBlockNonfinalKind
 }
 
+// PublishNonfinalBlockArtifacts publishes the state of a shard block ahead of
+// its masterchain commit. The caller has verified what kind names: a
+// certificate of this very block, or a certificate of a descendant the block is
+// hash-chained to. A candidate covered by neither has no kind and is never
+// published.
 func (s *Store) PublishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind) error {
-	published, err := s.publishNonfinalBlockArtifacts(artifacts, kind, true, nil)
+	published, err := s.publishNonfinalBlockArtifacts(artifacts, kind, true)
 	if err != nil {
 		return err
 	}
@@ -55,7 +68,7 @@ func (s *Store) NonfinalBlockCacheEnabled() bool {
 	return s.nonFinalEnabled
 }
 
-func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, keepWaiting bool, validatedStateUpdate *cell.Cell) (bool, error) {
+func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, keepWaiting bool) (bool, error) {
 	if !s.nonFinalEnabled {
 		return false, nil
 	}
@@ -88,8 +101,8 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 	s.mu.Lock()
 	if pending, ok := s.nonFinalPending[key]; ok {
 		// The pending map is keyed by the block root hash, so an existing entry
-		// already holds identical content (typically the candidate broadcast that
-		// preceded this signed one). Merge the kind bit directly instead of
+		// already holds identical content (typically a notarized block whose final
+		// signatures arrive now). Merge the kind bit directly instead of
 		// re-running the whole parse/apply/index pipeline; a bare map write keeps
 		// the order and cell indexes untouched.
 		if pending.kind&kind != kind {
@@ -130,7 +143,7 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 	// Do not validate a potentially large state update until its predecessors exist.
 	if artifacts.Meta != nil {
 		s.mu.Lock()
-		ready := s.nonfinalReadyToPrepareLocked(key, block, artifacts.Meta, original, kind, keepWaiting, validatedStateUpdate)
+		ready := s.nonfinalReadyToPrepareLocked(key, block, artifacts.Meta, original, kind, keepWaiting)
 		s.mu.Unlock()
 		if !ready {
 			return false, nil
@@ -146,7 +159,7 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 	if artifacts.State != nil {
 		if artifacts.Meta == nil {
 			s.mu.Lock()
-			ready := s.nonfinalReadyToPrepareLocked(key, block, artifacts.Meta, original, kind, keepWaiting, validatedStateUpdate)
+			ready := s.nonfinalReadyToPrepareLocked(key, block, artifacts.Meta, original, kind, keepWaiting)
 			s.mu.Unlock()
 			if !ready {
 				return false, nil
@@ -155,7 +168,7 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 
 		state, meta, cells, err = nonfinalStateFromSnapshot(artifacts, loader)
 	} else {
-		parsed, parseErr := nonfinalParseStateUpdate(artifacts, kind&storage.LiveBlockNonfinalCandidate == 0, validatedStateUpdate)
+		parsed, parseErr := nonfinalParseStateUpdate(artifacts)
 		if parseErr != nil {
 			if keepWaiting {
 				s.deleteNonfinalWaiting(block)
@@ -165,7 +178,6 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 		artifacts.Root = parsed.root
 		meta = parsed.meta
 		update = parsed.update
-		validatedStateUpdate = parsed.validatedStateUpdate
 		artifacts.Meta = storage.MergeBlockMeta(meta, artifacts.Meta)
 		// Waiting entries are remembered from `original`; carry the parse results
 		// over so promotion retries skip re-deriving them from the raw block.
@@ -178,7 +190,7 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 		}
 
 		s.mu.Lock()
-		ready, readyErr := s.nonfinalStateUpdateReadyLocked(key, block, artifacts.Meta, update, original, kind, keepWaiting, validatedStateUpdate)
+		ready, readyErr := s.nonfinalStateUpdateReadyLocked(key, block, artifacts.Meta, update, original, kind, keepWaiting)
 		s.mu.Unlock()
 		if readyErr != nil {
 			return false, readyErr
@@ -212,7 +224,7 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 	artifacts.Meta = nonfinalStateOnlyMeta(artifacts.Meta)
 
 	s.mu.Lock()
-	ready := s.nonfinalReadyToPrepareLocked(key, block, artifacts.Meta, original, kind, keepWaiting, validatedStateUpdate)
+	ready := s.nonfinalReadyToPrepareLocked(key, block, artifacts.Meta, original, kind, keepWaiting)
 	s.mu.Unlock()
 	if !ready {
 		return false, nil
@@ -237,7 +249,7 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 	}
 
 	s.mu.Lock()
-	ready, err = s.nonfinalStateUpdateReadyLocked(key, block, prepared.meta, update, original, kind, keepWaiting, validatedStateUpdate)
+	ready, err = s.nonfinalStateUpdateReadyLocked(key, block, prepared.meta, update, original, kind, keepWaiting)
 	if !ready || err != nil {
 		s.mu.Unlock()
 		return false, err
@@ -263,14 +275,14 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 	return true, nil
 }
 
-func (s *Store) nonfinalReadyToPrepareLocked(key storage.BlockRootHash, block ton.BlockIDExt, meta *storage.BlockMeta, original storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, keepWaiting bool, validatedStateUpdate *cell.Cell) bool {
+func (s *Store) nonfinalReadyToPrepareLocked(key storage.BlockRootHash, block ton.BlockIDExt, meta *storage.BlockMeta, original storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, keepWaiting bool) bool {
 	if s.coveredByCurrentStateLocked(block) {
 		s.deleteNonfinalWaitingLocked(key)
 		return false
 	}
 	if !s.nonfinalPrevRefsReadyLocked(meta) {
 		if keepWaiting {
-			s.rememberNonfinalWaitingLocked(original, kind, validatedStateUpdate)
+			s.rememberNonfinalWaitingLocked(original, kind)
 			s.trimNonfinalWaitingLocked()
 		}
 		return false
@@ -280,8 +292,8 @@ func (s *Store) nonfinalReadyToPrepareLocked(key storage.BlockRootHash, block to
 
 // nonfinalStateUpdateReadyLocked is called before record preparation and again
 // under the publish lock, because current and pending states may change between them.
-func (s *Store) nonfinalStateUpdateReadyLocked(key storage.BlockRootHash, block ton.BlockIDExt, meta *storage.BlockMeta, update *cell.Cell, original storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, keepWaiting bool, validatedStateUpdate *cell.Cell) (bool, error) {
-	if !s.nonfinalReadyToPrepareLocked(key, block, meta, original, kind, keepWaiting, validatedStateUpdate) {
+func (s *Store) nonfinalStateUpdateReadyLocked(key storage.BlockRootHash, block ton.BlockIDExt, meta *storage.BlockMeta, update *cell.Cell, original storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, keepWaiting bool) (bool, error) {
+	if !s.nonfinalReadyToPrepareLocked(key, block, meta, original, kind, keepWaiting) {
 		return false, nil
 	}
 	if update == nil {
@@ -291,7 +303,7 @@ func (s *Store) nonfinalStateUpdateReadyLocked(key storage.BlockRootHash, block 
 	previous, err := s.nonfinalPreviousStatesLocked(meta)
 	if errors.Is(err, storage.ErrNotFound) {
 		if keepWaiting {
-			s.rememberNonfinalWaitingLocked(original, kind, validatedStateUpdate)
+			s.rememberNonfinalWaitingLocked(original, kind)
 			s.trimNonfinalWaitingLocked()
 		}
 		return false, nil
@@ -308,12 +320,16 @@ func (s *Store) nonfinalStateUpdateReadyLocked(key storage.BlockRootHash, block 
 	return true, nil
 }
 
+// NonfinalPendingShardBlocks lists the pending blocks that carry a final
+// signature set. The second result is the candidates vector of
+// liteServer.nonfinal.pendingShardBlocks. Unsigned candidates are not
+// published, so it is always empty, as in the reference
+// get_pending_shard_blocks_for_litequery.
 func (s *Store) NonfinalPendingShardBlocks(filter *storage.ShardKey) ([]ton.BlockIDExt, []ton.BlockIDExt) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	signed := make([]ton.BlockIDExt, 0)
-	candidates := make([]ton.BlockIDExt, 0)
 	for _, pending := range s.nonFinalPending {
 		if filter != nil && (filter.Workchain != pending.block.Workchain || !sharddomain.Intersects(filter.Shard, pending.block.Shard)) {
 			continue
@@ -321,17 +337,14 @@ func (s *Store) NonfinalPendingShardBlocks(filter *storage.ShardKey) ([]ton.Bloc
 		if pending.kind&storage.LiveBlockNonfinalSigned != 0 {
 			signed = append(signed, cloneBlockID(pending.block))
 		}
-		if pending.kind&storage.LiveBlockNonfinalCandidate != 0 {
-			candidates = append(candidates, cloneBlockID(pending.block))
-		}
 	}
 	sortBlockIDs(signed)
-	sortBlockIDs(candidates)
-	return signed, candidates
+
+	return signed, nil
 }
 
 func validNonfinalKind(kind storage.LiveBlockNonfinalKind) bool {
-	const allowed = storage.LiveBlockNonfinalSigned | storage.LiveBlockNonfinalCandidate
+	const allowed = storage.LiveBlockNonfinalSigned | storage.LiveBlockNonfinalNotarized
 	return kind != 0 && kind&^allowed == 0
 }
 
@@ -407,20 +420,37 @@ func (s *Store) loadNonfinalCell(block ton.BlockIDExt, hash cell.Hash, loader ce
 }
 
 func (s *Store) nonfinalCellDataLocked(block ton.BlockIDExt, hash cell.Hash) ([]byte, error) {
+	// A miss falls through to the regular state loader. Probe the cell
+	// first so it need not also pay for a block-key lookup.
+	if s.nonFinalSingle.Indexed() {
+		if data := s.nonFinalSingle.Data(hash); len(data) > 0 {
+			if _, ok := s.nonFinalOrderIndex[storage.BlockKey(block)]; ok {
+				return data, nil
+			}
+		}
+		return nil, storage.ErrNotFound
+	}
+
+	head := s.nonFinalCellIndex[nonfinalCellBucket(hash)]
+	if head == nil {
+		return nil, storage.ErrNotFound
+	}
 	idx, err := s.nonfinalOrderIndexLocked(storage.BlockKey(block))
 	if err != nil {
 		return nil, err
 	}
-
 	bestIdx := -1
 	var data []byte
-	for _, entry := range s.nonFinalCellIndex[hash] {
-		entryIdx, err := s.nonfinalOrderIndexLocked(entry.block)
-		if err != nil || entryIdx > idx || entryIdx <= bestIdx {
+	for entry := head; entry != nil; entry = entry.next {
+		pos := *entry.position
+		if entry.record.Hash != hash || pos > idx || pos <= bestIdx {
 			continue
 		}
-		bestIdx = entryIdx
-		data = entry.data
+		bestIdx = pos
+		data = entry.record.Data
+		if pos == idx {
+			break
+		}
 	}
 	if data == nil {
 		return nil, storage.ErrNotFound
@@ -433,60 +463,98 @@ func (s *Store) putNonfinalPendingLocked(key storage.BlockRootHash, pending live
 	if ok {
 		s.removeNonfinalCellIndexLocked(key, current.cells)
 	} else {
-		s.nonFinalOrderIndex[key] = len(s.nonFinalOrder)
+		if s.nonFinalSingle.Indexed() {
+			s.addNonfinalCellIndexLocked(s.nonFinalOrder[0], s.nonFinalSingle)
+			s.nonFinalSingle = storage.StateCellRecords{}
+		}
+		pos := len(s.nonFinalOrder)
+		s.nonFinalOrderIndex[key] = &pos
 		s.nonFinalOrder = append(s.nonFinalOrder, key)
 	}
 	s.nonFinalPending[key] = pending
-	s.addNonfinalCellIndexLocked(key, pending.cells)
+	// The first pending update already has an immutable index. Share it
+	// until another block actually requires cross-block resolution.
+	if len(s.nonFinalOrder) == 1 && pending.cells.Indexed() {
+		s.nonFinalSingle = pending.cells
+	} else {
+		s.addNonfinalCellIndexLocked(key, pending.cells)
+	}
 }
 
 // addNonfinalCellIndexLocked indexes the records of one pending block without a
 // dedupe: both producers of those records, PrepareStateUpdateCells and
 // nonfinalSnapshotStateRecords, already emit each cell hash once.
 func (s *Store) addNonfinalCellIndexLocked(key storage.BlockRootHash, records storage.StateCellRecords) {
-	if records.Empty() {
+	n := records.Len()
+	if n == 0 {
 		return
 	}
 
-	_ = records.ForEach(func(record storage.EncodedCellRecord) error {
-		if len(record.Data) == 0 {
-			return nil
+	if s.nonFinalCellIndex == nil {
+		s.nonFinalCellIndex = make(map[uint64]*liveNonfinalCellIndexEntry, n)
+	}
+	position := s.nonFinalOrderIndex[key]
+	entries := make([]liveNonfinalCellIndexEntry, n)
+	var chunks [1][]storage.EncodedCellRecord
+	for _, chunk := range records.AppendChunks(chunks[:0]) {
+		for i := range chunk {
+			r := &chunk[i]
+			if len(r.Data) == 0 {
+				continue
+			}
+			bucket := nonfinalCellBucket(r.Hash)
+			entries[0] = liveNonfinalCellIndexEntry{position: position, record: r, next: s.nonFinalCellIndex[bucket]}
+			s.nonFinalCellIndex[bucket] = &entries[0]
+			entries = entries[1:]
 		}
-		s.nonFinalCellIndex[record.Hash] = append(s.nonFinalCellIndex[record.Hash], liveNonfinalCellIndexEntry{
-			block: key,
-			data:  record.Data,
-		})
-		return nil
-	})
+	}
+	if n > 8192 || len(s.nonFinalCellIndex) > 8192 {
+		s.nonFinalIndexLarge = true
+	}
 }
 
 func (s *Store) removeNonfinalCellIndexLocked(key storage.BlockRootHash, records storage.StateCellRecords) {
+	if len(s.nonFinalPending) == 1 {
+		s.nonFinalSingle = storage.StateCellRecords{}
+		if s.nonFinalIndexLarge {
+			s.nonFinalCellIndex = nil
+			s.nonFinalIndexLarge = false
+		} else {
+			// Reuse a small table across adjacent blocks.
+			clear(s.nonFinalCellIndex)
+		}
+		return
+	}
 	if records.Empty() || len(s.nonFinalCellIndex) == 0 {
 		return
 	}
 
-	_ = records.ForEach(func(record storage.EncodedCellRecord) error {
-		if len(record.Data) == 0 {
-			return nil
-		}
-
-		entries := s.nonFinalCellIndex[record.Hash]
-		for i := 0; i < len(entries); i++ {
-			if entries[i].block != key {
+	position := s.nonFinalOrderIndex[key]
+	var chunks [1][]storage.EncodedCellRecord
+	for _, chunk := range records.AppendChunks(chunks[:0]) {
+		for i := range chunk {
+			r := &chunk[i]
+			if len(r.Data) == 0 {
 				continue
 			}
-			copy(entries[i:], entries[i+1:])
-			entries[len(entries)-1] = liveNonfinalCellIndexEntry{}
-			entries = entries[:len(entries)-1]
-			i--
+			bucket := nonfinalCellBucket(r.Hash)
+			var prev *liveNonfinalCellIndexEntry
+			for entry := s.nonFinalCellIndex[bucket]; entry != nil; entry = entry.next {
+				if entry.position == position && entry.record == r {
+					switch {
+					case prev != nil:
+						prev.next = entry.next
+					case entry.next != nil:
+						s.nonFinalCellIndex[bucket] = entry.next
+					default:
+						delete(s.nonFinalCellIndex, bucket)
+					}
+					break
+				}
+				prev = entry
+			}
 		}
-		if len(entries) == 0 {
-			delete(s.nonFinalCellIndex, record.Hash)
-		} else {
-			s.nonFinalCellIndex[record.Hash] = entries
-		}
-		return nil
-	})
+	}
 }
 
 func (s *Store) nonfinalOrderIndexLocked(key storage.BlockRootHash) (int, error) {
@@ -494,7 +562,7 @@ func (s *Store) nonfinalOrderIndexLocked(key storage.BlockRootHash) (int, error)
 	if !ok {
 		return 0, storage.ErrNotFound
 	}
-	return idx, nil
+	return *idx, nil
 }
 
 func (s *Store) nonfinalPrevRefsReadyLocked(meta *storage.BlockMeta) bool {
@@ -576,17 +644,11 @@ func (s *Store) removeNonfinalLookupIndexesLocked(block ton.BlockIDExt) {
 	}
 }
 
-func (s *Store) rememberNonfinalWaitingLocked(artifacts storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, validatedStateUpdate *cell.Cell) {
+func (s *Store) rememberNonfinalWaitingLocked(artifacts storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind) {
 	key := storage.BlockKey(artifacts.Block)
 	waiting := s.nonFinalWaiting[key]
 	waiting.artifacts = cloneLiveBlockArtifacts(artifacts)
 	waiting.kind |= kind
-	if waiting.validatedStateUpdate != waiting.artifacts.StateUpdate {
-		waiting.validatedStateUpdate = nil
-	}
-	if validatedStateUpdate != nil && validatedStateUpdate == waiting.artifacts.StateUpdate {
-		waiting.validatedStateUpdate = validatedStateUpdate
-	}
 	s.nonFinalWaiting[key] = waiting
 }
 
@@ -656,7 +718,7 @@ func (s *Store) promoteNonfinalWaiting() {
 
 		progress := false
 		for _, item := range waiting {
-			published, err := s.publishNonfinalBlockArtifacts(item.artifacts, item.kind, false, item.validatedStateUpdate)
+			published, err := s.publishNonfinalBlockArtifacts(item.artifacts, item.kind, false)
 			if err != nil {
 				s.deleteNonfinalWaiting(item.artifacts.Block)
 				continue
@@ -750,14 +812,14 @@ func (s *Store) deleteNonfinalPendingLocked(key storage.BlockRootHash) {
 	s.removeNonfinalCellIndexLocked(key, pending.cells)
 	delete(s.nonFinalPending, key)
 
-	idx := s.nonFinalOrderIndex[key]
+	idx := *s.nonFinalOrderIndex[key]
 	delete(s.nonFinalOrderIndex, key)
 
 	copy(s.nonFinalOrder[idx:], s.nonFinalOrder[idx+1:])
 	s.nonFinalOrder[len(s.nonFinalOrder)-1] = storage.BlockRootHash{}
 	s.nonFinalOrder = s.nonFinalOrder[:len(s.nonFinalOrder)-1]
 	for i := idx; i < len(s.nonFinalOrder); i++ {
-		s.nonFinalOrderIndex[s.nonFinalOrder[i]] = i
+		*s.nonFinalOrderIndex[s.nonFinalOrder[i]] = i
 	}
 }
 

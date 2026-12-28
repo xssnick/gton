@@ -177,18 +177,9 @@ func (e *broadcastBlockCacheEntry) downloaded(defaultKind string) (*DownloadedBl
 		kind = defaultKind
 	}
 
-	proofRoot, err := parseDownloadedBlockProof(e.proofBOC)
-	if err != nil {
-		return nil, fmt.Errorf("decode cached %s proof: %w", kind, err)
-	}
-	downloaded, err := decodeRawDownloadedBlockWithShape(
-		kind,
-		cloneBlockID(e.block),
-		e.proofBOC,
-		e.blockBOC,
-		e.isLink,
-		proofRoot,
-		false,
+	downloaded, err := verifyDownloadedBlock(
+		kind, cloneBlockID(e.block), e.proofBOC, e.blockBOC, e.isLink,
+		blockDecodeOptions{skipStateUpdateValidation: true},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("decode cached %s block: %w", kind, err)

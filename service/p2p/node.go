@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,7 +83,8 @@ type Node struct {
 	publicRelayCounts             [2][2]publicRelayCounters
 	publicRelayExternal           [3]atomic.Uint64
 	validatorOrCollator           bool
-	protectedUntil                atomic.Int64
+	collatorADNLID                PeerID
+	isolatedRegistry              *ProtectedOverlayRegistry // guarded by fastSyncStateMx
 	publicDisabledUntil           atomic.Int64
 	publicPaused                  atomic.Bool
 	publicModeWake                chan struct{}
@@ -226,6 +228,10 @@ type Node struct {
 	stateCellImportSlot       chan struct{}
 	stateSplitPartDecodeSlot  chan struct{}
 	customOverlays            []CustomOverlayConfig
+	// customQUICEndpoints holds the configured addresses of the members of the
+	// joined custom overlays. It is complete before the network starts and
+	// empty on the dedicated consensus network, which joins none of them.
+	customQUICEndpoints map[PeerID]netip.AddrPort
 
 	// Serialize protected membership updates and subscription reconciliation.
 	fastSyncStateMx sync.Mutex
@@ -373,6 +379,7 @@ func New(opts Options) (*Node, error) {
 		publicRebroadcastFanout:       opts.PublicRebroadcastFanout,
 		plumtreeStatsFile:             opts.PlumtreeStatsFile,
 		validatorOrCollator:           opts.ValidatorOrCollator,
+		collatorADNLID:                opts.CollatorADNLID,
 		publicModeWake:                make(chan struct{}, 1),
 		localExternalFanout:           localExternalFanout,
 		relayEgress:                   newRelayEgressBudget(relayEgressBits, time.Now()),

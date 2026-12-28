@@ -117,7 +117,7 @@ func (n *Node) runDHTServerPublishLoop(ctx context.Context, addrList address.Lis
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if n.IsOffline() {
+			if n.IsOffline() || n.dhtGateway.WaitNetworkEnabled(ctx) != nil {
 				return
 			}
 			delay := publicAnnounceTTL / 2
@@ -134,7 +134,7 @@ func (n *Node) publishDHTServerAddress(ctx context.Context, addrList address.Lis
 	if n.IsOffline() {
 		return ErrOffline
 	}
-	if n.dhtServer == nil || len(n.dhtPrivKey) == 0 {
+	if n.dhtServer == nil || len(n.dhtPrivKey) == 0 || !n.dhtGateway.NetworkEnabled() {
 		return nil
 	}
 

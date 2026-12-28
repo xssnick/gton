@@ -39,6 +39,9 @@ type Store interface {
 	CurrentMasterchainInfo(ctx context.Context) (ton.BlockIDExt, []byte, uint32, error)
 	MasterchainSeqnoReady(seqno uint32) bool
 	WaitMasterchainSeqno(ctx context.Context, seqno uint32, timeout time.Duration) error
+	// NonfinalPendingShardBlocks returns the pending signed blocks first. The
+	// second result, unsigned candidates, is never served: the signature stays
+	// as released Store implementations have it.
 	NonfinalPendingShardBlocks(filter *storage.ShardKey) ([]ton.BlockIDExt, []ton.BlockIDExt)
 }
 

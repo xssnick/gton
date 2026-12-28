@@ -16,9 +16,11 @@ type pipelineHooks struct {
 	acceptingHooks
 }
 
-func (*pipelineHooks) ValidateCandidate(_ *Candidate, done func(error)) { done(nil) }
-func (*pipelineHooks) StoreCandidate(_ *Candidate, done func(error))    { done(nil) }
-func (*pipelineHooks) HandleWindow(Window)                              {}
+func (*pipelineHooks) ValidateCandidate(_ context.Context, _ *Candidate, done func(error)) {
+	done(nil)
+}
+func (*pipelineHooks) StoreCandidate(_ *Candidate, done func(error)) { done(nil) }
+func (*pipelineHooks) HandleWindow(Window)                           {}
 
 type pipelineSlot struct {
 	cand  *Candidate

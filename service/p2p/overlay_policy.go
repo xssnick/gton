@@ -136,6 +136,13 @@ func (spec *overlaySpec) usesFastSyncPeerGossip() bool {
 	return spec.Kind == overlayKindFastSync
 }
 
+// membersMayLackRegistryAddress reports whether the roster comes from the
+// operator's config rather than from on-chain data, so a member can be unknown
+// to the registry and needs a configured endpoint once discovery is off.
+func (spec *overlaySpec) membersMayLackRegistryAddress() bool {
+	return spec.Kind == overlayKindCustomFixed
+}
+
 // runsFixedPeerProbes reports whether the overlay.Ping watchdog and its ADNL
 // soft/hard transport recovery run here. A roster peer may carry no organic
 // outbound traffic for hours, so nothing else would ever notice its pair died.

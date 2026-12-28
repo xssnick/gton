@@ -52,11 +52,8 @@ func routedDeltasFromBlockRoot(
 		seqno:    ref.Seqno,
 		startLT:  startLT,
 	}
-	// Borrowed: this walk runs on every applied block and reads nothing past
-	// the callback, so the materializing form's owned key cell and value slice
-	// per leaf were pure waste. item.Value is already this callback's own copy.
-	err = dict.ForEachBorrowed(false, false, func(item cell.AugDictItemView) error {
-		v := item.Value
+
+	err = dict.ForEachValueBorrowed(func(v cell.Slice) error {
 		tag, err := v.LoadUInt(3)
 		if err != nil {
 			return fmt.Errorf("cannot load OutMsg tag: %w", err)

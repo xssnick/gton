@@ -12,6 +12,8 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/xssnick/gton/service/archive/packfile"
 	"github.com/xssnick/gton/service/storage"
@@ -66,11 +68,23 @@ func TestImportBytesStoresInlineBlocks(t *testing.T) {
 		t.Fatalf("read test package: %v", err)
 	}
 
-	imported, err := newTestArchiveImporter(t).ImportBytes(context.Background(), &Downloaded{
-		MasterchainSeqno: 100,
-		ArchiveID:        778,
-		Shard:            ShardID{Workchain: 0, Shard: topShard},
-	}, data)
+	// A real preparation can complete within a single clock tick. Give the
+	// worker an exact duration without introducing a wall-clock delay.
+	const elapsed = 7 * time.Millisecond
+	var imported *Imported
+	synctest.Test(t, func(t *testing.T) {
+		importer := newImporter(importedBlockPrepareParallelism(), func(id ton.BlockIDExt, b []byte) (PreparedBlock, error) {
+			time.Sleep(elapsed)
+			return prepareImportedBlock(id, b)
+		})
+		defer importer.Close()
+
+		imported, err = importer.ImportBytes(t.Context(), &Downloaded{
+			MasterchainSeqno: 100,
+			ArchiveID:        778,
+			Shard:            ShardID{Workchain: 0, Shard: topShard},
+		}, data)
+	})
 	if err != nil {
 		t.Fatalf("stream import archive: %v", err)
 	}
@@ -83,8 +97,8 @@ func TestImportBytesStoresInlineBlocks(t *testing.T) {
 	if imported.Stats.StateUpdateCells == 0 {
 		t.Fatal("expected prepared state update cells")
 	}
-	if imported.Stats.BlockPrepareElapsed <= 0 {
-		t.Fatal("expected block prepare timing")
+	if got := imported.Stats.BlockPrepareElapsed; got != elapsed {
+		t.Fatalf("block prepare timing = %v, want %v", got, elapsed)
 	}
 	full := imported.FullBlocks[0]
 	if string(full.Block) != string(blockData) || string(full.Proof) != string([]byte{0x12, 0x02}) {

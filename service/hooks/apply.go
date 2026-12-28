@@ -92,6 +92,15 @@ type ExternalMessageEvent struct {
 
 type BlockReceivedEvent struct {
 	// IsSigned is true for signed block artifacts and downloaded/imported full blocks.
+	//
+	// It is false for an unsigned block candidate and for a block known only
+	// by a verified notarization certificate, and the two differ in what the
+	// Store serves for the block. An unsigned candidate normally has no state
+	// in the Store, because nothing vouches for the state its update names; the
+	// exception is a candidate that a verified shard top description already
+	// covers. That one and a verified notarized block are published to the
+	// non-final view before this event, so a node that keeps that view serves
+	// their state by block id.
 	IsSigned bool
 	// BlockBOC is the raw received block BOC bytes.
 	BlockBOC []byte

@@ -27,18 +27,14 @@ func stateRootHashFromBlock(id ton.BlockIDExt, root *cell.Cell) ([]byte, error) 
 	if err != nil {
 		return nil, fmt.Errorf("block %s has no state update: %w", storage.FormatBlockRef(id), err)
 	}
-	updateLoader, err := update.BeginParse()
+
+	// The level-0 view covers a root that is an unwrapped block proof.
+	header, err := cell.UnpackMerkleUpdateHeader(update.Virtualize(0))
 	if err != nil {
-		return nil, fmt.Errorf("load block state update %s: %w", storage.FormatBlockRef(id), err)
+		return nil, fmt.Errorf("read block state update header %s: %w", storage.FormatBlockRef(id), err)
 	}
 
-	nextState, err := updateLoader.PeekRefCellAt(1)
-	if err != nil {
-		return nil, fmt.Errorf("load block state update target %s: %w", storage.FormatBlockRef(id), err)
-	}
-
-	hash := nextState.HashKeyAt(0)
-	return bytes.Clone(hash[:]), nil
+	return bytes.Clone(header.NewHash[:]), nil
 }
 
 func accountStateProofAndCell(stateRoot *cell.Cell, accountID []byte) (*cell.Cell, *cell.Cell, error) {

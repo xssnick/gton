@@ -191,12 +191,7 @@ func (s *Store) saveCellsInGeneration(ctx context.Context, generation uint64, re
 		})
 	}
 
-	_, err := s.saveCellRecordBatch(ctx, encoded, true, generation, true)
-	return err
-}
-
-func (s *Store) saveEncodedCellsInGeneration(ctx context.Context, generation uint64, records []storage.EncodedCellRecord, sync bool) error {
-	_, err := s.saveCellRecordBatch(ctx, records, sync, generation, true)
+	_, err := s.saveCellRecordSet(ctx, storage.NewStateCellRecords(encoded), true, generation, true)
 	return err
 }
 
@@ -212,10 +207,6 @@ func (s *Store) savePreparedStateCellRecords(ctx context.Context, records storag
 		return stateCellSaveStats{}, err
 	}
 	return stateCellSaveStats{applied: stats.written > 0}, nil
-}
-
-func (s *Store) saveCellRecordBatch(ctx context.Context, records []storage.EncodedCellRecord, sync bool, generation uint64, dedupe bool) (cellRecordBatchStats, error) {
-	return s.saveCellRecordSet(ctx, storage.NewStateCellRecords(records), sync, generation, dedupe)
 }
 
 // stateCellSaveShardedMinRecords is the record count at which saveCellRecordSet

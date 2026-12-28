@@ -66,9 +66,9 @@ func TestSetFastSyncOverlaysReconcilesValidatorShards(t *testing.T) {
 			t.Fatalf("%s FastSync transport flags = %+v", name, sub.spec)
 		}
 		if sub.spec.ProtoVersionMajor != 3 ||
-			sub.spec.ProtoVersionMinor != 4 {
+			sub.spec.ProtoVersionMinor != 5 {
 			t.Fatalf(
-				"%s FastSync protocol version = %d.%d, want 3.4",
+				"%s FastSync protocol version = %d.%d, want 3.5",
 				name,
 				sub.spec.ProtoVersionMajor,
 				sub.spec.ProtoVersionMinor,
@@ -245,8 +245,8 @@ func TestFastSyncWarmupPromotesLearnedPeerBeforeExchange(t *testing.T) {
 				)
 			}
 			*capabilities = Capabilities{
-				VersionMajor: 3,
-				VersionMinor: 3,
+				VersionMajor: minPeerProtoVersionMajor,
+				VersionMinor: minPeerProtoVersionMinor,
 			}
 			return nil
 		},
@@ -374,8 +374,8 @@ func TestFastSyncQueryTimeoutCoalescesCapabilityPing(t *testing.T) {
 			case <-release:
 			}
 			*capabilities = Capabilities{
-				VersionMajor: 3,
-				VersionMinor: 3,
+				VersionMajor: minPeerProtoVersionMajor,
+				VersionMinor: minPeerProtoVersionMinor,
 			}
 			return nil
 		},

@@ -55,7 +55,7 @@ func TestDescriptorBatchRejectsDuplicateMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := &collation{limits: newBlockLimitStatus(blockLimits{}, 0, nil, 0, 0)}
+	c := &collation{limits: newBlockLimitStatus(blockLimits{}, 0, nil, 0, 0, false)}
 	var batch descriptorBatch
 	for range 2 {
 		if err := c.insert(&batch, msg, value); err != nil {
@@ -73,7 +73,7 @@ func TestDescriptorBatchRejectsDuplicateMessage(t *testing.T) {
 
 	// And against what the dictionary already holds, not just within the batch.
 	var first descriptorBatch
-	c.limits = newBlockLimitStatus(blockLimits{}, 0, nil, 0, 0)
+	c.limits = newBlockLimitStatus(blockLimits{}, 0, nil, 0, 0, false)
 	if err = c.insert(&first, msg, value); err != nil {
 		t.Fatal(err)
 	}

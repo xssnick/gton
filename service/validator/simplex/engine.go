@@ -416,6 +416,7 @@ func (e *Engine) Start() error {
 // ignored. The storage owner drains accepted writes during shutdown.
 func (e *Engine) Stop() {
 	e.stopped = true
+	e.abandonValidations()
 	e.parentWaits = nil
 	e.drain = nil
 	e.pending = nil
@@ -488,6 +489,7 @@ func (e *Engine) fatal(err error) {
 	}
 	e.fatalErr = err
 	e.log.Warn().Msgf("fatal session error: %v", err)
+	e.abandonValidations()
 	// Fail closed: drop everything queued, deliver only the fatal signal.
 	e.pending = nil
 	e.drain = nil

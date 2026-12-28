@@ -91,7 +91,7 @@ func TestStatsFromDownloadedBlockFixture(t *testing.T) {
 		t.Fatalf("expected positive transaction count, got %d", stats.Transactions)
 	}
 
-	txCount, err := tnstore.BlockTransactionCountFromBlockData(blockID, blockData)
+	txCount, err := tnstore.BlockTransactionCountFromBlockCell(blockID, blockCell)
 	if err != nil {
 		t.Fatalf("count block transactions: %v", err)
 	}

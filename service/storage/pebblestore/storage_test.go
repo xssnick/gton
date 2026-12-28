@@ -3193,7 +3193,7 @@ func TestSwitchCellGenerationDoesNotRewriteCurrentStateMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("select cell generation: %v", err)
 	}
-	if err = generationCells.SaveEncoded(ctx, mustReachableEncodedRecords(t, candidateRoot), true); err != nil {
+	if err = generationCells.SaveEncoded(ctx, storage.NewStateCellRecords(mustReachableEncodedRecords(t, candidateRoot)), true); err != nil {
 		t.Fatalf("save candidate cells: %v", err)
 	}
 	candidateState := blockStateWithRoot(block, candidateRoot)
@@ -3269,7 +3269,7 @@ func TestSwitchCellGenerationRejectsDurableRootMismatch(t *testing.T) {
 		t.Fatalf("select cell generation: %v", err)
 	}
 	candidateRoot := cell.BeginCell().MustStoreUInt(0xbb, 8).EndCell()
-	if err = generationCells.SaveEncoded(ctx, mustReachableEncodedRecords(t, candidateRoot), true); err != nil {
+	if err = generationCells.SaveEncoded(ctx, storage.NewStateCellRecords(mustReachableEncodedRecords(t, candidateRoot)), true); err != nil {
 		t.Fatalf("save candidate cells: %v", err)
 	}
 	candidateState := blockStateWithRoot(block, candidateRoot)
@@ -3879,7 +3879,7 @@ func TestCellGenerationHandleKeepsRequestedGenerationAfterSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("select new cell generation: %v", err)
 	}
-	if err = newCells.SaveEncoded(ctx, mustReachableEncodedRecords(t, newRoot), true); err != nil {
+	if err = newCells.SaveEncoded(ctx, storage.NewStateCellRecords(mustReachableEncodedRecords(t, newRoot)), true); err != nil {
 		t.Fatalf("save candidate root cells: %v", err)
 	}
 
@@ -4111,7 +4111,7 @@ func TestSwitchCellGenerationRejectsUnflushedCandidateCells(t *testing.T) {
 		t.Fatalf("select cell generation: %v", err)
 	}
 	newRoot := cell.BeginCell().MustStoreUInt(0x20, 8).EndCell()
-	if err = generationCells.SaveEncoded(ctx, mustReachableEncodedRecords(t, newRoot), false); err != nil {
+	if err = generationCells.SaveEncoded(ctx, storage.NewStateCellRecords(mustReachableEncodedRecords(t, newRoot)), false); err != nil {
 		t.Fatalf("save unflushed candidate cells: %v", err)
 	}
 	newState := blockStateWithRoot(newBlock, newRoot)

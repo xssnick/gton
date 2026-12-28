@@ -123,7 +123,7 @@ func testValidatedSuccessor(state *ChainState, artifact *CandidateArtifact) Cand
 	// The capsule the verifier hands back in production; without it the
 	// announced apply below would take the plain path and the fixture would
 	// stop standing for the code it mirrors.
-	prepared, err := cell.PrepareMerkleUpdatePlanned(update)
+	prepared, err := collator.PrepareStateUpdate(update, true)
 	if err != nil {
 		panic(err)
 	}
@@ -246,9 +246,10 @@ func TestChainStateTipCarriesItsParsedBlock(t *testing.T) {
 	}
 
 	// And a level-bearing state, which is not a source ApplyMerkleUpdate can
-	// walk either. Note what neither case proves: a proof virtualized into an
-	// ordinary tree is level 0 and not special, so passing here says nothing
-	// about the tip state being a full live tree.
+	// walk either. A proof body virtualized into an ordinary-looking level-0
+	// tree passes this half and the one above; the view check that refuses it
+	// is pinned by TestCompactApplyOverANarrowParentIsExcludedByConstruction,
+	// together with what no check here can see.
 	pruned, err := cell.CreatePrunedBranch(
 		cell.BeginCell().MustStoreRef(cell.BeginCell().EndCell()).EndCell(),
 		1,

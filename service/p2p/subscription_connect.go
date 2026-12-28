@@ -74,6 +74,10 @@ func (s *overlaySubscription) connectOverlayNode(ctx context.Context, node overl
 	// live tier may still dial an eligible replacement; attachPooledPeer repeats
 	// the selection under the same lock before it commits the swap.
 	s.mx.Lock()
+	if s.publicIPFullLocked(peerID, endpoint.quicAddr) {
+		s.mx.Unlock()
+		return false, nil
+	}
 	// Proven: the endpoint came from this peer's own signed DHT record and the
 	// dial is our decision, not something a gossip flood can drive.
 	s.rememberDirectoryPeerLocked(
@@ -130,6 +134,10 @@ func (s *overlaySubscription) resolvePeerEndpoint(ctx context.Context, id PeerID
 }
 
 func (s *overlaySubscription) connectFixedNode(ctx context.Context, nodeID PeerID) (bool, error) {
+	if s.node.usesCustomQUICEndpoint(nodeID) {
+		return s.connectConfiguredNode(ctx, nodeID)
+	}
+
 	addrList, pub, err := s.node.resolvePeerAddresses(ctx, nodeID)
 	if err != nil {
 		return false, fmt.Errorf("find ADNL addresses: %w", err)
@@ -153,6 +161,24 @@ func (s *overlaySubscription) connectFixedNode(ctx context.Context, nodeID PeerI
 	if s.spec.UseQUIC && endpoint.quicAddr == "" {
 		return false, errQUICRouteMissing
 	}
+	return s.attachFixedNode(nodeID, endpoint, pub)
+}
+
+// connectConfiguredNode attaches a custom overlay member known by its
+// configured endpoint. The config carries no public key and discovery is not
+// consulted for such a member, so the QUIC handshake supplies the key.
+func (s *overlaySubscription) connectConfiguredNode(ctx context.Context, nodeID PeerID) (bool, error) {
+	path := quicPeerPath{node: s.node, id: nodeID, route: s.node.peerRoutes.Get(nodeID)}
+	peer, err := path.dialForMessage(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	endpoint := peerEndpoint{quicAddr: s.node.customQUICEndpoints[nodeID].String()}
+	return s.attachFixedNode(nodeID, endpoint, peer.PeerKey())
+}
+
+func (s *overlaySubscription) attachFixedNode(nodeID PeerID, endpoint peerEndpoint, pub ed25519.PublicKey) (bool, error) {
 	pooled, releaseEndpoint, err := s.node.acquirePeerEndpoint(nodeID, endpoint, pub)
 	if err != nil {
 		return false, fmt.Errorf("connect fixed node endpoint: %w", err)
@@ -285,6 +311,11 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 		return false
 	}
 
+	if !pooled.route.QUICAddressStale() && s.publicIPFullLocked(pooled.id, pooled.route.QUICAddress()) {
+		s.mx.Unlock()
+		return false
+	}
+
 	var evicted *overlayPeer
 	var evictID PeerID
 	if len(s.peers) >= s.livePeerLimit() {
@@ -313,9 +344,8 @@ func (s *overlaySubscription) attachPooledPeer(pooled *pooledPeer, announced *ov
 		evicted = s.peers[evictID]
 		delete(s.peers, evictID)
 		s.removeNeighbourLocked(evictID)
-		// Demotion, not amnesia: the directory row stays, so the peer is still
-		// advertised, still a promotion candidate, and still served through the
-		// detached query path.
+		// Retain the directory row for rediscovery. It must pass a new probe
+		// before we can advertise it again.
 		s.markDirectoryLiveLocked(evictID, false)
 	}
 	if s.spec.peersStartPending() || (s.fastSync != nil && !fixedMember) {

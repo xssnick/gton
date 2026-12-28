@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/xssnick/gton/service/blockproof"
 	tnstore "github.com/xssnick/gton/service/storage"
@@ -20,17 +21,12 @@ import (
 func (n *Node) decodeDownloadedBlock(resp tl.Serializable) (*DownloadedBlock, error) {
 	switch data := resp.(type) {
 	case tonnodeapi.DataFull:
-		downloaded, err := decodeRawDownloadedBlock("tonNode.dataFull", data.ID, data.Proof, data.Block, data.IsLink)
-		if err == nil || !n.IsHardfork(data.ID) {
-			return downloaded, err
-		}
-		return decodeRawDownloadedHardforkBlock("tonNode.dataFull", data.ID, data.Proof, data.Block, data.IsLink, err)
+		return verifyDownloadedBlock(
+			"tonNode.dataFull", data.ID, data.Proof, data.Block, data.IsLink,
+			blockDecodeOptions{allowHardfork: n.IsHardfork(data.ID)},
+		)
 	case DataFullCompressed:
-		downloaded, err := decodeCompressedBlock(data)
-		if err == nil || !n.IsHardfork(data.ID) {
-			return downloaded, err
-		}
-		return decodeCompressedHardforkBlock(data, err)
+		return decodeCompressedBlock(data, n.IsHardfork(data.ID))
 	case DataFullCompressedV2:
 		return decodeCompressedBlockV2(data, n.IsHardfork(data.ID))
 	case tonnodeapi.DataFullEmpty:
@@ -40,11 +36,12 @@ func (n *Node) decodeDownloadedBlock(resp tl.Serializable) (*DownloadedBlock, er
 	}
 }
 
-func decodeCompressedBlock(data DataFullCompressed) (*DownloadedBlock, error) {
+func decodeCompressedBlock(data DataFullCompressed, allowHardfork bool) (*DownloadedBlock, error) {
 	decompressed, err := decompressLZ4Block(data.Compressed)
 	if err != nil {
 		return nil, fmt.Errorf("decompress tonNode.dataFullCompressed: %w", err)
 	}
+	defer decompressed.release()
 
 	roots, err := cell.FromBOCMultiRoot(decompressed)
 	if err != nil {
@@ -55,38 +52,21 @@ func decodeCompressedBlock(data DataFullCompressed) (*DownloadedBlock, error) {
 	}
 
 	proof := cell.ToBOCWithOptions([]*cell.Cell{roots[0]}, cell.BOCSerializeOptions{WithCRC32C: false})
-	block := serializeCompressedBlockRoot(roots[1])
+	block, err := cell.ToBlockBOC(roots[1], 0)
+	if err != nil {
+		return nil, fmt.Errorf("serialize tonNode.dataFullCompressed block: %w", err)
+	}
 
-	return newVerifiedDownloadedBlockWithProofShape(
-		"tonNode.dataFullCompressed",
-		data.ID,
-		proof,
-		block,
-		data.IsLink,
-		roots[0],
-		roots[1],
-		false,
+	return verifyDownloadedBlock(
+		"tonNode.dataFullCompressed", data.ID, proof, block, data.IsLink,
+		blockDecodeOptions{proofRoot: roots[0], blockRoot: roots[1], allowHardfork: allowHardfork},
 	)
 }
 
-func decodeCompressedHardforkBlock(data DataFullCompressed, cause error) (*DownloadedBlock, error) {
-	decompressed, err := decompressLZ4Block(data.Compressed)
-	if err != nil {
-		return nil, cause
-	}
-
-	roots, err := cell.FromBOCMultiRoot(decompressed)
-	if err != nil || len(roots) != 2 {
-		return nil, cause
-	}
-
-	proof := cell.ToBOCWithOptions([]*cell.Cell{roots[0]}, cell.BOCSerializeOptions{WithCRC32C: false})
-	block := serializeCompressedBlockRoot(roots[1])
-	return newVerifiedDownloadedHardforkBlock("tonNode.dataFullCompressed", data.ID, proof, block, data.IsLink, roots[0], roots[1], cause)
-}
-
-func decodeCompressedBlockV2(data DataFullCompressedV2, hardfork bool) (*DownloadedBlock, error) {
+func decodeCompressedBlockV2(data DataFullCompressedV2, allowHardfork bool) (*DownloadedBlock, error) {
 	const kind = "tonNode.dataFullCompressedV2"
+	// The proof has its own BoC. Reject a malformed one before paying for
+	// decompression, which is needed to recover the canonical file hash.
 	proof, err := parseDownloadedBlockProof(data.Proof)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s proof: %w", kind, err)
@@ -96,26 +76,19 @@ func decodeCompressedBlockV2(data DataFullCompressedV2, hardfork bool) (*Downloa
 		return nil, fmt.Errorf("decompress %s: %w", kind, err)
 	}
 
-	downloaded, err := newVerifiedDownloadedBlockWithProofShape(kind, data.ID, data.Proof, block, data.IsLink, proof, root, false)
-	if err == nil || !hardfork {
-		return downloaded, err
-	}
-	return newVerifiedDownloadedHardforkBlock(kind, data.ID, data.Proof, block, data.IsLink, proof, root, err)
+	return verifyDownloadedBlock(kind, data.ID, data.Proof, block, data.IsLink, blockDecodeOptions{proofRoot: proof, blockRoot: root, allowHardfork: allowHardfork})
 }
 
+// decompressNetworkBlock decompresses a block and recreates its file bytes in
+// the same pass. The serialization mode comes from the decompressed block's
+// own BlockInfo flag (reference block::serialize_block), never from the
+// config: the file hash in the block id covers exactly those bytes.
 func decompressNetworkBlock(data []byte) (*cell.Cell, []byte, error) {
 	if len(data) > 0 && cell.CompressionAlgorithm(data[0]) == cell.CompressionImprovedStructureLZ4WithState {
 		return nil, nil, errors.New("state-backed compression is unsupported for network blocks")
 	}
 
-	roots, boc, err := cell.DecompressBOCSerialized(data, maxDecompressedBlockSize, nil, compressedBlockRootSerializeOptions)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(roots) != 1 {
-		return nil, nil, fmt.Errorf("expected one block root, got %d", len(roots))
-	}
-	return roots[0], boc, nil
+	return cell.DecompressBlockBOC(data, maxDecompressedBlockSize, nil)
 }
 
 func validateDownloadedNextLink(previous *tnstore.BlockMeta, id ton.BlockIDExt, parents []ton.BlockIDExt) error {
@@ -200,45 +173,7 @@ func prevBlocksFromBlockProof(block ton.BlockIDExt, proofRoot *cell.Cell) ([]ton
 }
 
 func decodeRawDownloadedBlock(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool) (*DownloadedBlock, error) {
-	proofRoot, err := parseDownloadedBlockProof(proof)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s proof: %w", kind, err)
-	}
-	return decodeRawDownloadedBlockWithProofRoot(kind, id, proof, data, isLink, proofRoot)
-}
-
-func decodeRawDownloadedBlockWithProofRoot(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool, proofRoot *cell.Cell) (*DownloadedBlock, error) {
-	return decodeRawDownloadedBlockWithShape(kind, id, proof, data, isLink, proofRoot, true)
-}
-
-func decodeRawDownloadedBlockWithShape(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool, proofRoot *cell.Cell, validateStateUpdate bool) (*DownloadedBlock, error) {
-	blockRoot, err := parseDownloadedBlockData(data)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s block: %w", kind, err)
-	}
-	return newVerifiedDownloadedBlockWithShape(
-		kind,
-		id,
-		proof,
-		data,
-		isLink,
-		proofRoot,
-		blockRoot,
-		false,
-		validateStateUpdate,
-	)
-}
-
-func decodeRawDownloadedHardforkBlock(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool, cause error) (*DownloadedBlock, error) {
-	proofRoot, err := parseDownloadedBlockProof(proof)
-	if err != nil {
-		return nil, cause
-	}
-	blockRoot, err := parseDownloadedBlockData(data)
-	if err != nil {
-		return nil, cause
-	}
-	return newVerifiedDownloadedHardforkBlock(kind, id, proof, data, isLink, proofRoot, blockRoot, cause)
+	return verifyDownloadedBlock(kind, id, proof, data, isLink, blockDecodeOptions{})
 }
 
 func parseDownloadedBlockProof(proof []byte) (*cell.Cell, error) {
@@ -265,39 +200,60 @@ func parseDownloadedBlockData(data []byte) (*cell.Cell, error) {
 	return blockRoot, nil
 }
 
-func newVerifiedDownloadedHardforkBlock(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool, proofRoot *cell.Cell, blockRoot *cell.Cell, cause error) (*DownloadedBlock, error) {
-	downloaded, err := newVerifiedDownloadedBlockWithProofShape(kind, id, proof, data, isLink, proofRoot, blockRoot, true)
-	if err != nil {
-		return nil, fmt.Errorf("%v; hardfork decode: %w", cause, err)
-	}
-	return downloaded, nil
-}
-
-func newVerifiedDownloadedBlockWithProofShape(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool, proofRoot *cell.Cell, blockRoot *cell.Cell, hardfork bool) (*DownloadedBlock, error) {
-	return newVerifiedDownloadedBlockWithShape(kind, id, proof, data, isLink, proofRoot, blockRoot, hardfork, true)
-}
-
-// newVerifiedDownloadedBlockWithShape verifies and assembles a downloaded
-// block. validateStateUpdate runs the standalone merkle-update consistency
-// walk; broadcast decode paths skip it because the block content is anchored
-// by the root/file hash checks below plus validator signatures, and the apply
-// path re-validates the update against the actual previous state.
-func newVerifiedDownloadedBlockWithShape(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool, proofRoot *cell.Cell, blockRoot *cell.Cell, hardfork bool, validateStateUpdate bool) (*DownloadedBlock, error) {
-	if len(proof) == 0 {
-		return nil, fmt.Errorf("%s proof is empty", kind)
-	}
+// Check the canonical file bytes once, before parsing any raw BoC. Compressed
+// replies already supply the block root and may also supply a decoded proof.
+func checkDownloadedBlockFile(kind string, id ton.BlockIDExt, data []byte) error {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("%s block is empty", kind)
+		return fmt.Errorf("%s block is empty", kind)
+	}
+	if len(data) > maxFullBlockBytes {
+		return fmt.Errorf("%s block size too big (%d > %d)", kind, len(data), maxFullBlockBytes)
+	}
+	sum := sha256.Sum256(data)
+	if !bytes.Equal(sum[:], id.FileHash) {
+		return fmt.Errorf("%s %w for %s", kind, errBlockFileHashMismatch, tnstore.FormatBlockRef(id))
+	}
+	return nil
+}
+
+type blockDecodeOptions struct {
+	proofRoot, blockRoot      *cell.Cell
+	allowHardfork             bool
+	skipStateUpdateValidation bool
+}
+
+// Broadcasts skip the standalone update walk because the block is anchored
+// by the root/file hash checks below plus validator signatures. The apply path
+// does not re-validate the update: it checks the update's old-root hash and
+// depth against the actual previous state and takes the right side.
+func verifyDownloadedBlock(kind string, id ton.BlockIDExt, proof []byte, data []byte, isLink bool, opts blockDecodeOptions) (*DownloadedBlock, error) {
+	if err := checkDownloadedBlockFile(kind, id, data); err != nil {
+		return nil, err
 	}
 
 	var err error
-	if hardfork {
-		err = blockproof.CheckHardforkProofShape(id, proofRoot, isLink)
-	} else {
-		err = blockproof.CheckProofShape(id, proofRoot, isLink)
+	proofRoot, blockRoot := opts.proofRoot, opts.blockRoot
+	if proofRoot == nil {
+		proofRoot, err = parseDownloadedBlockProof(proof)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s proof: %w", kind, err)
+		}
 	}
-	if err != nil {
-		return nil, fmt.Errorf("%s proof shape: %w", kind, err)
+
+	// Only configured hardforks may have an unsigned masterchain proof.
+	// Reuse the decoded roots and file check for this one exception.
+	hardfork := false
+	if err = blockproof.CheckProofShape(id, proofRoot, isLink); err != nil {
+		if !opts.allowHardfork || blockproof.CheckHardforkProofShape(id, proofRoot, isLink) != nil {
+			return nil, fmt.Errorf("%s proof shape: %w", kind, err)
+		}
+		hardfork = true
+	}
+	if blockRoot == nil {
+		blockRoot, err = parseDownloadedBlockData(data)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s block: %w", kind, err)
+		}
 	}
 
 	effectiveRoot, err := effectiveDownloadedBlockRoot(id, isLink, blockRoot)
@@ -308,11 +264,6 @@ func newVerifiedDownloadedBlockWithShape(kind string, id ton.BlockIDExt, proof [
 	rootHash := effectiveRoot.HashKey()
 	if !bytes.Equal(rootHash[:], id.RootHash) {
 		return nil, fmt.Errorf("%s root hash mismatch for %s", kind, tnstore.FormatBlockRef(id))
-	}
-
-	sum := sha256.Sum256(data)
-	if !bytes.Equal(sum[:], id.FileHash) {
-		return nil, fmt.Errorf("%s file hash mismatch for %s", kind, tnstore.FormatBlockRef(id))
 	}
 
 	parsed, err := tnstore.ParseVerifiedBlockCell(id, effectiveRoot)
@@ -327,8 +278,16 @@ func newVerifiedDownloadedBlockWithShape(kind string, id ton.BlockIDExt, proof [
 	if parsed.StateUpdate == nil {
 		return nil, fmt.Errorf("%s block %s has no state update", kind, tnstore.FormatBlockRef(id))
 	}
-	if validateStateUpdate {
-		if err := cell.ValidateMerkleUpdate(parsed.StateUpdate); err != nil {
+	if !opts.skipStateUpdateValidation {
+		// A compact update gets its header checked here and nothing more, and
+		// nothing later walks it either: the sync apply is walk-free for both
+		// formats (old-root hash and depth against the previous state, then
+		// the right subtree is taken, as in the reference build_next_state).
+		// What vouches for a compact block's cells is that its root hash is
+		// bound to the verified chain before apply — validator signatures or
+		// the proof chain for a masterchain block, the shard hashes of an
+		// applied masterchain block for a shard block — not a re-apply.
+		if _, err = tnstore.ValidateStateUpdateWithoutParent(parsed.StateUpdate); err != nil {
 			return nil, fmt.Errorf("%s validate state update %s: %w", kind, tnstore.FormatBlockRef(id), err)
 		}
 	}
@@ -368,47 +327,45 @@ func effectiveDownloadedBlockRoot(id ton.BlockIDExt, isLink bool, root *cell.Cel
 	return unwrapped, nil
 }
 
-func decompressLZ4Block(data []byte) ([]byte, error) {
-	// blocks compress roughly 2-4x, so 4x the compressed size lands within
-	// one attempt for almost every payload; every retry re-decodes the whole
-	// prefix, so undershooting is far more expensive than overshooting
-	size := 1 << 20
-	if estimated := 4 * len(data); estimated > size {
-		size = estimated
-	}
-	if size > maxDecompressedBlockSize {
-		size = maxDecompressedBlockSize
-	}
+// Keep the initial budget generous: a short destination makes LZ4 decode the
+// same prefix twice. Reuse only this common size so larger blocks age out.
+const lz4BlockBufferSize = 1 << 20
 
+var lz4BlockBuffers = sync.Pool{New: func() any { return new([lz4BlockBufferSize]byte) }}
+
+// The BOC and TL parsers used on this slice copy what they keep, so nothing a
+// decoder returns aliases it. Release the slice only after parsing is done.
+type decompressedLZ4Block []byte
+
+func (b decompressedLZ4Block) release() {
+	if cap(b) == lz4BlockBufferSize {
+		lz4BlockBuffers.Put((*[lz4BlockBufferSize]byte)(b[:lz4BlockBufferSize]))
+	}
+}
+
+func decompressLZ4Block(data []byte) (decompressedLZ4Block, error) {
+	size := min(maxDecompressedBlockSize, max(lz4BlockBufferSize, 4*len(data)))
 	for {
-		buf := make([]byte, size)
+		var buf decompressedLZ4Block
+		if size == lz4BlockBufferSize {
+			buf = lz4BlockBuffers.Get().(*[lz4BlockBufferSize]byte)[:]
+		} else {
+			buf = make([]byte, size)
+		}
+
 		n, err := lz4.UncompressBlock(data, buf)
-		switch {
-		case err == nil:
+		if err == nil {
 			return buf[:n], nil
-		case !errors.Is(err, lz4.ErrInvalidSourceShortBuffer):
+		}
+		buf.release()
+
+		if !errors.Is(err, lz4.ErrInvalidSourceShortBuffer) {
 			return nil, err
-		case size == maxDecompressedBlockSize:
+		}
+		if size == maxDecompressedBlockSize {
 			return nil, fmt.Errorf("decompressed data exceeds %d bytes", maxDecompressedBlockSize)
 		}
 
-		size *= 4
-		if size > maxDecompressedBlockSize {
-			size = maxDecompressedBlockSize
-		}
+		size = min(maxDecompressedBlockSize, size*4)
 	}
-}
-
-// compressedBlockRootSerializeOptions reproduce reference
-// std_boc_serialize(root, 31). The reference does not mark the root for a top
-// hash, so WithTopHash intentionally remains disabled.
-var compressedBlockRootSerializeOptions = cell.BOCSerializeOptions{
-	WithCRC32C:    true,
-	WithIndex:     true,
-	WithCacheBits: true,
-	WithIntHashes: true,
-}
-
-func serializeCompressedBlockRoot(root *cell.Cell) []byte {
-	return root.ToBOCWithOptions(compressedBlockRootSerializeOptions)
 }

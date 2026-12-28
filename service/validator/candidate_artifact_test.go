@@ -948,3 +948,25 @@ func TestRestoredLegacyCandidateIsMigratedBeforeServing(t *testing.T) {
 		t.Fatalf("unexpected migrated record: legacy=%v saves=%d err=%v", saved.LegacyWire, storage.saveCount(), err)
 	}
 }
+
+func TestCandidateSourceCheckedBeforeDecompression(t *testing.T) {
+	codec := receiveFixtureCodec(t, 2)
+	src := make([]byte, 32)
+	src[31] = 1
+	for _, input := range []tl.Serializable{
+		simplex.ValidatorSessionCompressedCandidate{
+			Source: src, RootHash: make([]byte, 32), DecompressedSize: 4096, Data: []byte{0xff},
+		},
+		simplex.ValidatorSessionCompressedCandidateV2{
+			Source: src, RootHash: make([]byte, 32), Data: []byte{0xff},
+		},
+	} {
+		wire, err := tl.Serialize(input, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = codec.decodePayload(wire); err == nil || !strings.Contains(err.Error(), "source must be zero") {
+			t.Fatalf("%T with invalid source and corrupt payload: %v", input, err)
+		}
+	}
+}

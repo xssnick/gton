@@ -109,7 +109,7 @@ func TestCandidateRejectsNonzeroBlockRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := candidateTestRawCollatedRoot(t)
-	_, err = codec.finishPayload(make([]byte, 32), 1, raw.Hash(), []*cell.Cell{raw}, 0)
+	_, err = codec.finishPayload(1, raw.Hash(), []*cell.Cell{raw}, 0)
 	if err == nil || !strings.Contains(err.Error(), "block root has non-zero level") {
 		t.Fatalf("error=%v", err)
 	}

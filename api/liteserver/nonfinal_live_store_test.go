@@ -34,15 +34,15 @@ func TestLiveStoreNonfinalPublishesGaplessCellCache(t *testing.T) {
 	childState := cell.BeginCell().MustStoreUInt(0x22, 8).MustStoreRef(prunedSharedBranch).EndCell()
 	child := testNonfinalArtifact(t, 0, masterchainShard, 12, childState, parent.Block)
 
-	if err := live.PublishNonfinalBlockArtifacts(child, storage.LiveBlockNonfinalCandidate); err != nil {
-		t.Fatalf("publish child first: %v", err)
+	if err := live.PublishNonfinalBlockArtifacts(child, storage.LiveBlockNonfinalNotarized); err != nil {
+		t.Fatalf("publish child notarized first: %v", err)
 	}
 	if err := live.PublishNonfinalBlockArtifacts(child, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish child signed first: %v", err)
 	}
-	signed, candidates := live.NonfinalPendingShardBlocks(nil)
-	if len(signed) != 0 || len(candidates) != 0 {
-		t.Fatalf("out-of-order child became visible: signed=%d candidates=%d", len(signed), len(candidates))
+	signed := testNonfinalSignedPending(t, live)
+	if len(signed) != 0 {
+		t.Fatalf("out-of-order child became visible: signed=%d", len(signed))
 	}
 	if _, err := live.BlockState(context.Background(), child.Block); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("out-of-order child state err = %v, want ErrNotFound", err)
@@ -51,12 +51,9 @@ func TestLiveStoreNonfinalPublishesGaplessCellCache(t *testing.T) {
 	if err := live.PublishNonfinalBlockArtifacts(parent, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish parent: %v", err)
 	}
-	signed, candidates = live.NonfinalPendingShardBlocks(nil)
+	signed = testNonfinalSignedPending(t, live)
 	if len(signed) != 2 || !blockproof.BlockIDEqual(signed[0], parent.Block) || !blockproof.BlockIDEqual(signed[1], child.Block) {
 		t.Fatalf("signed pending = %+v, want parent and child", signed)
-	}
-	if len(candidates) != 1 || !blockproof.BlockIDEqual(candidates[0], child.Block) {
-		t.Fatalf("candidate pending = %+v, want child", candidates)
 	}
 
 	state, err := live.BlockState(context.Background(), child.Block)
@@ -97,12 +94,9 @@ func TestLiveStoreNonfinalPublishesGaplessCellCache(t *testing.T) {
 	})
 	store.cells[sharedBranch.HashKey()] = sharedBranch
 
-	signed, candidates = live.NonfinalPendingShardBlocks(nil)
+	signed = testNonfinalSignedPending(t, live)
 	if len(signed) != 1 || !blockproof.BlockIDEqual(signed[0], child.Block) {
 		t.Fatalf("signed pending after parent cleanup = %+v, want child", signed)
-	}
-	if len(candidates) != 1 || !blockproof.BlockIDEqual(candidates[0], child.Block) {
-		t.Fatalf("candidate pending after parent cleanup = %+v, want child", candidates)
 	}
 	state, err = live.BlockState(context.Background(), child.Block)
 	if err != nil {
@@ -143,13 +137,13 @@ func TestLiveStoreNonfinalPrunedDependencyUsesExactCellKey(t *testing.T) {
 
 	stateRoot := cell.BeginCell().MustStoreUInt(0x23, 8).MustStoreRef(prunedSharedBranch).EndCell()
 	pending := testNonfinalArtifact(t, 0, masterchainShard, 11, stateRoot, base.Block)
-	if err = live.PublishNonfinalBlockArtifacts(pending, storage.LiveBlockNonfinalCandidate); err != nil {
+	if err = live.PublishNonfinalBlockArtifacts(pending, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish pending: %v", err)
 	}
 
-	_, candidates := live.NonfinalPendingShardBlocks(nil)
-	if len(candidates) != 1 || !blockproof.BlockIDEqual(candidates[0], pending.Block) {
-		t.Fatalf("candidate pending = %+v, want pending", candidates)
+	signed := testNonfinalSignedPending(t, live)
+	if len(signed) != 1 || !blockproof.BlockIDEqual(signed[0], pending.Block) {
+		t.Fatalf("signed pending = %+v, want pending", signed)
 	}
 
 	state, err := live.BlockState(context.Background(), pending.Block)
@@ -200,7 +194,7 @@ func TestLiveStoreNonfinalUsesConfiguredCellLoaderBeforeStore(t *testing.T) {
 
 	stateRoot := cell.BeginCell().MustStoreUInt(0x24, 8).MustStoreRef(prunedSharedBranch).EndCell()
 	pending := testNonfinalArtifact(t, 0, masterchainShard, 11, stateRoot, base.Block)
-	if err = live.PublishNonfinalBlockArtifacts(pending, storage.LiveBlockNonfinalCandidate); err != nil {
+	if err = live.PublishNonfinalBlockArtifacts(pending, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish pending: %v", err)
 	}
 
@@ -350,7 +344,7 @@ func TestLiveStoreNonfinalUsesStateUpdateLazyOverlay(t *testing.T) {
 		BlockData: testBlockBOC(pendingRoot),
 	}
 
-	if err := live.PublishNonfinalBlockArtifacts(pending, storage.LiveBlockNonfinalCandidate); err != nil {
+	if err := live.PublishNonfinalBlockArtifacts(pending, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish pending: %v", err)
 	}
 
@@ -387,7 +381,7 @@ func TestLiveStoreNonfinalRejectsStateUpdateFromDifferentPreviousRoot(t *testing
 		Block:     pendingBlock,
 		Root:      pendingRoot,
 		BlockData: testBlockBOC(pendingRoot),
-	}, storage.LiveBlockNonfinalCandidate)
+	}, storage.LiveBlockNonfinalSigned)
 	if err == nil {
 		t.Fatal("publish non-final block with wrong update source succeeded")
 	}
@@ -395,9 +389,8 @@ func TestLiveStoreNonfinalRejectsStateUpdateFromDifferentPreviousRoot(t *testing
 	if _, err = live.BlockState(context.Background(), pendingBlock); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("wrong-source pending state err = %v, want ErrNotFound", err)
 	}
-	signed, candidates := live.NonfinalPendingShardBlocks(nil)
-	if len(signed) != 0 || len(candidates) != 0 {
-		t.Fatalf("wrong-source pending became visible: signed=%d candidates=%d", len(signed), len(candidates))
+	if signed := testNonfinalSignedPending(t, live); len(signed) != 0 {
+		t.Fatalf("wrong-source pending became visible: signed=%d", len(signed))
 	}
 }
 
@@ -495,9 +488,9 @@ func TestLiveStoreNonfinalWaitsBeforePreparingStateUpdate(t *testing.T) {
 		Block:     childBlock,
 		Root:      childRoot,
 		BlockData: testBlockBOC(childRoot),
-		// Readiness must be checked before standalone validation. This invalid
+		// Readiness must be checked before the update is read. This malformed
 		// update is deferred while its parent is missing, then rejected once the
-		// parent makes the candidate eligible for promotion.
+		// parent makes the block eligible for promotion.
 		StateUpdate: cell.BeginCell().EndCell(),
 		Meta: &storage.BlockMeta{
 			ID:            childBlock,
@@ -505,13 +498,12 @@ func TestLiveStoreNonfinalWaitsBeforePreparingStateUpdate(t *testing.T) {
 			StateRootHash: bytes.Repeat([]byte{0xff}, 32),
 		},
 	}
-	if err = live.PublishNonfinalBlockArtifacts(child, storage.LiveBlockNonfinalCandidate); err != nil {
+	if err = live.PublishNonfinalBlockArtifacts(child, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish not-ready child: %v", err)
 	}
 
-	signed, candidates := live.NonfinalPendingShardBlocks(nil)
-	if len(signed) != 0 || len(candidates) != 0 {
-		t.Fatalf("not-ready child became visible: signed=%d candidates=%d", len(signed), len(candidates))
+	if signed := testNonfinalSignedPending(t, live); len(signed) != 0 {
+		t.Fatalf("not-ready child became visible: signed=%d", len(signed))
 	}
 	if _, err = live.BlockState(context.Background(), childBlock); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("not-ready child state err = %v, want ErrNotFound", err)
@@ -523,13 +515,16 @@ func TestLiveStoreNonfinalWaitsBeforePreparingStateUpdate(t *testing.T) {
 	if _, err = live.BlockState(context.Background(), childBlock); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("invalid child state after parent err = %v, want ErrNotFound", err)
 	}
-	_, candidates = live.NonfinalPendingShardBlocks(nil)
-	if len(candidates) != 0 {
-		t.Fatalf("invalid child candidates after parent = %d, want 0", len(candidates))
+	signed := testNonfinalSignedPending(t, live)
+	if len(signed) != 1 || !blockproof.BlockIDEqual(signed[0], parent.Block) {
+		t.Fatalf("signed pending after parent = %+v, want the parent alone", signed)
 	}
 }
 
-func TestLiveStoreNonfinalValidatesWaitingCandidateOnce(t *testing.T) {
+// The store validates an update only when it has to extract it from the block
+// itself. A block that then waits for its parent carries the extracted update
+// along, so its promotion does not walk the update a second time.
+func TestLiveStoreNonfinalValidatesWaitingExtractedUpdateOnce(t *testing.T) {
 	live, base := testNonfinalLiveStoreWithCurrent(t)
 
 	sourceChild := cell.BeginCell().MustStoreUInt(0xa1, 8).EndCell()
@@ -562,12 +557,14 @@ func TestLiveStoreNonfinalValidatesWaitingCandidateOnce(t *testing.T) {
 	child := storage.LiveBlockArtifacts{
 		Block:            childBlock,
 		Root:             childRoot,
-		StateUpdate:      update,
 		AvailabilityOnly: true,
 	}
 
-	if err = live.PublishNonfinalBlockArtifacts(child, storage.LiveBlockNonfinalCandidate); err != nil {
+	if err = live.PublishNonfinalBlockArtifacts(child, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish waiting child: %v", err)
+	}
+	if sourceChildLoads != 1 {
+		t.Fatalf("source child loads before the parent = %d, want one standalone validation", sourceChildLoads)
 	}
 	if err = live.PublishNonfinalBlockArtifacts(parent, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish parent: %v", err)
@@ -578,9 +575,9 @@ func TestLiveStoreNonfinalValidatesWaitingCandidateOnce(t *testing.T) {
 	if _, err = live.BlockState(context.Background(), child.Block); err != nil {
 		t.Fatalf("load promoted child state: %v", err)
 	}
-	_, candidates := live.NonfinalPendingShardBlocks(nil)
-	if len(candidates) != 1 || !blockproof.BlockIDEqual(candidates[0], child.Block) {
-		t.Fatalf("candidates = %+v, want child", candidates)
+	signed := testNonfinalSignedPending(t, live)
+	if len(signed) != 2 || !blockproof.BlockIDEqual(signed[0], parent.Block) || !blockproof.BlockIDEqual(signed[1], child.Block) {
+		t.Fatalf("signed pending = %+v, want parent and child", signed)
 	}
 }
 
@@ -679,9 +676,8 @@ func TestLiveStoreNonfinalCleanupCoversSplitShards(t *testing.T) {
 		},
 	})
 
-	signed, candidates := live.NonfinalPendingShardBlocks(nil)
-	if len(signed) != 0 || len(candidates) != 0 {
-		t.Fatalf("covered non-final still pending: signed=%d candidates=%d", len(signed), len(candidates))
+	if signed := testNonfinalSignedPending(t, live); len(signed) != 0 {
+		t.Fatalf("covered non-final still pending: signed=%d", len(signed))
 	}
 	if _, err := live.BlockState(context.Background(), pending.Block); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("covered pending state err = %v, want ErrNotFound", err)
@@ -699,16 +695,13 @@ func TestLiveStoreNonfinalDropsBlocksTooFarAheadOfCurrentMaster(t *testing.T) {
 
 	tooFar := testNonfinalArtifact(t, 0, masterchainShard, 12, cell.BeginCell().MustStoreUInt(0x71, 8).EndCell(), within.Block)
 	tooFar.Meta.GenUTime = 1030
-	if err := live.PublishNonfinalBlockArtifacts(tooFar, storage.LiveBlockNonfinalCandidate); err != nil {
+	if err := live.PublishNonfinalBlockArtifacts(tooFar, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish too far: %v", err)
 	}
 
-	signed, candidates := live.NonfinalPendingShardBlocks(nil)
+	signed := testNonfinalSignedPending(t, live)
 	if len(signed) != 1 || !blockproof.BlockIDEqual(signed[0], within.Block) {
 		t.Fatalf("signed pending = %+v, want only within-lead block", signed)
-	}
-	if len(candidates) != 0 {
-		t.Fatalf("candidates = %d, want 0", len(candidates))
 	}
 	if _, err := live.BlockState(context.Background(), tooFar.Block); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("too-far state err = %v, want ErrNotFound", err)
@@ -728,13 +721,12 @@ func TestLiveStoreNonfinalDropsTooFarAheadWithMetaOnlyCurrent(t *testing.T) {
 
 	tooFar := testNonfinalArtifact(t, 0, masterchainShard, 11, cell.BeginCell().MustStoreUInt(0x72, 8).EndCell(), base.Block)
 	tooFar.Meta.GenUTime = 1030
-	if err = live.PublishNonfinalBlockArtifacts(tooFar, storage.LiveBlockNonfinalCandidate); err != nil {
+	if err = live.PublishNonfinalBlockArtifacts(tooFar, storage.LiveBlockNonfinalSigned); err != nil {
 		t.Fatalf("publish too far: %v", err)
 	}
 
-	_, candidates := live.NonfinalPendingShardBlocks(nil)
-	if len(candidates) != 0 {
-		t.Fatalf("candidates = %d, want 0", len(candidates))
+	if signed := testNonfinalSignedPending(t, live); len(signed) != 0 {
+		t.Fatalf("signed pending = %+v, want none", signed)
 	}
 	if _, err = live.BlockState(context.Background(), tooFar.Block); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("too-far state err = %v, want ErrNotFound", err)
@@ -777,6 +769,19 @@ func TestHandleNonfinalPendingShardBlocksEnabled(t *testing.T) {
 			t.Fatalf("%T text = %q, want not allowed", query, errResp.Text)
 		}
 	}
+}
+
+// testNonfinalSignedPending returns the listed pending blocks. The candidates
+// half of the listing is checked on every read: no publication fills it.
+func testNonfinalSignedPending(t *testing.T, live *LiveStore) []ton.BlockIDExt {
+	t.Helper()
+
+	signed, candidates := live.NonfinalPendingShardBlocks(nil)
+	if len(candidates) != 0 {
+		t.Fatalf("pending candidates = %+v, want none", candidates)
+	}
+
+	return signed
 }
 
 func testNonfinalLiveStoreWithCurrent(t *testing.T) (*LiveStore, storage.LiveBlockArtifacts) {

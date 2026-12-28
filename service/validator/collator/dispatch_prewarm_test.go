@@ -325,7 +325,7 @@ func TestDispatchPrewarmExpiredTaskDoesNoWorkAndReleasesActiveState(t *testing.T
 	if acquisition.dispatchPrewarm.running || acquisition.dispatchPrewarm.hasActive ||
 		acquisition.dispatchPrewarm.active.state != nil || acquisition.dispatchPrewarm.active.ctx != nil ||
 		len(acquisition.dispatchPrewarm.pending) != 0 {
-		t.Fatalf("completed scheduler retained state: %+v", acquisition.dispatchPrewarm)
+		t.Fatalf("completed scheduler retained state: %+v", &acquisition.dispatchPrewarm)
 	}
 }
 

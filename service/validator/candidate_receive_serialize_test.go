@@ -138,12 +138,7 @@ func buildReceiveFixture(shape receiveFixtureShape) (receiveFixture, error) {
 
 	// The two canonical component serializations, only to report the shape the
 	// receiver meets — these are the outputs finishPayload rebuilds.
-	blockCanonical, err := blockRoot.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	})
+	blockCanonical, err := cell.ToBlockBOC(blockRoot, 0)
 	if err != nil {
 		return receiveFixture{}, err
 	}
@@ -251,13 +246,7 @@ func TestReceiveFixtureIsMainnetSized(t *testing.T) {
 // bytes out, differing only in whether the serializer's dedup structures were
 // presized and whether the two halves overlap.
 func receiveBlockBOC(root *cell.Cell, hint int) ([]byte, error) {
-	return root.ToBOCWithOptionsErr(cell.BOCSerializeOptions{
-		WithCRC32C:     true,
-		WithIndex:      true,
-		WithCacheBits:  true,
-		WithIntHashes:  true,
-		CellsCountHint: hint,
-	})
+	return cell.ToBlockBOC(root, hint)
 }
 
 func receiveCollatedBOC(roots []*cell.Cell, hint int) ([]byte, error) {
@@ -352,7 +341,6 @@ func BenchmarkCandidateFinishPayload(b *testing.B) {
 		shape receiveFixtureShape
 	}{{"full_collated", fixtureFullCollated}, {"marker_collated", fixtureMarkerCollated}} {
 		fixture := loadReceiveFixture(b, shape.shape)
-		source := make([]byte, 32)
 		hint := simplex.PayloadCellHint(fixture.combined, nil)
 
 		b.Run(shape.name, func(b *testing.B) {
@@ -362,7 +350,6 @@ func BenchmarkCandidateFinishPayload(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
 						if _, err := codec.finishPayload(
-							source,
 							receiveFixtureBlockSeq,
 							fixture.rootHash,
 							fixture.roots,
@@ -381,7 +368,6 @@ func mustFinishPayload(tb testing.TB, codec *candidateCodec, fixture receiveFixt
 	tb.Helper()
 
 	payload, err := codec.finishPayload(
-		make([]byte, 32),
 		receiveFixtureBlockSeq,
 		fixture.rootHash,
 		fixture.roots,
@@ -552,7 +538,6 @@ func TestFinishPayloadCarriesAnEarlyBlockFailurePastTheJoin(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = codec.finishPayload(
-				make([]byte, 32),
 				receiveFixtureBlockSeq,
 				fixture.rootHash,
 				fixture.roots,

@@ -266,7 +266,9 @@ func (n *Node) runSubscriptionLifecycleLoop(ctx context.Context) {
 		case <-n.publicModeWake:
 			resetAuthorityTimer()
 		case now := <-authorityExpiry:
+			n.fastSyncStateMx.Lock()
 			n.refreshPublicOverlayMode(now)
+			n.fastSyncStateMx.Unlock()
 			resetAuthorityTimer()
 		case now := <-ticker.C:
 			if closed := n.pool.pruneIdle(now); closed > 0 {
