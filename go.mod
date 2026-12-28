@@ -10,7 +10,7 @@ require (
 	github.com/prometheus/client_model v0.6.3
 	github.com/rs/zerolog v1.35.1
 	github.com/xssnick/raptorq v1.7.0
-	github.com/xssnick/tonutils-go v1.21.0
+	github.com/xssnick/tonutils-go v1.20.1-0.20261228125120-1a071dd39023
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
 )

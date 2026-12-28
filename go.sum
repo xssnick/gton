@@ -97,8 +97,8 @@ github.com/xssnick/quic-go-ton v0.0.0-20261001181112-f2ad8f940a32 h1:59QoMns49v1
 github.com/xssnick/quic-go-ton v0.0.0-20261001181112-f2ad8f940a32/go.mod h1:e+7c+V0mRRcFrHULuyBFUeTYm6Fu0A7jXfUKi67bMfE=
 github.com/xssnick/raptorq v1.7.0 h1:+t7PP54m3JPhZPAMDdovt/pmVeLZ7aBenFG6iPh679w=
 github.com/xssnick/raptorq v1.7.0/go.mod h1:mo5n6T4yaqZkNVMWonRuMS0tcyD4XQ6PwwTjaY3ZwQY=
-github.com/xssnick/tonutils-go v1.21.0 h1:+950pl7BLGHlPoxLMQ1Kfxj487ViqJ76l75kJb6BGls=
-github.com/xssnick/tonutils-go v1.21.0/go.mod h1:ZCcuf9xjG4vW7pyUqSwEXu+aXm0ivryLnZGAQWC5d/E=
+github.com/xssnick/tonutils-go v1.20.1-0.20261228125120-1a071dd39023 h1:mLOfmS6YqBufWt/dWVF7iwTC8Iz/WeRPDkVFS++4reg=
+github.com/xssnick/tonutils-go v1.20.1-0.20261228125120-1a071dd39023/go.mod h1:ZCcuf9xjG4vW7pyUqSwEXu+aXm0ivryLnZGAQWC5d/E=
 github.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.2.1/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
