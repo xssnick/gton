@@ -8,5 +8,9 @@ build/
 !build-release-in-docker.sh
 .DS_Store
 
+# Local Go workspace
+/go.work
+/go.work.sum
+
 # compiled go test binaries
 *.test
