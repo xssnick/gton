@@ -154,13 +154,12 @@ func TestNeighbourBelowAdvertisedVersionIsPenalized(t *testing.T) {
 		ProtoVersionMinor: shardchainProtoVersionMinor,
 	}}
 	draws := func(lagging peerStats) int {
-		peers := []rankedPeer{
-			{stats: peerStats{versionMajor: 3, versionMinor: 5}},
-			{stats: lagging},
-		}
+		current := &overlayPeer{versionMajor: 3, versionMinor: 5}
+		other := &overlayPeer{versionMajor: lagging.versionMajor, versionMinor: lagging.versionMinor, unreliability: lagging.unreliability}
+		peers := []*overlayPeer{current, other}
 		chosen := 0
 		for range 10000 {
-			if sub.choosePeerIndex(peers, 0, 0) == 1 {
+			if sub.orderPreferredPeers(peers, 0, 0)[0] == other {
 				chosen++
 			}
 		}
