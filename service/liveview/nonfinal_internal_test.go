@@ -14,8 +14,7 @@ import (
 func TestNonfinalCellIndexUsesNearestPendingBlock(t *testing.T) {
 	live := &Store{
 		nonFinalPending:    map[storage.BlockRootHash]liveNonfinalPending{},
-		nonFinalOrderIndex: map[storage.BlockRootHash]int{},
-		nonFinalCellIndex:  map[cell.Hash][]liveNonfinalCellIndexEntry{},
+		nonFinalOrderIndex: map[storage.BlockRootHash]*int{},
 	}
 
 	var hash cell.Hash
@@ -51,12 +50,12 @@ func TestNonfinalCellIndexUsesNearestPendingBlock(t *testing.T) {
 	if got, err := live.nonfinalCellDataLocked(first, hash); err != nil || !bytes.Equal(got, firstData) {
 		t.Fatalf("first block cell data after cleanup = %x, want %x", got, firstData)
 	}
-	if entries := live.nonFinalCellIndex[hash]; len(entries) != 1 || entries[0].block != firstKey {
+	if entries := live.nonFinalCellIndex[nonfinalCellBucket(hash)]; entries == nil || entries.next != nil || entries.position != live.nonFinalOrderIndex[firstKey] {
 		t.Fatalf("cell index after second cleanup = %#v, want only first block", entries)
 	}
 
 	live.deleteNonfinalPendingLocked(firstKey)
-	if entries := live.nonFinalCellIndex[hash]; len(entries) != 0 {
+	if entries := live.nonFinalCellIndex[nonfinalCellBucket(hash)]; entries != nil {
 		t.Fatalf("cell index after full cleanup = %#v, want empty", entries)
 	}
 }
@@ -65,7 +64,7 @@ func TestNonfinalOrderIndexTracksDeletes(t *testing.T) {
 	live := &Store{
 		nonFinalPending:    map[storage.BlockRootHash]liveNonfinalPending{},
 		nonFinalOrder:      make([]storage.BlockRootHash, 0, 3),
-		nonFinalOrderIndex: map[storage.BlockRootHash]int{},
+		nonFinalOrderIndex: map[storage.BlockRootHash]*int{},
 	}
 	blocks := []ton.BlockIDExt{
 		testNonfinalIndexBlock(1, 1),

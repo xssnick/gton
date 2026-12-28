@@ -2,6 +2,7 @@ package liveview
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"sort"
 
@@ -23,9 +24,18 @@ type liveNonfinalPending struct {
 	cells storage.StateCellRecords
 }
 
+// Allocate one array per pending block. All entries for the block are
+// unlinked together. Their shared position is updated on middle deletes
+// under Store.mu, so lookups never need a second map search per hit.
 type liveNonfinalCellIndexEntry struct {
-	block storage.BlockRootHash
-	data  []byte
+	position *int
+	record   *storage.EncodedCellRecord
+	next     *liveNonfinalCellIndexEntry
+}
+
+func nonfinalCellBucket(hash cell.Hash) uint64 {
+	// Only the bucket address uses the prefix. Always compare all 32 bytes.
+	return binary.LittleEndian.Uint64(hash[:8])
 }
 
 type liveNonfinalWaiting struct {
@@ -410,20 +420,37 @@ func (s *Store) loadNonfinalCell(block ton.BlockIDExt, hash cell.Hash, loader ce
 }
 
 func (s *Store) nonfinalCellDataLocked(block ton.BlockIDExt, hash cell.Hash) ([]byte, error) {
+	// A miss falls through to the regular state loader. Probe the cell
+	// first so it need not also pay for a block-key lookup.
+	if s.nonFinalSingle.Indexed() {
+		if data := s.nonFinalSingle.Data(hash); len(data) > 0 {
+			if _, ok := s.nonFinalOrderIndex[storage.BlockKey(block)]; ok {
+				return data, nil
+			}
+		}
+		return nil, storage.ErrNotFound
+	}
+
+	head := s.nonFinalCellIndex[nonfinalCellBucket(hash)]
+	if head == nil {
+		return nil, storage.ErrNotFound
+	}
 	idx, err := s.nonfinalOrderIndexLocked(storage.BlockKey(block))
 	if err != nil {
 		return nil, err
 	}
-
 	bestIdx := -1
 	var data []byte
-	for _, entry := range s.nonFinalCellIndex[hash] {
-		entryIdx, err := s.nonfinalOrderIndexLocked(entry.block)
-		if err != nil || entryIdx > idx || entryIdx <= bestIdx {
+	for entry := head; entry != nil; entry = entry.next {
+		pos := *entry.position
+		if entry.record.Hash != hash || pos > idx || pos <= bestIdx {
 			continue
 		}
-		bestIdx = entryIdx
-		data = entry.data
+		bestIdx = pos
+		data = entry.record.Data
+		if pos == idx {
+			break
+		}
 	}
 	if data == nil {
 		return nil, storage.ErrNotFound
@@ -436,60 +463,98 @@ func (s *Store) putNonfinalPendingLocked(key storage.BlockRootHash, pending live
 	if ok {
 		s.removeNonfinalCellIndexLocked(key, current.cells)
 	} else {
-		s.nonFinalOrderIndex[key] = len(s.nonFinalOrder)
+		if s.nonFinalSingle.Indexed() {
+			s.addNonfinalCellIndexLocked(s.nonFinalOrder[0], s.nonFinalSingle)
+			s.nonFinalSingle = storage.StateCellRecords{}
+		}
+		pos := len(s.nonFinalOrder)
+		s.nonFinalOrderIndex[key] = &pos
 		s.nonFinalOrder = append(s.nonFinalOrder, key)
 	}
 	s.nonFinalPending[key] = pending
-	s.addNonfinalCellIndexLocked(key, pending.cells)
+	// The first pending update already has an immutable index. Share it
+	// until another block actually requires cross-block resolution.
+	if len(s.nonFinalOrder) == 1 && pending.cells.Indexed() {
+		s.nonFinalSingle = pending.cells
+	} else {
+		s.addNonfinalCellIndexLocked(key, pending.cells)
+	}
 }
 
 // addNonfinalCellIndexLocked indexes the records of one pending block without a
 // dedupe: both producers of those records, PrepareStateUpdateCells and
 // nonfinalSnapshotStateRecords, already emit each cell hash once.
 func (s *Store) addNonfinalCellIndexLocked(key storage.BlockRootHash, records storage.StateCellRecords) {
-	if records.Empty() {
+	n := records.Len()
+	if n == 0 {
 		return
 	}
 
-	_ = records.ForEach(func(record storage.EncodedCellRecord) error {
-		if len(record.Data) == 0 {
-			return nil
+	if s.nonFinalCellIndex == nil {
+		s.nonFinalCellIndex = make(map[uint64]*liveNonfinalCellIndexEntry, n)
+	}
+	position := s.nonFinalOrderIndex[key]
+	entries := make([]liveNonfinalCellIndexEntry, n)
+	var chunks [1][]storage.EncodedCellRecord
+	for _, chunk := range records.AppendChunks(chunks[:0]) {
+		for i := range chunk {
+			r := &chunk[i]
+			if len(r.Data) == 0 {
+				continue
+			}
+			bucket := nonfinalCellBucket(r.Hash)
+			entries[0] = liveNonfinalCellIndexEntry{position: position, record: r, next: s.nonFinalCellIndex[bucket]}
+			s.nonFinalCellIndex[bucket] = &entries[0]
+			entries = entries[1:]
 		}
-		s.nonFinalCellIndex[record.Hash] = append(s.nonFinalCellIndex[record.Hash], liveNonfinalCellIndexEntry{
-			block: key,
-			data:  record.Data,
-		})
-		return nil
-	})
+	}
+	if n > 8192 || len(s.nonFinalCellIndex) > 8192 {
+		s.nonFinalIndexLarge = true
+	}
 }
 
 func (s *Store) removeNonfinalCellIndexLocked(key storage.BlockRootHash, records storage.StateCellRecords) {
+	if len(s.nonFinalPending) == 1 {
+		s.nonFinalSingle = storage.StateCellRecords{}
+		if s.nonFinalIndexLarge {
+			s.nonFinalCellIndex = nil
+			s.nonFinalIndexLarge = false
+		} else {
+			// Reuse a small table across adjacent blocks.
+			clear(s.nonFinalCellIndex)
+		}
+		return
+	}
 	if records.Empty() || len(s.nonFinalCellIndex) == 0 {
 		return
 	}
 
-	_ = records.ForEach(func(record storage.EncodedCellRecord) error {
-		if len(record.Data) == 0 {
-			return nil
-		}
-
-		entries := s.nonFinalCellIndex[record.Hash]
-		for i := 0; i < len(entries); i++ {
-			if entries[i].block != key {
+	position := s.nonFinalOrderIndex[key]
+	var chunks [1][]storage.EncodedCellRecord
+	for _, chunk := range records.AppendChunks(chunks[:0]) {
+		for i := range chunk {
+			r := &chunk[i]
+			if len(r.Data) == 0 {
 				continue
 			}
-			copy(entries[i:], entries[i+1:])
-			entries[len(entries)-1] = liveNonfinalCellIndexEntry{}
-			entries = entries[:len(entries)-1]
-			i--
+			bucket := nonfinalCellBucket(r.Hash)
+			var prev *liveNonfinalCellIndexEntry
+			for entry := s.nonFinalCellIndex[bucket]; entry != nil; entry = entry.next {
+				if entry.position == position && entry.record == r {
+					switch {
+					case prev != nil:
+						prev.next = entry.next
+					case entry.next != nil:
+						s.nonFinalCellIndex[bucket] = entry.next
+					default:
+						delete(s.nonFinalCellIndex, bucket)
+					}
+					break
+				}
+				prev = entry
+			}
 		}
-		if len(entries) == 0 {
-			delete(s.nonFinalCellIndex, record.Hash)
-		} else {
-			s.nonFinalCellIndex[record.Hash] = entries
-		}
-		return nil
-	})
+	}
 }
 
 func (s *Store) nonfinalOrderIndexLocked(key storage.BlockRootHash) (int, error) {
@@ -497,7 +562,7 @@ func (s *Store) nonfinalOrderIndexLocked(key storage.BlockRootHash) (int, error)
 	if !ok {
 		return 0, storage.ErrNotFound
 	}
-	return idx, nil
+	return *idx, nil
 }
 
 func (s *Store) nonfinalPrevRefsReadyLocked(meta *storage.BlockMeta) bool {
@@ -747,14 +812,14 @@ func (s *Store) deleteNonfinalPendingLocked(key storage.BlockRootHash) {
 	s.removeNonfinalCellIndexLocked(key, pending.cells)
 	delete(s.nonFinalPending, key)
 
-	idx := s.nonFinalOrderIndex[key]
+	idx := *s.nonFinalOrderIndex[key]
 	delete(s.nonFinalOrderIndex, key)
 
 	copy(s.nonFinalOrder[idx:], s.nonFinalOrder[idx+1:])
 	s.nonFinalOrder[len(s.nonFinalOrder)-1] = storage.BlockRootHash{}
 	s.nonFinalOrder = s.nonFinalOrder[:len(s.nonFinalOrder)-1]
 	for i := idx; i < len(s.nonFinalOrder); i++ {
-		s.nonFinalOrderIndex[s.nonFinalOrder[i]] = i
+		*s.nonFinalOrderIndex[s.nonFinalOrder[i]] = i
 	}
 }
 

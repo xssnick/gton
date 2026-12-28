@@ -172,16 +172,28 @@ func TestNonfinalCellIndexHoldsOneEntryPerRecord(t *testing.T) {
 			defer live.mu.Unlock()
 
 			live.putNonfinalPendingLocked(key, liveNonfinalPending{block: block, cells: records})
+			// Exercise the shared builder index and then force promotion
+			// to the cross-block table.
+			if records.Indexed() && !live.nonFinalSingle.Indexed() {
+				t.Fatal("did not share the builder index")
+			}
+			other := testNonfinalIndexBlock(13, masterchainShard)
+			otherKey := storage.BlockKey(other)
+			live.putNonfinalPendingLocked(otherKey, liveNonfinalPending{block: other})
+			if live.nonFinalSingle.Indexed() {
+				t.Fatal("stale single-block index")
+			}
 			if len(live.nonFinalCellIndex) != records.Len() {
 				t.Fatalf("indexed hashes = %d, want one per record (%d)", len(live.nonFinalCellIndex), records.Len())
 			}
 			_ = records.ForEach(func(record storage.EncodedCellRecord) error {
-				if entries := live.nonFinalCellIndex[record.Hash]; len(entries) != 1 || entries[0].block != key {
-					t.Errorf("index entries for %x = %d, want one for the block", record.Hash[:4], len(entries))
+				if entry := live.nonFinalCellIndex[nonfinalCellBucket(record.Hash)]; entry == nil || entry.next != nil || entry.position != live.nonFinalOrderIndex[key] || entry.record.Hash != record.Hash {
+					t.Errorf("index entries for %x = %#v, want one for the block", record.Hash[:4], entry)
 				}
 				return nil
 			})
 
+			live.deleteNonfinalPendingLocked(otherKey)
 			live.deleteNonfinalPendingLocked(key)
 			if len(live.nonFinalCellIndex) != 0 {
 				t.Fatalf("indexed hashes after the delete = %d, want none", len(live.nonFinalCellIndex))
