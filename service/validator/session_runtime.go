@@ -694,14 +694,25 @@ func (r *sessionRuntime) run(
 		r.lifecycleMu.Unlock()
 	}()
 
+	// If cancellation and a previously reported fatal are both ready,
+	// select can choose either. Sample the queue before tearing down the
+	// components, while retaining the ordinary clean-cancellation contract.
+	startupCancellation := func() error {
+		select {
+		case err := <-r.fatal:
+			return err
+		default:
+			cleanCancellation = true
+			return runCtx.Err()
+		}
+	}
+
 	// Timed per phase: the session's first window is due against the
 	// committee's first-block timeout, and every phase here is on that path.
 	runStarted := time.Now()
 	if err := r.backend.ActivateSession(runCtx, start); err != nil {
 		if runCtx.Err() != nil {
-			cleanCancellation = true
-
-			return runCtx.Err()
+			return startupCancellation()
 		}
 		return fmt.Errorf("validator runtime: activate session backend: %w", err)
 	}
@@ -709,9 +720,7 @@ func (r *sessionRuntime) run(
 	statesAt := time.Now()
 	if err := r.states.start(runCtx, start); err != nil {
 		if runCtx.Err() != nil {
-			cleanCancellation = true
-
-			return runCtx.Err()
+			return startupCancellation()
 		}
 		return err
 	}
@@ -726,9 +735,7 @@ func (r *sessionRuntime) run(
 	networkAt := time.Now()
 	if err := r.network.Start(runCtx, r); err != nil {
 		if runCtx.Err() != nil {
-			cleanCancellation = true
-
-			return runCtx.Err()
+			return startupCancellation()
 		}
 		return fmt.Errorf("validator runtime: start network: %w", err)
 	}
@@ -777,8 +784,7 @@ func (r *sessionRuntime) run(
 			remaining--
 			resultErr = unexpectedComponentExit(runCtx, result)
 		case <-runCtx.Done():
-			cleanCancellation = true
-			resultErr = runCtx.Err()
+			resultErr = startupCancellation()
 		}
 	}
 	if resultErr == nil {
@@ -807,6 +813,13 @@ func (r *sessionRuntime) run(
 		}
 	}
 
+	// A normal component exit on cancellation can win the same race.
+	if resultErr == nil && runCtx.Err() != nil {
+		select {
+		case resultErr = <-r.fatal:
+		default:
+		}
+	}
 	cancel()
 	for remaining > 0 {
 		component := <-results
