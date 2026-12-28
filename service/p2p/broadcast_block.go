@@ -148,6 +148,7 @@ func decodeBlockCandidateBroadcast(msg any) (*DownloadedBlock, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decompress tonNode.newBlockCandidateBroadcastCompressed: %w", err)
 		}
+		defer decompressed.release()
 
 		// the wire payload is a mode-2 re-serialization (see the C++ sender),
 		// while FileHash covers the canonical file bytes of the block, whose
@@ -259,6 +260,7 @@ func decodeBlockBroadcastCompressed(data tonnodeapi.BlockBroadcastCompressed) (*
 	if err != nil {
 		return nil, nil, fmt.Errorf("decompress tonNode.blockBroadcastCompressed: %w", err)
 	}
+	defer decompressed.release()
 
 	var payload tonnodeapi.BlockBroadcastCompressedData
 	left, err := tl.Parse(&payload, decompressed, true)

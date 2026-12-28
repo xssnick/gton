@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 func lz4CompressBlockForTest(t *testing.T, data []byte) []byte {
@@ -20,6 +21,42 @@ func lz4CompressBlockForTest(t *testing.T, data []byte) []byte {
 	return dst[:n]
 }
 
+func TestLegacyBlockSurvivesLZ4BufferReuse(t *testing.T) {
+	c := blockBOCModeCaseByName(t, "block_mainnet_mc_58508098")
+	canonical := c.bytes(t, c.SerializeBlockMode)
+	f := newBlockWireFixture(t, parseTestBlockRoot(t, canonical), canonical)
+	overwrite := lz4CompressBlockForTest(t, bytes.Repeat([]byte{0xab}, lz4BlockBufferSize))
+
+	for _, path := range blockWirePaths(t, f, nil) {
+		switch path.name {
+		case "dataFullCompressed", "blockBroadcastCompressed", "newBlockCandidateBroadcastCompressed":
+		default:
+			continue
+		}
+
+		t.Run(path.name, func(t *testing.T) {
+			block, err := path.decode()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			buf, err := decompressLZ4Block(overwrite)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer buf.release()
+
+			data, err := cell.ToBlockBOC(block.Block, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(data, canonical) || !bytes.Equal(block.BlockBOC, canonical) {
+				t.Fatal("block changed after reuse of LZ4 scratch space")
+			}
+		})
+	}
+}
+
 func TestDecompressLZ4BlockSizes(t *testing.T) {
 	patterned := func(size int) []byte {
 		data := make([]byte, size)
@@ -29,12 +66,16 @@ func TestDecompressLZ4BlockSizes(t *testing.T) {
 		return data
 	}
 
-	cases := []struct {
+	type blockSizeCase struct {
 		name string
 		size int
-	}{
+	}
+
+	cases := []blockSizeCase{
 		{"tiny", 100},
+		{"highRatio", 513 << 10},
 		{"exactly1MiB", 1 << 20},
+		{"over1MiB", 1<<20 + 1},
 		{"above4xEstimate", 9 << 20},
 		{"nearMax", maxDecompressedBlockSize - 1},
 		{"exactlyMax", maxDecompressedBlockSize},
@@ -48,6 +89,7 @@ func TestDecompressLZ4BlockSizes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("decompress: %v", err)
 			}
+			defer got.release()
 			if !bytes.Equal(got, original) {
 				t.Fatalf("roundtrip mismatch: got %d bytes, want %d", len(got), len(original))
 			}

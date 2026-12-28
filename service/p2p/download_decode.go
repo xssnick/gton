@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/xssnick/gton/service/blockproof"
 	tnstore "github.com/xssnick/gton/service/storage"
@@ -40,6 +41,7 @@ func decodeCompressedBlock(data DataFullCompressed, allowHardfork bool) (*Downlo
 	if err != nil {
 		return nil, fmt.Errorf("decompress tonNode.dataFullCompressed: %w", err)
 	}
+	defer decompressed.release()
 
 	roots, err := cell.FromBOCMultiRoot(decompressed)
 	if err != nil {
@@ -325,33 +327,45 @@ func effectiveDownloadedBlockRoot(id ton.BlockIDExt, isLink bool, root *cell.Cel
 	return unwrapped, nil
 }
 
-func decompressLZ4Block(data []byte) ([]byte, error) {
-	// blocks compress roughly 2-4x, so 4x the compressed size lands within
-	// one attempt for almost every payload; every retry re-decodes the whole
-	// prefix, so undershooting is far more expensive than overshooting
-	size := 1 << 20
-	if estimated := 4 * len(data); estimated > size {
-		size = estimated
-	}
-	if size > maxDecompressedBlockSize {
-		size = maxDecompressedBlockSize
-	}
+// Keep the initial budget generous: a short destination makes LZ4 decode the
+// same prefix twice. Reuse only this common size so larger blocks age out.
+const lz4BlockBufferSize = 1 << 20
 
+var lz4BlockBuffers = sync.Pool{New: func() any { return new([lz4BlockBufferSize]byte) }}
+
+// The BOC and TL parsers used on this slice copy what they keep, so nothing a
+// decoder returns aliases it. Release the slice only after parsing is done.
+type decompressedLZ4Block []byte
+
+func (b decompressedLZ4Block) release() {
+	if cap(b) == lz4BlockBufferSize {
+		lz4BlockBuffers.Put((*[lz4BlockBufferSize]byte)(b[:lz4BlockBufferSize]))
+	}
+}
+
+func decompressLZ4Block(data []byte) (decompressedLZ4Block, error) {
+	size := min(maxDecompressedBlockSize, max(lz4BlockBufferSize, 4*len(data)))
 	for {
-		buf := make([]byte, size)
+		var buf decompressedLZ4Block
+		if size == lz4BlockBufferSize {
+			buf = lz4BlockBuffers.Get().(*[lz4BlockBufferSize]byte)[:]
+		} else {
+			buf = make([]byte, size)
+		}
+
 		n, err := lz4.UncompressBlock(data, buf)
-		switch {
-		case err == nil:
+		if err == nil {
 			return buf[:n], nil
-		case !errors.Is(err, lz4.ErrInvalidSourceShortBuffer):
+		}
+		buf.release()
+
+		if !errors.Is(err, lz4.ErrInvalidSourceShortBuffer) {
 			return nil, err
-		case size == maxDecompressedBlockSize:
+		}
+		if size == maxDecompressedBlockSize {
 			return nil, fmt.Errorf("decompressed data exceeds %d bytes", maxDecompressedBlockSize)
 		}
 
-		size *= 4
-		if size > maxDecompressedBlockSize {
-			size = maxDecompressedBlockSize
-		}
+		size = min(maxDecompressedBlockSize, size*4)
 	}
 }
