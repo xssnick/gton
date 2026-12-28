@@ -951,11 +951,9 @@ func TestLoadStateCellEncodedCachesUsesNewestPendingFirst(t *testing.T) {
 	newerCell := cell.BeginCell().MustStoreUInt(2, 8).EndCell()
 
 	older := newStateCellEncodedCache(1)
-	older.setRecordLocked(hash, []byte{1})
-	older.decoded[0].Store(olderCell)
+	older.foldRecordLocked(tnstore.EncodedCellRecord{Hash: hash, Data: []byte{1}}, olderCell)
 	newer := newStateCellEncodedCache(1)
-	newer.setRecordLocked(hash, []byte{1})
-	newer.decoded[0].Store(newerCell)
+	newer.foldRecordLocked(tnstore.EncodedCellRecord{Hash: hash, Data: []byte{1}}, newerCell)
 
 	loaded, err := loadStateCellEncodedCaches(nil, []*stateCellEncodedCache{older, newer}, hash, nil)
 	if err != nil {
@@ -973,11 +971,9 @@ func TestStateCellWindowAdoptRecordsPreservesNewestLookupPriority(t *testing.T) 
 	newerCell := cell.BeginCell().MustStoreUInt(2, 8).EndCell()
 
 	older := newStateCellEncodedCache(1)
-	older.setRecordLocked(hash, []byte{1})
-	older.decoded[0].Store(olderCell)
+	older.foldRecordLocked(tnstore.EncodedCellRecord{Hash: hash, Data: []byte{1}}, olderCell)
 	newer := newStateCellEncodedCache(1)
-	newer.setRecordLocked(hash, []byte{1})
-	newer.decoded[0].Store(newerCell)
+	newer.foldRecordLocked(tnstore.EncodedCellRecord{Hash: hash, Data: []byte{1}}, newerCell)
 
 	source := newTestStateCellWindowCache(nil)
 	source.active = newer
@@ -1217,7 +1213,7 @@ func TestStateCellEncodedCacheMemoInvalidatedOnRecordReplacement(t *testing.T) {
 	if err := cache.stageRecords(mustPreparedReachableStateCells(t, root), nil).enqueue(); err != nil {
 		t.Fatalf("add records: %v", err)
 	}
-	// The memo slots this test is about live in the base map, so fold the
+	// The memo slots this test is about live in the base index, so fold the
 	// staged layer into it first.
 	if folded, owed := cache.foldLayers(1, 1<<20); folded != 1 || owed {
 		t.Fatalf("fold staged layer = (%d, %v), want (1, false)", folded, owed)
@@ -1235,19 +1231,19 @@ func TestStateCellEncodedCacheMemoInvalidatedOnRecordReplacement(t *testing.T) {
 	defer cache.mu.Unlock()
 
 	idx := stateCellCacheRecordPosition(t, cache, root.HashKey())
-	if cache.decoded[idx].Load() != first {
+	if cache.index.memo(idx).Load() != first {
 		t.Fatal("decoded slot does not hold the memoized cell")
 	}
-	if cache.setRecordLocked(root.HashKey(), cache.records[idx].Data) {
+	if cache.foldRecordLocked(*cache.index.record(idx), nil) {
 		t.Fatal("identical record replacement should be a no-op")
 	}
-	if cache.decoded[idx].Load() != first {
+	if cache.index.memo(idx).Load() != first {
 		t.Fatal("identical record replacement should keep the memoized cell")
 	}
-	if !cache.setRecordLocked(root.HashKey(), []byte{0xde, 0xad}) {
+	if !cache.foldRecordLocked(tnstore.EncodedCellRecord{Hash: root.HashKey(), Data: []byte{0xde, 0xad}}, nil) {
 		t.Fatal("record replacement should report a change")
 	}
-	if cache.decoded[idx].Load() != nil {
+	if cache.index.memo(idx).Load() != nil {
 		t.Fatal("record replacement should invalidate the memoized cell")
 	}
 }

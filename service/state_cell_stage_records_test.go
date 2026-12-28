@@ -11,6 +11,11 @@ import (
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
+// records flattens a checkpoint in write order for assertions.
+func (c *stateCellCheckpointCache) records() []storage.EncodedCellRecord {
+	return c.cells().AppendTo(nil)
+}
+
 func stageTestRecords(offset, count int) storage.StateCellRecords {
 	records := make([]storage.EncodedCellRecord, count)
 	for i := range records {
@@ -68,7 +73,7 @@ func TestStageRecordsWithoutPrewriterKeepsWindowState(t *testing.T) {
 }
 
 // TestStageRecordsPublishesLayerWithoutRebuildingIndex pins the O(1) staging
-// contract: the records land as one immutable layer, the base map is untouched
+// contract: the records land as one immutable layer, the base index is untouched
 // until a fold, and the whole set is handed to the prewriter.
 func TestStageRecordsPublishesLayerWithoutRebuildingIndex(t *testing.T) {
 	cache := newStateCellEncodedCache(16)
@@ -85,7 +90,7 @@ func TestStageRecordsPublishesLayerWithoutRebuildingIndex(t *testing.T) {
 	if got := cache.stagedLayers(); got != 1 {
 		t.Fatalf("staged layers = %d, want 1", got)
 	}
-	if got := len(cache.records); got != 0 {
+	if got := cache.index.count; got != 0 {
 		t.Fatalf("base records = %d, want 0 before a fold", got)
 	}
 	if cache.len() != 300 {
@@ -235,8 +240,8 @@ func TestStagedLayersStayVisibleAcrossCheckpoint(t *testing.T) {
 }
 
 // TestCompactStagedLayersFoldsWindow pins the commit-side compaction: staging
-// through the window and compacting leaves the records in the base map with no
-// layers behind, which is the memory profile the single map used to have.
+// through the window and compacting leaves the records in the base index with no
+// layers behind.
 func TestCompactStagedLayersFoldsWindow(t *testing.T) {
 	window := newTestStateCellWindowCache(nil)
 	for i := 0; i < 4; i++ {
@@ -263,7 +268,7 @@ func TestCompactStagedLayersFoldsWindow(t *testing.T) {
 // first block. Every later block prunes that subtree, so applying it can only
 // succeed by resolving it out of an older staged layer, and the base loader
 // rejects everything. The chain is folded mid-way, so the second half exercises
-// the same resolution after compaction moved the records into the base map.
+// the same resolution after compaction moved the records into the base index.
 func TestLayeredWindowResolvesDependentApplyChain(t *testing.T) {
 	const blocks = 8
 
@@ -326,7 +331,7 @@ func TestLayeredWindowResolvesDependentApplyChain(t *testing.T) {
 		previous = applied.NextRoot
 		if i == blocks/2 {
 			// The commit-side fold: everything staged so far moves into the
-			// base map while the chain keeps going.
+			// base index while the chain keeps going.
 			window.compactStagedLayers(0)
 			if got := window.activeStagedLayers(); got != 0 {
 				t.Fatalf("staged layers after mid-chain fold = %d, want 0", got)
@@ -408,7 +413,7 @@ func TestLayeredWindowConcurrentStageLoadAndFold(t *testing.T) {
 	}
 
 	// Loaders: every hash handed over must stay resolvable no matter which
-	// layer it is in, whether it is half folded, or already in the base map.
+	// layer it is in, whether it is half folded, or already in the base index.
 	for loader := 0; loader < 4; loader++ {
 		readerWG.Add(1)
 		go func() {

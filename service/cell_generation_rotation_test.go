@@ -927,7 +927,7 @@ type blockingCellGenerationCheckpointStore struct {
 type testCellGeneration struct {
 	generation  uint64
 	store       *testCellGenerationMigrationStore
-	saveEncoded func(context.Context, []storage.EncodedCellRecord, bool) error
+	saveEncoded func(context.Context, storage.StateCellRecords, bool) error
 }
 
 func (c testCellGeneration) ID() uint64 {
@@ -938,7 +938,7 @@ func (c testCellGeneration) Save(context.Context, []*storage.CellRecord) error {
 	return nil
 }
 
-func (c testCellGeneration) SaveEncoded(ctx context.Context, records []storage.EncodedCellRecord, sync bool) error {
+func (c testCellGeneration) SaveEncoded(ctx context.Context, records storage.StateCellRecords, sync bool) error {
 	if c.saveEncoded != nil {
 		return c.saveEncoded(ctx, records, sync)
 	}
@@ -998,14 +998,14 @@ func (s *blockingCellGenerationCheckpointStore) Cells(generation uint64) (storag
 	return testCellGeneration{
 		generation: generation,
 		store:      s.testCellGenerationMigrationStore,
-		saveEncoded: func(ctx context.Context, records []storage.EncodedCellRecord, _ bool) error {
+		saveEncoded: func(ctx context.Context, records storage.StateCellRecords, _ bool) error {
 			return s.saveEncoded(ctx, records)
 		},
 	}, nil
 }
 
-func (s *blockingCellGenerationCheckpointStore) saveEncoded(ctx context.Context, records []storage.EncodedCellRecord) error {
-	s.savedRecords = len(records)
+func (s *blockingCellGenerationCheckpointStore) saveEncoded(ctx context.Context, records storage.StateCellRecords) error {
+	s.savedRecords = records.Len()
 	close(s.started)
 	select {
 	case <-ctx.Done():

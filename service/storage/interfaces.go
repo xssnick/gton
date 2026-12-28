@@ -47,7 +47,7 @@ type CellGenerationStorage interface {
 type CellGeneration interface {
 	ID() uint64
 	Save(ctx context.Context, records []*CellRecord) error
-	SaveEncoded(ctx context.Context, records []EncodedCellRecord, sync bool) error
+	SaveEncoded(ctx context.Context, records StateCellRecords, sync bool) error
 	Record(ctx context.Context, hash []byte) (*CellRecord, error)
 	Load(ctx context.Context, hash []byte) (*cell.Cell, error)
 	Loader() cell.LazyCellLoader

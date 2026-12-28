@@ -8,7 +8,7 @@ import (
 )
 
 // TestFoldLayersCarriesDecodedMemo pins that folding a staged layer, in bounded
-// slices, moves the cells it already decoded into the base map: reads after a
+// slices, moves the cells it already decoded into the base index: reads after a
 // master commit return the memoized cells instead of decoding every record
 // again.
 func TestFoldLayersCarriesDecodedMemo(t *testing.T) {
@@ -46,7 +46,7 @@ func TestFoldLayersCarriesDecodedMemo(t *testing.T) {
 }
 
 // TestFoldLayersKeepsResidentBaseMemo pins that an identical re-staged record
-// folds without displacing the cell the base map already memoized.
+// folds without displacing the cell the base index already memoized.
 func TestFoldLayersKeepsResidentBaseMemo(t *testing.T) {
 	root := cell.BeginCell().MustStoreUInt(0x63, 8).EndCell()
 	hash := root.HashKey()
@@ -65,7 +65,7 @@ func TestFoldLayersKeepsResidentBaseMemo(t *testing.T) {
 		t.Fatalf("load re-staged record: %v", err)
 	}
 	if staged == base {
-		t.Fatal("re-staged layer answered from the base map, want its own decode")
+		t.Fatal("re-staged layer answered from the base index, want its own decode")
 	}
 
 	cache.foldLayers(1, 1<<20)
