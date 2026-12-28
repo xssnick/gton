@@ -26,35 +26,32 @@ func AppliedNormHashesFromInMsgDescr(inMsgDescr *cell.Cell) ([][32]byte, error) 
 
 	var out [][32]byte
 	seen := map[[32]byte]struct{}{}
-	ok, err := dict.CheckForEachExtra(func(value, extra *cell.Slice, key *cell.Cell) (bool, error) {
-		v := *value
+	err = dict.ForEachValueBorrowed(func(v cell.Slice) error {
 		tag, err := v.LoadUInt(3)
 		if err != nil {
-			return false, fmt.Errorf("cannot load InMsg tag: %w", err)
+			return fmt.Errorf("cannot load InMsg tag: %w", err)
 		}
 		if tag != 0b000 { // msg_import_ext$000 msg:^(ExternalMessage Any) transaction:^Transaction
-			return true, nil
+			return nil
 		}
 		msgCell, err := v.LoadRefCell()
 		if err != nil {
-			return false, fmt.Errorf("cannot unpack msg_import_ext: %w", err)
+			return fmt.Errorf("cannot unpack msg_import_ext: %w", err)
 		}
 		hash, err := normHashOfMessageCell(msgCell)
 		if err != nil {
-			return false, fmt.Errorf("cannot normalize applied external message: %w", err)
+			return fmt.Errorf("cannot normalize applied external message: %w", err)
 		}
 		if _, dup := seen[hash]; !dup {
 			seen[hash] = struct{}{}
 			out = append(out, hash)
 		}
-		return true, nil
-	}, false)
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("msgpool: failed to iterate applied block InMsgDescr: %w", err)
 	}
-	if !ok {
-		return nil, errors.New("msgpool: failed to iterate applied block InMsgDescr")
-	}
+
 	return out, nil
 }
 
@@ -95,7 +92,7 @@ func blockExtra(root *cell.Cell) (*cell.Cell, error) {
 	if err != nil || magic != blockMagic {
 		return nil, errors.New("msgpool: cell is not a block root")
 	}
-	extra, err := root.PeekRef(3)
+	extra, err := s.BaseCell().PeekRef(3)
 	if err != nil {
 		return nil, fmt.Errorf("msgpool: block root has no extra: %w", err)
 	}
@@ -109,5 +106,7 @@ func blockExtra(root *cell.Cell) (*cell.Cell, error) {
 		return nil, errors.New("msgpool: block extra magic mismatch")
 	}
 
-	return extra, nil
+	// Parsing may have loaded a lazy boundary. Return the materialized cell
+	// so callers can read its descriptor references without another load.
+	return es.BaseCell(), nil
 }

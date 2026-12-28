@@ -65,3 +65,35 @@ func TestAppliedNormHashesFromInMsgDescr(t *testing.T) {
 	requireEqual(t, env.pool.Stats().Pooled, 0, "erased by applied block")
 	requireEqual(t, env.pool.Stats().AppliedDeleted, uint64(1), "applied deleted")
 }
+
+func TestLazyBlockMessageDescriptors(t *testing.T) {
+	msg := assembleMsg(t, buildExtMsg(t, 0, testAddr(0x61), bodyWithTag(5), msgOpts{}))
+	in := buildInMsgDescr(t, []*cell.Cell{msg.Root})
+	out := newOutDescrDict(t).AsCell()
+	data := blockWithDescriptors(in, out).ToBOC()
+
+	// Stored blocks are opened lazily by liveview. BlockExtra is then a
+	// boundary until it is parsed, even if its parent is already loaded.
+	roots, _, err := cell.FromBOCMultiRootReader(cell.NewBOCNoCopyReader(data), cell.BOCParseOptions{
+		TrustedHashes: true,
+		Lazy:          true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hashes, err := AppliedNormHashesFromBlockRoot(roots[0])
+	if err != nil {
+		t.Error(err)
+	} else if len(hashes) != 1 || hashes[0] != msg.HashNorm {
+		t.Errorf("unexpected external hashes %x", hashes)
+	}
+
+	descr, err := blockOutMsgDescr(roots[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descr.HashKey() != out.HashKey() {
+		t.Fatal("wrong OutMsgDescr")
+	}
+}
