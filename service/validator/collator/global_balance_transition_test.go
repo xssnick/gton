@@ -418,7 +418,7 @@ func TestGlobalBalanceChecksIntermediateStatesAfterCacheEviction(t *testing.T) {
 	}
 	// A valid final transition cannot replace the exact authenticated boundary
 	// with a different block at the same height.
-	wrong := *base
+	wrong := localBlockSource{previous: base.previous, state: base.state}
 	wrong.previous.ID = cloneBlockID(base.previous.ID)
 	wrong.previous.ID.RootHash[0] ^= 1
 	v := globalTransitionTraversal(t, acquisition, master, base, acquisitionReadImmediate)
@@ -599,7 +599,7 @@ func TestGlobalBalancePrefixFloorsAndNewWorkchain(t *testing.T) {
 	v := globalTransitionTraversal(t, &LocalAcquisition{}, master, base, acquisitionReadImmediate)
 	// No registered shard of workchain 1: the caller has authenticated its
 	// configured zerostate, and there is no preceding transition to replay.
-	newWorkchain := *base
+	newWorkchain := localBlockSource{previous: base.previous, state: base.state}
 	newWorkchain.previous.ID = cloneBlockID(base.previous.ID)
 	newWorkchain.previous.ID.Workchain = 1
 	newWorkchain.previous.ID.RootHash[0] ^= 1
@@ -619,7 +619,7 @@ func TestGlobalBalancePrefixFloorsAndNewWorkchain(t *testing.T) {
 	if err := v.addAnchor(right); err != nil {
 		t.Fatal(err)
 	}
-	child := *base
+	child := localBlockSource{previous: base.previous, state: base.state}
 	child.previous.ID = cloneBlockID(left)
 	child.previous.ID.Shard = int64(root.GetChild(true).GetChild(false))
 	child.previous.ID.SeqNo = 11
