@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"math/rand/v2"
+	"sync"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
@@ -22,10 +24,12 @@ type EncodedCellRecord struct {
 	Data []byte
 }
 
+// StateCellRecords published by a builder are immutable. Index entries
+// refer to the hashes in Records so callers must preserve their order.
 type StateCellRecords struct {
 	Records []EncodedCellRecord
 	chunks  [][]EncodedCellRecord
-	index   map[cell.Hash]int
+	index   stateRecordIndex
 	bytes   uint64
 }
 
@@ -51,11 +55,38 @@ const (
 
 	stateCellRecordArenaInitialSize  = 4 << 10
 	stateCellRecordArenaMaxChunkSize = 64 << 10
+
+	// Staged layers probe this index on each lookup. Keep probes short
+	// since every collision requires reading a separate record.
+	stateRecordSlotsPerEntry = 4
 )
+
+// The record array already owns every 32-byte key. An append-only table
+// needs only the position plus one (zero means an empty slot). After build
+// both arrays are immutable. Never accept a probe without a full hash match.
+type stateRecordIndex []int
+
+// Multiply-shift over a cell hash prefix with a per-process odd multiplier.
+// Do not use a fixed, input-selectable set of low bits for the probe order.
+var recordMultiplier = rand.Uint64() | 1
+
+func recordBucket(hash *cell.Hash, mask int) int {
+	v := binary.LittleEndian.Uint64(hash[:8])
+	return int((v * recordMultiplier) >> bits.LeadingZeros64(uint64(mask)))
+}
+
+func (x stateRecordIndex) slot(records []EncodedCellRecord, hash *cell.Hash) int {
+	mask := len(x) - 1
+	i := recordBucket(hash, mask)
+	for x[i] != 0 && records[x[i]-1].Hash != *hash {
+		i = (i + 1) & mask
+	}
+	return i
+}
 
 type stateCellRecordBuilder struct {
 	records       []EncodedCellRecord
-	index         map[cell.Hash]int
+	index         stateRecordIndex
 	bytes         uint64
 	arena         []byte
 	nextArenaSize int
@@ -133,11 +164,11 @@ func (r StateCellRecords) ByteSize() uint64 {
 
 func (r StateCellRecords) Data(hash cell.Hash) []byte {
 	if r.index != nil {
-		idx, ok := r.index[hash]
-		if !ok {
+		p := r.index[r.index.slot(r.Records, &hash)]
+		if p == 0 {
 			return nil
 		}
-		return r.Records[idx].Data
+		return r.Records[p-1].Data
 	}
 
 	for _, record := range r.Records {
@@ -173,8 +204,12 @@ func (r StateCellRecords) IndexOf(hash cell.Hash) (int, bool) {
 	if r.index == nil {
 		return 0, false
 	}
-	idx, ok := r.index[hash]
-	return idx, ok
+
+	p := r.index[r.index.slot(r.Records, &hash)]
+	if p == 0 {
+		return 0, false
+	}
+	return p - 1, true
 }
 
 func (r StateCellRecords) AppendTo(records []EncodedCellRecord) []EncodedCellRecord {
@@ -211,14 +246,47 @@ func (r StateCellRecords) ForEach(fn func(EncodedCellRecord) error) error {
 	return nil
 }
 
+// Grow the power-of-two index and reserve record storage together so the
+// pointer-bearing prefix is copied only when the capacity doubles.
+func (b *stateCellRecordBuilder) grow() {
+	n := max(16, 2*len(b.records))
+	if n > cap(b.records) {
+		records := make([]EncodedCellRecord, len(b.records), n)
+		copy(records, b.records)
+		b.records = records
+	}
+
+	b.index = make(stateRecordIndex, n*stateRecordSlotsPerEntry)
+	mask := len(b.index) - 1
+	for i := range b.records {
+		// Existing records have distinct hashes. Rehashing only needs to
+		// locate the first empty slot.
+		slot := recordBucket(&b.records[i].Hash, mask)
+		for b.index[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		b.index[slot] = i + 1
+	}
+}
+
+func (b *stateCellRecordBuilder) position(hash *cell.Hash) int {
+	if len(b.records) >= len(b.index)/stateRecordSlotsPerEntry {
+		b.grow()
+	}
+	return b.index.slot(b.records, hash)
+}
+
+// add is for the full-state walker, which has already deduplicated keys.
+// The update walker instead reuses the slot from its own duplicate check.
 func (b *stateCellRecordBuilder) add(record EncodedCellRecord) {
 	if len(record.Data) == 0 {
 		return
 	}
-	if b.index == nil {
-		b.index = make(map[cell.Hash]int)
-	}
-	b.index[record.Hash] = len(b.records)
+	b.addAt(b.position(&record.Hash), record)
+}
+
+func (b *stateCellRecordBuilder) addAt(slot int, record EncodedCellRecord) {
+	b.index[slot] = len(b.records) + 1
 	b.records = append(b.records, record)
 	b.bytes += uint64(len(record.Data))
 }
@@ -584,8 +652,27 @@ func PrepareStateUpdateCells(update *cell.Cell) (StateCellRecords, error) {
 	return prepareReachableStateUpdateCells(updateTo)
 }
 
+// Reuse a temporary prefix for routine updates. Detach the exact output
+// before returning the cleared buffer. Larger updates keep their own array
+// so a large graph cannot permanently raise the pool's working set.
+const recordScratchLimit = 2048
+
+var recordScratchPool = sync.Pool{New: func() any { return new([]EncodedCellRecord) }}
+
 func prepareReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, error) {
-	var builder stateCellRecordBuilder
+	tmp := recordScratchPool.Get().(*[]EncodedCellRecord)
+	builder := stateCellRecordBuilder{records: *tmp}
+	defer func() {
+		if cap(builder.records) <= recordScratchLimit {
+			clear(builder.records)
+			*tmp = builder.records[:0]
+		} else {
+			// Growth detached the original scratch array after filling it.
+			clear((*tmp)[:cap(*tmp)])
+		}
+		recordScratchPool.Put(tmp)
+	}()
+
 	rootView := stateCellRecordView{cell: root}
 	stack := []stateCellRecordView{rootView.virtualize(0)}
 	for len(stack) > 0 {
@@ -599,21 +686,23 @@ func prepareReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, error)
 			current = stateCellRecordView{cell: loader.BaseCell()}
 		}
 
-		if current.cell.GetType() == cell.PrunedCellType && current.cell.ActualLevel() == current.effectiveLevel()+1 {
+		kind := current.cell.GetType()
+		if kind == cell.PrunedCellType && current.cell.ActualLevel() == current.effectiveLevel()+1 {
 			continue
 		}
 
 		hash := current.hash()
-		if _, ok := builder.index[hash]; ok {
+		slot := builder.position(&hash)
+		if builder.index[slot] != 0 {
 			continue
 		}
 
 		var refs stateCellRecordRefs
-		if current.cell.GetType() != cell.PrunedCellType {
+		if kind != cell.PrunedCellType {
 			refs.count = int(current.cell.RefsNum())
 		}
 		if refs.count > 0 {
-			childLevel := current.childLevel()
+			childLevel := current.childLevel(kind)
 			for i := range refs.count {
 				ref, err := current.ref(i, childLevel)
 				if err != nil {
@@ -640,11 +729,9 @@ func prepareReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, error)
 
 		// GetMetadata builds hash, depth and ref slices for every cell. The
 		// state-update path only needs the encoded form, so write it directly.
-		record, err := prepareReachableStateUpdateCellRecord(current, &refs, builder.alloc)
-		if err != nil {
+		if err := builder.encodeView(slot, hash, current, kind, &refs); err != nil {
 			return StateCellRecords{}, fmt.Errorf("build reachable state update cell record %x: %w", hash, err)
 		}
-		builder.add(record)
 
 		// Children are popped first to last, so the walk is the forward pre-order
 		// the update is applied in. A right-side boundary may only name a cell
@@ -655,44 +742,30 @@ func prepareReachableStateUpdateCells(root *cell.Cell) (StateCellRecords, error)
 			stack = append(stack, refs.items[i].cell)
 		}
 	}
-	return builder.build(), nil
+
+	result := builder.build()
+	if cap(builder.records) <= recordScratchLimit {
+		result.Records = append([]EncodedCellRecord(nil), builder.records...)
+	}
+	return result, nil
 }
 
-func prepareReachableStateUpdateCellRecord(
-	view stateCellRecordView,
-	refs *stateCellRecordRefs,
-	alloc func(int) []byte,
-) (EncodedCellRecord, error) {
+func (b *stateCellRecordBuilder) encodeView(slot int, hash cell.Hash, view stateCellRecordView, kind cell.Type, refs *stateCellRecordRefs) error {
 	body := view.cell
-	if body.GetType() == cell.PrunedCellType {
+	if kind == cell.PrunedCellType {
 		var err error
 		body, err = materializePrunedStateCell(view.materialize())
 		if err != nil {
-			return EncodedCellRecord{}, err
+			return err
 		}
 	}
 
-	record := prepareEncodedStateCellRecord(view, body, refs, alloc)
-	return record, nil
-}
-
-func prepareEncodedStateCellRecord(
-	view stateCellRecordView,
-	body *cell.Cell,
-	refs *stateCellRecordRefs,
-	alloc func(int) []byte,
-) EncodedCellRecord {
-	cellBits := body.BitsSize()
-	d1, d2 := cellRecordDescriptorsForLevelMask(body, view.levelMask(), refs.count, cellBits)
+	d1, d2 := cellRecordDescriptorsForLevelMask(body, view.levelMask(), refs.count, body.BitsSize())
 	layout, refsSize := encodedStateCellRefLayout(refs)
-	size := 2 + int(d2/2+d2%2) + refsSize
-
-	encoded := alloc(size)
+	encoded := b.alloc(2 + int(d2/2+d2%2) + refsSize)
 	encodeStateCellRecordTo(encoded, body, refs, d1, d2, layout)
-	return EncodedCellRecord{
-		Hash: view.hash(),
-		Data: encoded,
-	}
+	b.addAt(slot, EncodedCellRecord{Hash: hash, Data: encoded})
+	return nil
 }
 
 func encodeStateCellRecordTo(
@@ -718,19 +791,19 @@ func encodeStateCellRecordTo(
 	}
 	for i := range refs.count {
 		logicalRef := refs.items[i].logical
-		levelMask := logicalRef.levelMask()
 		if layout.compactRefs && layout.slowRefs&(1<<uint(i)) == 0 {
-			hash := logicalRef.hashAt(0)
+			hash := logicalRef.cell.HashKeyAt(0)
 			copy(buf[pos:pos+encodedCellRecordHashSize], hash[:])
 			pos += encodedCellRecordHashSize
 			binary.BigEndian.PutUint16(
 				buf[pos:pos+encodedCellRecordDepthSize],
-				logicalRef.depth(0),
+				logicalRef.cell.Depth(0),
 			)
 			pos += encodedCellRecordDepthSize
 			continue
 		}
 
+		levelMask := logicalRef.levelMask()
 		buf[pos] = levelMask.Mask
 		pos++
 		for level := 0; level <= levelMask.GetLevel(); level++ {

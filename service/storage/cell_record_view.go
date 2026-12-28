@@ -70,12 +70,12 @@ func (v stateCellRecordView) depth(level int) uint16 {
 	return v.cell.Depth(level)
 }
 
-func (v stateCellRecordView) childLevel() uint8 {
+func (v stateCellRecordView) childLevel(kind cell.Type) uint8 {
 	level := v.cell.Level()
 	if v.projected {
 		level = int(v.level)
 	}
-	switch v.cell.GetType() {
+	switch kind {
 	case cell.MerkleProofCellType, cell.MerkleUpdateCellType:
 		level++
 	}
