@@ -3,10 +3,12 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 
 	"github.com/xssnick/gton/service/blockproof"
 	"github.com/xssnick/gton/service/storage"
@@ -143,13 +145,17 @@ func (s *Server) handleBlockTransactions(ctx context.Context, params requestPara
 	}
 
 	items := make([]shortTxID, 0, len(page.entries))
+	var raw [11 + 1 + 64]byte // signed workchain, colon, account id in hex
+	prefix := append(strconv.AppendInt(raw[:0], int64(id.Workchain), 10), ':')
 	for _, entry := range page.entries {
+		account := raw[:len(prefix)+64]
+		hex.Encode(account[len(prefix):], entry.account)
 		items = append(items, shortTxID{
 			Type:    shortTxIDType,
 			Mode:    shortTxIDMode,
-			Account: fmt.Sprintf("%d:%x", id.Workchain, entry.account),
-			LT:      fmt.Sprintf("%d", entry.lt),
-			Hash:    tonHash(entry.cell.Hash()),
+			Account: string(account),
+			LT:      strconv.FormatUint(entry.lt, 10),
+			Hash:    cellHashString(entry.cell),
 		})
 	}
 
@@ -226,27 +232,17 @@ func (s *Server) blockTransactionPage(ctx context.Context, params requestParams)
 		return ton.BlockIDExt{}, 0, blockTxPage{}, asAPIError(err)
 	}
 	afterHash, err := optionalHashParam(params, "after_hash")
-	hasAfterHash := err == nil
 	if err != nil && !errors.Is(err, errRequestParamNotFound) {
 		return ton.BlockIDExt{}, 0, blockTxPage{}, asAPIError(err)
 	}
 
-	// The after cursor carries no account, so the resume point cannot be sought
-	// directly: walk the dict keys comparing lt and the tx cell hash, then keep
-	// collecting from the entry right after the match.
-	found := !hasAfterLT && !hasAfterHash
+	cursor := blockTxCursor{hash: afterHash}
+	if hasAfterLT {
+		cursor.lt = &afterLT
+	}
+
 	page := blockTxPage{entries: make([]blockTxEntry, 0, count)}
-	err = walkBlockTransactions(accounts, func(entry blockTxEntry) (bool, error) {
-		if !found {
-			if hasAfterLT && entry.lt != afterLT {
-				return true, nil
-			}
-			if hasAfterHash && !bytes.Equal(entry.cell.Hash(), afterHash) {
-				return true, nil
-			}
-			found = true
-			return true, nil
-		}
+	err = cursor.walk(accounts, func(entry blockTxEntry) (bool, error) {
 		if uint32(len(page.entries)) >= count {
 			page.incomplete = true
 			return false, nil
@@ -257,23 +253,21 @@ func (s *Server) blockTransactionPage(ctx context.Context, params requestParams)
 	if err != nil {
 		return ton.BlockIDExt{}, 0, blockTxPage{}, internalError("cannot list block transactions: " + err.Error())
 	}
-	if !found {
+	if cursor.lt != nil || cursor.hash != nil {
 		return ton.BlockIDExt{}, 0, blockTxPage{}, validationError("failed to parse request: after transaction was not found")
 	}
 	return id, count, page, nil
 }
 
-// skipSingleRef bounds an aug dict leaf value of the `^X` shape without
-// materializing the ref.
-func skipSingleRef(loader *cell.Slice) error {
-	return loader.SkipBitsAndRefs(0, 1)
+type blockTxCursor struct {
+	lt   *uint64
+	hash []byte
 }
 
-// walkBlockTransactions iterates block transactions in (account, lt) ascending
-// order — the order block.ListTransactions() produces — with lazy aug-dict
-// iterators, without TLB-decoding any transaction. fn returns false to stop;
-// nothing past the stop point is materialized.
-func walkBlockTransactions(accounts *tlb.ShardAccountBlocks, fn func(entry blockTxEntry) (bool, error)) error {
+// walk emits transactions in (account, LT) order, excluding the cursor.
+// The request has no account id. Seek the LT in each account separately:
+// an LT can occur under several accounts, but only once under the same key.
+func (c *blockTxCursor) walk(accounts *tlb.ShardAccountBlocks, fn func(entry blockTxEntry) (bool, error)) error {
 	if accounts.Accounts == nil || accounts.Accounts.AugmentedDictionary == nil {
 		return nil
 	}
@@ -282,48 +276,57 @@ func walkBlockTransactions(accounts *tlb.ShardAccountBlocks, fn func(entry block
 	if err != nil {
 		return fmt.Errorf("range account blocks: %w", err)
 	}
+
+	// Building a transaction iterator moves the view to the heap, although the
+	// iterator only copies from it. Reuse one per walk instead of allocating
+	// it for every account.
+	var item cell.AugDictItemView
 	for accIt.Next() {
-		accountKeyLoader, err := accIt.Key().BeginParse()
-		if err != nil {
-			return fmt.Errorf("begin parse account key: %w", err)
-		}
-		account, err := accountKeyLoader.LoadSlice(256)
-		if err != nil {
-			return fmt.Errorf("load account key: %w", err)
+		item = accIt.View()
+		if err = blockproof.LoadAccountBlockHeader(&item); err != nil {
+			return err
 		}
 
-		// acc_trans#5 account_addr:bits256 transactions:(HashmapAug 64 ^Transaction CurrencyCollection)
-		accountValue := accIt.Value()
-		magic, err := accountValue.LoadUInt(4)
-		if err != nil {
-			return fmt.Errorf("load account block magic: %w", err)
-		}
-		if magic != 0x5 {
-			return fmt.Errorf("invalid account block magic %x", magic)
-		}
-		if err = accountValue.SkipBits(256); err != nil {
-			return fmt.Errorf("load account block address: %w", err)
-		}
-
-		txIt, err := accountValue.AugDictInlineIterator(64, tlb.AugAccountTransactions{}, skipSingleRef, false, false)
+		txIt, err := blockproof.AccountTransactions(&item.Value, c.lt, false, true)
 		if err != nil {
 			return fmt.Errorf("range account transactions: %w", err)
 		}
+
+		var account []byte
 		for txIt.Next() {
-			txKeyLoader, err := txIt.Key().BeginParse()
-			if err != nil {
-				return fmt.Errorf("begin parse transaction lt: %w", err)
+			if c.lt != nil {
+				if txIt.LT != *c.lt {
+					break
+				}
+				if c.hash != nil {
+					hash := txIt.Cell.HashKey()
+					if !bytes.Equal(hash[:], c.hash) {
+						break
+					}
+				}
+				// Subsequent accounts start at their first key, including
+				// any LTs smaller than the matched one.
+				*c = blockTxCursor{}
+				continue
 			}
-			lt, err := txKeyLoader.LoadUInt(64)
-			if err != nil {
-				return fmt.Errorf("load transaction lt: %w", err)
-			}
-			txCell, err := txIt.Value().LoadRefCell()
-			if err != nil {
-				return fmt.Errorf("load transaction cell: %w", err)
+			if c.hash != nil {
+				// A hash-only cursor provides no ordered dictionary key.
+				hash := txIt.Cell.HashKey()
+				if bytes.Equal(hash[:], c.hash) {
+					c.hash = nil
+				}
+				continue
 			}
 
-			cont, err := fn(blockTxEntry{account: account, lt: lt, cell: txCell})
+			// A cursor can skip an entire account. Copy the borrowed key
+			// only before returning an entry that actually uses it.
+			if account == nil {
+				account, err = item.Key.LoadSlice(256)
+				if err != nil {
+					return fmt.Errorf("load account key: %w", err)
+				}
+			}
+			cont, err := fn(blockTxEntry{account: account, lt: txIt.LT, cell: txIt.Cell})
 			if err != nil || !cont {
 				return err
 			}
@@ -450,7 +453,7 @@ func (s *Server) handleTransactionsStd(ctx context.Context, params requestParams
 
 	previous := internalTransactionID{
 		Type: internalTransactionIDType,
-		LT:   fmt.Sprintf("%d", cursorLT),
+		LT:   strconv.FormatUint(cursorLT, 10),
 		Hash: tonHash(cursorHash),
 	}
 	if limit == 0 || cursorLT == 0 {
@@ -482,7 +485,7 @@ func (s *Server) handleTransactionsStd(ctx context.Context, params requestParams
 
 		cursorLT = tx.PrevTxLT
 		cursorHash = tx.PrevTxHash
-		previous = internalTransactionID{Type: internalTransactionIDType, LT: fmt.Sprintf("%d", cursorLT), Hash: tonHash(cursorHash)}
+		previous = internalTransactionID{Type: internalTransactionIDType, LT: strconv.FormatUint(cursorLT, 10), Hash: tonHash(cursorHash)}
 		hasHash = true
 	}
 
@@ -929,12 +932,11 @@ func findBlockTransactionCell(accounts *tlb.ShardAccountBlocks, account []byte, 
 
 	// A positioned inline iterator doubles as a point lookup: the first item is
 	// the exact key or the transaction is absent.
-	txIt, err := accountTransactions.AugDictInlineIteratorAt(64, tlb.AugAccountTransactions{}, skipSingleRef,
-		uint64Cell(lt), false, false, true)
+	txIt, err := blockproof.AccountTransactions(accountTransactions, &lt, false, true)
 	if err != nil {
 		return nil, fmt.Errorf("load account transaction: %w", err)
 	}
-	entry, err := nextAccountTransaction(txIt)
+	entry, err := nextAccountTransaction(&txIt)
 	if err != nil {
 		return nil, err
 	}
@@ -950,12 +952,11 @@ func findBlockTransactionBefore(accounts *tlb.ShardAccountBlocks, account []byte
 		return accountTxEntry{}, err
 	}
 
-	txIt, err := accountTransactions.AugDictInlineIteratorAt(64, tlb.AugAccountTransactions{}, skipSingleRef,
-		uint64Cell(lt), true, false, false)
+	txIt, err := blockproof.AccountTransactions(accountTransactions, &lt, true, false)
 	if err != nil {
 		return accountTxEntry{}, fmt.Errorf("load account transaction before LT: %w", err)
 	}
-	return nextAccountTransaction(txIt)
+	return nextAccountTransaction(&txIt)
 }
 
 func latestBlockTransactions(accounts *tlb.ShardAccountBlocks, account []byte, limit int) ([]accountTxEntry, error) {
@@ -964,18 +965,14 @@ func latestBlockTransactions(accounts *tlb.ShardAccountBlocks, account []byte, l
 		return nil, err
 	}
 
-	txIt, err := accountTransactions.AugDictInlineIterator(64, tlb.AugAccountTransactions{}, skipSingleRef, true, false)
+	txIt, err := blockproof.AccountTransactions(accountTransactions, nil, true, false)
 	if err != nil {
 		return nil, fmt.Errorf("load latest account transactions: %w", err)
 	}
 
 	entries := make([]accountTxEntry, 0, limit)
 	for len(entries) < limit && txIt.Next() {
-		entry, err := accountTransactionFromIterator(txIt)
-		if err != nil {
-			return nil, err
-		}
-		entries = append(entries, entry)
+		entries = append(entries, accountTxEntry{lt: txIt.LT, cell: txIt.Cell})
 	}
 	if err = txIt.Err(); err != nil {
 		return nil, fmt.Errorf("load latest account transactions: %w", err)
@@ -991,17 +988,13 @@ func blockAccountTransactions(accounts *tlb.ShardAccountBlocks, account []byte) 
 		return nil, storage.ErrNotFound
 	}
 
-	accountTransactions, err := accounts.Accounts.LoadValueWithExtra(blockproof.AccountKey(account))
+	accountTransactions := new(cell.Slice)
+	err := accounts.Accounts.LoadValueByBytesKeyInto(account, accountTransactions)
 	if errors.Is(err, cell.ErrNoSuchKeyInDict) {
 		return nil, storage.ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load account block: %w", err)
-	}
-
-	// LoadValueWithExtra keeps the augmentation in front of the value
-	if err = (tlb.AugShardAccountBlocks{}).SkipExtra(accountTransactions); err != nil {
-		return nil, fmt.Errorf("load account block augmentation: %w", err)
 	}
 
 	// acc_trans#5 account_addr:bits256 transactions:(HashmapAug 64 ^Transaction CurrencyCollection)
@@ -1012,44 +1005,24 @@ func blockAccountTransactions(accounts *tlb.ShardAccountBlocks, account []byte) 
 	if magic != 0x5 {
 		return nil, fmt.Errorf("invalid account block magic %x", magic)
 	}
-	storedAccount, err := accountTransactions.LoadSlice(256)
-	if err != nil {
+	var storedAccount [32]byte
+	if err = accountTransactions.LoadSliceInto(storedAccount[:], 256); err != nil {
 		return nil, fmt.Errorf("load account block address: %w", err)
 	}
-	if !bytes.Equal(storedAccount, account) {
+	if !bytes.Equal(storedAccount[:], account) {
 		return nil, fmt.Errorf("account block address does not match dictionary key")
 	}
 	return accountTransactions, nil
 }
 
-func nextAccountTransaction(txIt *cell.AugDictIterator) (accountTxEntry, error) {
+func nextAccountTransaction(txIt *blockproof.TransactionIterator) (accountTxEntry, error) {
 	if !txIt.Next() {
 		if err := txIt.Err(); err != nil {
 			return accountTxEntry{}, fmt.Errorf("load account transaction: %w", err)
 		}
 		return accountTxEntry{}, storage.ErrNotFound
 	}
-	return accountTransactionFromIterator(txIt)
-}
-
-func accountTransactionFromIterator(txIt *cell.AugDictIterator) (accountTxEntry, error) {
-	txKeyLoader, err := txIt.Key().BeginParse()
-	if err != nil {
-		return accountTxEntry{}, fmt.Errorf("begin parse transaction LT: %w", err)
-	}
-	lt, err := txKeyLoader.LoadUInt(64)
-	if err != nil {
-		return accountTxEntry{}, fmt.Errorf("load transaction LT: %w", err)
-	}
-	txCell, err := txIt.Value().LoadRefCell()
-	if err != nil {
-		return accountTxEntry{}, fmt.Errorf("load transaction cell: %w", err)
-	}
-	return accountTxEntry{lt: lt, cell: txCell}, nil
-}
-
-func uint64Cell(value uint64) *cell.Cell {
-	return cell.BeginCell().MustStoreUInt(value, 64).EndCell()
+	return accountTxEntry{lt: txIt.LT, cell: txIt.Cell}, nil
 }
 
 func parseAccountTransaction(txCell *cell.Cell) (*tlb.Transaction, *apiError) {
@@ -1086,8 +1059,8 @@ func extTransactionFromTLB(typeName string, workchain int32, tx *tlb.Transaction
 		Account:       fmt.Sprintf("%d:%x", workchain, tx.AccountAddr),
 		UTime:         tx.Now,
 		Data:          bocBase64(txCell),
-		TransactionID: internalTransactionID{Type: internalTransactionIDType, LT: fmt.Sprintf("%d", tx.LT), Hash: tonHash(tx.Hash)},
-		Fee:           tx.TotalFees.Coins.Nano().String(),
+		TransactionID: internalTransactionID{Type: internalTransactionIDType, LT: strconv.FormatUint(tx.LT, 10), Hash: tonHash(tx.Hash)},
+		Fee:           tx.TotalFees.Coins.NanoRef().String(),
 		StorageFee:    fees.storage.String(),
 		OtherFee:      fees.other.String(),
 		InMsg:         inMsg,
@@ -1125,7 +1098,7 @@ func rawTransactionFromTLB(workchain int32, tx *tlb.Transaction, txCell *cell.Ce
 		},
 		UTime:         tx.Now,
 		Data:          bocBase64(txCell),
-		TransactionID: internalTransactionID{Type: internalTransactionIDType, LT: fmt.Sprintf("%d", tx.LT), Hash: tonHash(tx.Hash)},
+		TransactionID: internalTransactionID{Type: internalTransactionIDType, LT: strconv.FormatUint(tx.LT, 10), Hash: tonHash(tx.Hash)},
 		Fee:           totalFee.String(),
 		StorageFee:    fees.storage.String(),
 		OtherFee:      otherFee.String(),
@@ -1457,7 +1430,7 @@ func rawMessageFromTLB(msg *tlb.Message, msgCell *cell.Cell) (*rawMessage, error
 
 	formatted := rawMessage{
 		Type:            rawMessageType,
-		Hash:            tonHash(msgCell.Hash()),
+		Hash:            cellHashString(msgCell),
 		Source:          accountAddress{Type: accountAddressType},
 		Destination:     accountAddress{Type: accountAddressType},
 		ExtraCurrencies: []extraCurrency{},
@@ -1468,10 +1441,10 @@ func rawMessageFromTLB(msg *tlb.Message, msgCell *cell.Cell) (*rawMessage, error
 	case *tlb.InternalMessage:
 		formatted.Source.AccountAddress = friendlyAddress(typed.SrcAddr)
 		formatted.Destination.AccountAddress = friendlyAddress(typed.DstAddr)
-		formatted.Value = typed.Amount.Nano().String()
-		formatted.FwdFee = typed.FwdFee.Nano().String()
-		formatted.IHRFee = typed.IHRFee.Nano().String()
-		formatted.CreatedLT = fmt.Sprintf("%d", typed.CreatedLT)
+		formatted.Value = typed.Amount.NanoRef().String()
+		formatted.FwdFee = typed.FwdFee.NanoRef().String()
+		formatted.IHRFee = typed.IHRFee.NanoRef().String()
+		formatted.CreatedLT = strconv.FormatUint(typed.CreatedLT, 10)
 		formatted.MsgData = msgDataFromStateAndBody(typed.StateInit, typed.Body)
 		formatted.BodyHash = messageBodyHash(typed.Body)
 	case *tlb.ExternalMessage:
@@ -1487,7 +1460,7 @@ func rawMessageFromTLB(msg *tlb.Message, msgCell *cell.Cell) (*rawMessage, error
 		formatted.Value = "0"
 		formatted.FwdFee = "0"
 		formatted.IHRFee = "0"
-		formatted.CreatedLT = fmt.Sprintf("%d", typed.CreatedLT)
+		formatted.CreatedLT = strconv.FormatUint(typed.CreatedLT, 10)
 		formatted.MsgData = msgDataFromStateAndBody(typed.StateInit, typed.Body)
 		formatted.BodyHash = messageBodyHash(typed.Body)
 	default:
@@ -1525,8 +1498,8 @@ func messageForwardFee(msg *tlb.Message) *big.Int {
 	}
 
 	if typed, ok := msg.Msg.(*tlb.InternalMessage); ok {
-		total.Add(total, typed.FwdFee.Nano())
-		total.Add(total, typed.IHRFee.Nano())
+		total.Add(total, typed.FwdFee.NanoRef())
+		total.Add(total, typed.IHRFee.NanoRef())
 	}
 	return total
 }
@@ -1574,7 +1547,7 @@ func extMessageFromTLB(msg *tlb.Message, msgCell *cell.Cell) (*extMessage, error
 
 	formatted := extMessage{
 		Type:            extMessageType,
-		Hash:            tonHash(msgCell.Hash()),
+		Hash:            cellHashString(msgCell),
 		ExtraCurrencies: []extraCurrency{},
 		MsgData:         msgDataRaw{Type: msgDataRawType},
 	}
@@ -1583,10 +1556,10 @@ func extMessageFromTLB(msg *tlb.Message, msgCell *cell.Cell) (*extMessage, error
 	case *tlb.InternalMessage:
 		formatted.Source = friendlyAddress(typed.SrcAddr)
 		formatted.Destination = friendlyAddress(typed.DstAddr)
-		formatted.Value = typed.Amount.Nano().String()
-		formatted.FwdFee = typed.FwdFee.Nano().String()
-		formatted.IHRFee = typed.IHRFee.Nano().String()
-		formatted.CreatedLT = fmt.Sprintf("%d", typed.CreatedLT)
+		formatted.Value = typed.Amount.NanoRef().String()
+		formatted.FwdFee = typed.FwdFee.NanoRef().String()
+		formatted.IHRFee = typed.IHRFee.NanoRef().String()
+		formatted.CreatedLT = strconv.FormatUint(typed.CreatedLT, 10)
 		formatted.MsgData = msgDataFromStateAndBody(typed.StateInit, typed.Body)
 		formatted.BodyHash = messageBodyHash(typed.Body)
 	case *tlb.ExternalMessage:
@@ -1604,7 +1577,7 @@ func extMessageFromTLB(msg *tlb.Message, msgCell *cell.Cell) (*extMessage, error
 		formatted.Value = "0"
 		formatted.FwdFee = "0"
 		formatted.IHRFee = "0"
-		formatted.CreatedLT = fmt.Sprintf("%d", typed.CreatedLT)
+		formatted.CreatedLT = strconv.FormatUint(typed.CreatedLT, 10)
 		formatted.MsgData = msgDataFromStateAndBody(typed.StateInit, typed.Body)
 		formatted.BodyHash = messageBodyHash(typed.Body)
 	default:
@@ -1649,7 +1622,12 @@ func messageBodyHash(body *cell.Cell) string {
 	if body == nil {
 		return tonHash(make([]byte, 32))
 	}
-	return tonHash(body.Hash())
+	return cellHashString(body)
+}
+
+func cellHashString(c *cell.Cell) string {
+	hash := c.HashKey()
+	return tonHash(hash[:])
 }
 
 func friendlyAddress(addr *address.Address) string {

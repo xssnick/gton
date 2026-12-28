@@ -682,7 +682,8 @@ func BenchmarkWalkBlockTransactions(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		count := 0
-		if err := walkBlockTransactions(accounts, func(blockTxEntry) (bool, error) {
+		var cursor blockTxCursor
+		if err := cursor.walk(accounts, func(blockTxEntry) (bool, error) {
 			count++
 			return true, nil
 		}); err != nil {
@@ -1120,4 +1121,79 @@ func TestTransactionsHistoryWalkReusesCachedBlock(t *testing.T) {
 			t.Fatalf("unexpected error: %+v", apiErr)
 		}
 	})
+}
+
+func TestBlockTransactionCursorSeeksWithinEveryAccount(t *testing.T) {
+	// All accounts share some LTs. Their ordered tails include smaller
+	// LTs than the matched key, including 0 after the largest possible key.
+	var lists []testHTTPAPIAccountTxs
+	for i := 1; i <= 5; i++ {
+		txs := map[uint64]*cell.Cell{}
+		for _, lt := range []uint64{0, uint64(i), 10, 1 << 63, ^uint64(0)} {
+			txs[lt] = cell.BeginCell().MustStoreUInt(uint64(i), 8).MustStoreUInt(lt, 64).EndCell()
+		}
+		lists = append(lists, testHTTPAPIAccountTxs{account: bytes.Repeat([]byte{byte(i)}, 32), txs: txs})
+	}
+
+	accounts, err := blockAccountBlocks(testHTTPAPIBlockWithAccountTxs(t, lists))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all []blockTxEntry
+	var first blockTxCursor
+	if err = first.walk(accounts, func(e blockTxEntry) (bool, error) {
+		all = append(all, e)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 25 {
+		t.Fatal("missing input")
+	}
+
+	for i, item := range all {
+		for _, mode := range []string{"lt", "hash", "both"} {
+			want := i + 1
+			var cursor blockTxCursor
+			if mode != "hash" {
+				cursor.lt = &item.lt
+			}
+			if mode != "lt" {
+				cursor.hash = item.cell.Hash()
+			}
+			if mode == "lt" {
+				for j, e := range all[:i] {
+					if e.lt == item.lt {
+						want = j + 1
+						break
+					}
+				}
+			}
+
+			err = cursor.walk(accounts, func(e blockTxEntry) (bool, error) {
+				if want >= len(all) || all[want].lt != e.lt || !bytes.Equal(all[want].account, e.account) || all[want].cell.HashKey() != e.cell.HashKey() {
+					t.Fatalf("cursor mode=%s idx=%d, next=%d", mode, i, want)
+				}
+				want++
+				return true, nil
+			})
+			if err != nil || want != len(all) || cursor.hash != nil || cursor.lt != nil {
+				t.Fatalf("cursor mode=%s idx=%d exhausted at %d: %v", mode, i, want, err)
+			}
+		}
+	}
+
+	for _, cursor := range []blockTxCursor{
+		{lt: new(uint64(15))},
+		{lt: new(uint64(10)), hash: all[0].cell.Hash()},
+		{hash: make([]byte, 32)},
+	} {
+		err = cursor.walk(accounts, func(e blockTxEntry) (bool, error) {
+			t.Fatal("returned transactions after a missing cursor")
+			return false, nil
+		})
+		if err != nil || cursor.hash == nil && cursor.lt == nil {
+			t.Fatalf("missing cursor: %v", err)
+		}
+	}
 }

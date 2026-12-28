@@ -666,7 +666,7 @@ func (b *transactionSearchBlock) findTransaction(account []byte, lt uint64) (*ce
 		if err != nil {
 			return nil, fmt.Errorf("load account block: %w", err)
 		}
-		b.accountBlock, err = accountBlockFromValue(value)
+		b.accountBlock, err = accountBlockFromValue(value, account)
 		if err != nil {
 			return nil, err
 		}
@@ -852,27 +852,11 @@ func (s *Server) handleListBlockTransactions(ctx context.Context, query ton.List
 		proof = blockProof
 	}
 
-	ids := make([]ton.TransactionID, len(txs.items))
-	txIDMode := query.Mode &^ 256
-	for i, item := range txs.items {
-		mode := txIDMode
-		if item.metadata != nil {
-			mode |= 256
-		}
-		ids[i] = ton.TransactionID{
-			Flags:    mode,
-			Account:  item.account,
-			LT:       item.lt,
-			Hash:     item.hash,
-			Metadata: item.metadata,
-		}
-	}
-
 	return ton.BlockTransactions{
 		ID:             blockproof.CloneBlockID(*query.ID),
 		ReqCount:       int32(query.Count),
 		Incomplete:     txs.incomplete,
-		TransactionIds: ids,
+		TransactionIds: txs.items,
 		Proof:          proof,
 	}
 }
@@ -902,11 +886,6 @@ func (s *Server) handleListBlockTransactionsExt(ctx context.Context, query ton.L
 		return errorResponse(err, "cannot list block transactions")
 	}
 
-	txs := make([]*cell.Cell, len(list.items))
-	for i, item := range list.items {
-		txs[i] = item.cell
-	}
-
 	var proof []byte
 	if proofBuilder != nil {
 		blockProof, err := proofBuilder.CreateProof()
@@ -920,7 +899,7 @@ func (s *Server) handleListBlockTransactionsExt(ctx context.Context, query ton.L
 		ID:           blockproof.CloneBlockID(*query.ID),
 		ReqCount:     int32(query.Count),
 		Incomplete:   list.incomplete,
-		Transactions: txs,
+		Transactions: list.cells,
 		Proof:        proof,
 	}
 }
@@ -1052,49 +1031,30 @@ func (s *Server) handleOutMsgQueueSizes(ctx context.Context, query ton.GetOutMsg
 	}
 }
 
-type blockTxItem struct {
-	account  []byte
-	lt       uint64
-	hash     []byte
-	cell     *cell.Cell
-	metadata *ton.TransactionMetadata
-}
-
 type blockTransactionList struct {
-	items      []blockTxItem
+	items      []ton.TransactionID
+	cells      []*cell.Cell
 	incomplete bool
-}
-
-// skipSingleRef bounds an aug dict leaf value of the `^X` shape without
-// materializing the ref.
-func skipSingleRef(loader *cell.Slice) error {
-	return loader.SkipBitsAndRefs(0, 1)
 }
 
 // listBlockTransactions walks ShardAccountBlocks with positioned iterators:
 // one descent to the start position per dictionary instead of a root-to-leaf
 // lookup per returned item, visiting the same cells, so proofs built from a
-// traced root are unchanged. attachMetadata distinguishes the plain variant
+// traced root are unchanged. includeIDs distinguishes the plain variant
 // (metadata objects go into transaction ids) from the Ext one, which only
 // needs the InMsgDescr path visited so the proof retains it.
-func listBlockTransactions(root *cell.Cell, mode uint32, reqCount uint32, after *ton.TransactionID3, attachMetadata bool) (blockTransactionList, error) {
+func listBlockTransactions(root *cell.Cell, mode uint32, reqCount uint32, after *ton.TransactionID3, includeIDs bool) (blockTransactionList, error) {
 	withMetadata := mode&256 != 0
 	data, err := blockTransactionData(root, withMetadata)
 	if err != nil {
 		return blockTransactionList{}, err
 	}
-	if reqCount == 0 {
-		return blockTransactionList{incomplete: true}, nil
-	}
-	if data.shardAccounts.Accounts == nil || data.shardAccounts.Accounts.AugmentedDictionary == nil {
-		return blockTransactionList{}, nil
+	if reqCount == 0 || data.shardAccounts.Accounts == nil || data.shardAccounts.Accounts.AugmentedDictionary == nil {
+		return blockTransactionList{items: []ton.TransactionID{}, cells: []*cell.Cell{}, incomplete: reqCount == 0}, nil
 	}
 
 	reverse := mode&64 != 0
-	limit := int(reqCount)
-	if limit > maxListBlockTransactions {
-		limit = maxListBlockTransactions
-	}
+	limit := int(min(reqCount, maxListBlockTransactions))
 
 	accounts := data.shardAccounts.Accounts.AugmentedDictionary
 	var accIt *cell.AugDictIterator
@@ -1111,90 +1071,88 @@ func listBlockTransactions(root *cell.Cell, mode uint32, reqCount uint32, after 
 		return blockTransactionList{}, fmt.Errorf("lookup account block: %w", err)
 	}
 
-	out := make([]blockTxItem, 0, limit)
-	eof := false
+	// Build just the requested wire representation. The extended response
+	// needs cells and never consumes separately materialized ids or hashes.
+	var out blockTransactionList
+	if includeIDs {
+		out.items = make([]ton.TransactionID, 0, limit)
+	} else {
+		out.cells = make([]*cell.Cell, 0, limit)
+	}
 
-	for len(out) < limit {
+	// Building a transaction iterator moves the view to the heap, although the
+	// iterator only copies from it. Reuse one per walk instead of allocating
+	// it for every account.
+	var item cell.AugDictItemView
+	for limit > 0 {
 		if !accIt.Next() {
 			if err = accIt.Err(); err != nil {
 				return blockTransactionList{}, fmt.Errorf("lookup account block: %w", err)
 			}
-			eof = true
-			break
+			return out, nil
 		}
 
-		accountKeyLoader, err := accIt.Key().BeginParse()
-		if err != nil {
-			return blockTransactionList{}, fmt.Errorf("begin parse account key: %w", err)
-		}
-		account, err := accountKeyLoader.LoadSlice(256)
-		if err != nil {
-			return blockTransactionList{}, fmt.Errorf("load account key: %w", err)
+		item = accIt.View()
+		if err = blockproof.LoadAccountBlockHeader(&item); err != nil {
+			return blockTransactionList{}, err
 		}
 
-		// acc_trans#5 account_addr:bits256 transactions:(HashmapAug 64 ^Transaction CurrencyCollection)
-		accountValue := accIt.Value()
-		magic, err := accountValue.LoadUInt(4)
-		if err != nil {
-			return blockTransactionList{}, fmt.Errorf("load account block magic: %w", err)
-		}
-		if magic != 0x5 {
-			return blockTransactionList{}, fmt.Errorf("invalid account block magic %x", magic)
-		}
-		if err = accountValue.SkipBits(256); err != nil {
-			return blockTransactionList{}, fmt.Errorf("load account block address: %w", err)
+		var account []byte
+		if includeIDs || continueAccount != nil {
+			account, err = item.Key.LoadSlice(256)
+			if err != nil {
+				return blockTransactionList{}, fmt.Errorf("load account key: %w", err)
+			}
 		}
 
-		var ltIt *cell.AugDictIterator
+		var start *uint64
 		if continueAccount != nil && bytes.Equal(account, continueAccount) {
-			startLT := cell.BeginCell().MustStoreUInt(continueLT, 64).EndCell()
-			ltIt, err = accountValue.AugDictInlineIteratorAt(64, tlb.AugAccountTransactions{}, skipSingleRef, startLT, reverse, false, false)
-		} else {
-			ltIt, err = accountValue.AugDictInlineIterator(64, tlb.AugAccountTransactions{}, skipSingleRef, reverse, false)
+			start = &continueLT
 		}
+		ltIt, err := blockproof.AccountTransactions(&item.Value, start, reverse, false)
 		if err != nil {
 			return blockTransactionList{}, fmt.Errorf("lookup account transaction: %w", err)
 		}
 
-		for len(out) < limit && ltIt.Next() {
-			txKeyLoader, err := ltIt.Key().BeginParse()
-			if err != nil {
-				return blockTransactionList{}, fmt.Errorf("begin parse transaction lt: %w", err)
-			}
-			lt, err := txKeyLoader.LoadUInt(64)
-			if err != nil {
-				return blockTransactionList{}, fmt.Errorf("load transaction lt: %w", err)
-			}
-			txCell, err := ltIt.Value().LoadRefCell()
-			if err != nil {
-				return blockTransactionList{}, fmt.Errorf("load transaction cell: %w", err)
-			}
-
-			item := blockTxItem{
-				account: account,
-				lt:      lt,
-				hash:    txCell.Hash(),
-				cell:    txCell,
-			}
-			if withMetadata {
-				if attachMetadata {
-					metadata, err := transactionMetadata(data.inMsgDescr, txCell)
-					if err != nil {
+		// Once the first account is positioned, all subsequent accounts
+		// have strictly different keys, even when iterating in reverse.
+		continueAccount = nil
+		for limit > 0 && ltIt.Next() {
+			limit--
+			if !includeIDs {
+				if withMetadata {
+					if err = visitTransactionMetadata(data.inMsgDescr, ltIt.Cell); err != nil {
 						return blockTransactionList{}, err
 					}
-					item.metadata = metadata
-				} else if err = visitTransactionMetadata(data.inMsgDescr, txCell); err != nil {
+				}
+				out.cells = append(out.cells, ltIt.Cell)
+				continue
+			}
+
+			id := ton.TransactionID{
+				Flags:   mode &^ 256,
+				Account: account,
+				LT:      ltIt.LT,
+				Hash:    ltIt.Cell.Hash(),
+			}
+			if withMetadata {
+				id.Metadata, err = transactionMetadata(data.inMsgDescr, ltIt.Cell)
+				if err != nil {
 					return blockTransactionList{}, err
 				}
+				if id.Metadata != nil {
+					id.Flags |= 256
+				}
 			}
-			out = append(out, item)
+			out.items = append(out.items, id)
 		}
 		if err = ltIt.Err(); err != nil {
 			return blockTransactionList{}, fmt.Errorf("lookup account transaction: %w", err)
 		}
 	}
 
-	return blockTransactionList{items: out, incomplete: !eof}, nil
+	out.incomplete = true
+	return out, nil
 }
 
 type blockTransactionsData struct {
@@ -1290,7 +1248,7 @@ func skipCurrencyCollection(loader *cell.Slice) error {
 	return loader.SkipBitsAndRefs(0, 1)
 }
 
-func accountBlockFromValue(value *cell.Slice) (*tlb.AccountBlock, error) {
+func accountBlockFromValue(value *cell.Slice, account []byte) (*tlb.AccountBlock, error) {
 	if err := skipCurrencyCollection(value); err != nil {
 		return nil, fmt.Errorf("load account block augmentation: %w", err)
 	}
@@ -1298,6 +1256,9 @@ func accountBlockFromValue(value *cell.Slice) (*tlb.AccountBlock, error) {
 	var accountBlock tlb.AccountBlock
 	if err := tlb.LoadFromCell(&accountBlock, value); err != nil {
 		return nil, fmt.Errorf("load account block: %w", err)
+	}
+	if !bytes.Equal(accountBlock.Addr, account) {
+		return nil, fmt.Errorf("account block address does not match dictionary key")
 	}
 	return &accountBlock, nil
 }
@@ -1345,23 +1306,21 @@ func transactionInboundMessageEnvelope(inMsgDescr *cell.AugmentedDictionary, txC
 		return nil, nil
 	}
 
-	msgHash := msg.Hash()
+	msgHash := msg.HashKey()
 	if inMsgDescr == nil {
 		return nil, fmt.Errorf("no InMsg in InMsgDescr for message with hash %x", msgHash)
 	}
 
-	value, err := inMsgDescr.LoadValueWithExtra(blockproof.AccountKey(msgHash))
+	var value cell.Slice
+	err = inMsgDescr.LoadValueByBytesKeyInto(msgHash[:], &value)
 	if errors.Is(err, cell.ErrNoSuchKeyInDict) {
 		return nil, fmt.Errorf("no InMsg in InMsgDescr for message with hash %x", msgHash)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lookup inbound message descriptor: %w", err)
 	}
-	if err = skipImportFees(value); err != nil {
-		return nil, fmt.Errorf("load inbound message descriptor augmentation: %w", err)
-	}
 
-	envelope, err := inMsgEnvelope(value)
+	envelope, err := inMsgEnvelope(&value)
 	if errors.Is(err, errInMsgEnvelopeNotFound) {
 		return nil, nil
 	}
@@ -1571,7 +1530,7 @@ func findTransactionInAccountBlocks(shardAccounts *tlb.ShardAccountBlocks, accou
 		return nil, fmt.Errorf("load account block: %w", err)
 	}
 
-	accountBlock, err := accountBlockFromValue(accountValue)
+	accountBlock, err := accountBlockFromValue(accountValue, account)
 	if err != nil {
 		return nil, err
 	}
