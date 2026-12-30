@@ -1116,7 +1116,7 @@ func attachFullCollatedTestNeighbors(tb testing.TB, req *ShardRequest) {
 			EndLT: req.Masterchain.EndLT,
 		},
 	}
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return state.GenLT }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return state.GenLT, nil }
 }
 
 func testBuilder() *Builder {

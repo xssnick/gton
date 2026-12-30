@@ -1435,8 +1435,14 @@ func TestHistoricalShardEndLTReusesMatchingNeighborFrontier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := resolve(id.SeqNo, masterchainWorkchainID, 0); got != current.state.GenLT {
-		t.Fatalf("masterchain end lt = %d, want %d", got, current.state.GenLT)
+	if got, err := resolve(id.SeqNo, masterchainWorkchainID, 0); err != nil || got != current.state.GenLT {
+		t.Fatalf("masterchain end lt = %d (%v), want %d", got, err, current.state.GenLT)
+	}
+	if got, err := resolve(id.SeqNo, 0, 0); err != nil || got != 0 {
+		t.Fatalf("unregistered shard end lt = %d (%v), want 0", got, err)
+	}
+	if _, err = resolve(id.SeqNo-1, 0, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("unloaded masterchain block error = %v, want ErrInvalidInput", err)
 	}
 }
 
@@ -1469,11 +1475,11 @@ func TestHistoricalShardEndLTUsesCandidateRegistryForNewMasterFrontier(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := resolve(masterID.SeqNo, 0, 0); got != 100 {
-		t.Fatalf("predecessor shard end lt = %d, want 100", got)
+	if got, err := resolve(masterID.SeqNo, 0, 0); err != nil || got != 100 {
+		t.Fatalf("predecessor shard end lt = %d (%v), want 100", got, err)
 	}
-	if got := resolve(masterID.SeqNo+1, 0, 0); got != 200 {
-		t.Fatalf("candidate shard end lt = %d, want 200", got)
+	if got, err := resolve(masterID.SeqNo+1, 0, 0); err != nil || got != 200 {
+		t.Fatalf("candidate shard end lt = %d (%v), want 200", got, err)
 	}
 	processed, err := newShardEndLTResolver(resolve).alreadyProcessed(
 		[]tlb.ProcessedUptoRecord{{

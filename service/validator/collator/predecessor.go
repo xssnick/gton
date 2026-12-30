@@ -179,6 +179,12 @@ func parsePredecessorParts(
 		return tlb.ShardStateStats{}, tlb.OutMsgQueueInfo{}, 0,
 			fmt.Errorf("%w: validator fees contain extra currencies", ErrInvalidInput)
 	}
+	// ShardState::unpack_state walks the whole balance, so its cells have to be
+	// in the collated proof even when nothing else in the block reads them.
+	if err := validateExtraCurrencies(stats.TotalBalance.ExtraCurrencies); err != nil {
+		return tlb.ShardStateStats{}, tlb.OutMsgQueueInfo{}, 0,
+			fmt.Errorf("%w: invalid predecessor total balance: %v", ErrInvalidInput, err)
+	}
 	accountsBalance, err := loadAccountsBalance(state.Accounts.ShardAccounts)
 	if err != nil {
 		return tlb.ShardStateStats{}, tlb.OutMsgQueueInfo{}, 0,
@@ -253,6 +259,10 @@ func splitPredecessor(prepared *preparedPredecessor) error {
 	if err != nil {
 		return err
 	}
+	// ShardState::split walks the balance of the taken half as well.
+	if err = validateExtraCurrencies(prepared.stats.TotalBalance.ExtraCurrencies); err != nil {
+		return fmt.Errorf("%w: invalid split total balance: %v", ErrInvalidInput, err)
+	}
 	prepared.stats.TotalValidatorFees, err = splitValidatorFees(
 		prepared.stats.TotalValidatorFees,
 		uint64(target.GetShardID()) > uint64(state.ShardIdent.GetShardID()),
@@ -301,11 +311,6 @@ func mergePredecessors(
 	rightStats, rightQueue, rightSize, err := parsePredecessorParts(req.Previous2, &right)
 	if err != nil {
 		return preparedPredecessor{}, err
-	}
-	// The complete queue is scanned after a merge. That work stays bounded only
-	// while both children satisfy the protocol merge threshold.
-	if leftSize > mergeMaxQueueSize || rightSize > mergeMaxQueueSize {
-		return preparedPredecessor{}, fmt.Errorf("%w: merge predecessor outbound queue exceeds the merge limit", ErrInvalidInput)
 	}
 
 	accounts := &tlb.ShardAccountsAugDict{AugmentedDictionary: left.Accounts.ShardAccounts.Copy()}

@@ -458,7 +458,7 @@ func staleOwnQueueRequestWithClaim(t *testing.T, stale int, withClaim bool) Shar
 	// local predecessor inside normalizeTrivialNeighbors, so the effective set —
 	// and therefore everything cleanup does — is the same one either way.
 	attachFullCollatedTestNeighbors(t, &req)
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return startLT }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return startLT, nil }
 	bindZerostatePredecessor(t, &req)
 
 	return req

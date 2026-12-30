@@ -22,9 +22,12 @@ var candidateTransactionSets = sync.Pool{
 }
 
 type candidateTLB struct {
-	ctx          context.Context
-	left         int
-	weak         bool
+	ctx  context.Context
+	left int
+	weak bool
+	// stored accepts a lazy reference without opening it. It stands for a cell
+	// this node keeps in its own state, so nothing can be missing behind it.
+	stored       bool
 	section      string
 	transactions map[cell.Hash]struct{}
 }
@@ -154,6 +157,9 @@ func (v *candidateTLB) check(root *cell.Cell, kind candidateShape, width uint) b
 		return false
 	}
 	if root.IsSpecial() {
+		if v.stored && root.IsLazy() {
+			return true
+		}
 		return v.weak && root.GetType() == cell.PrunedCellType
 	}
 

@@ -108,9 +108,9 @@ func (v *SemanticVerifier) VerifyCandidateTransition(ctx context.Context, transi
 // distinct envelopes. The parse is a pure function of the cell's content,
 // every downstream comparison is by hash (equalCell, HashKey), and the entries
 // die with the validation, so caching by content hash changes nothing
-// observable but the work. Reject parity survives too: within one candidate,
-// equal content is one node of the proof DAG, so the first parse's resolution
-// of that node is exactly the residency check every later door would repeat.
+// observable but the work. A cached envelope says nothing about which cells
+// another copy of it holds: the block may carry in full what the predecessor
+// proof prunes. verifyQueuedEnvelopeCells checks queue entries for that.
 //
 // Scoped to one replay on purpose: a process-wide cache would retain each
 // envelope's root and, through its refs, the whole proof DAG of a candidate
@@ -153,11 +153,10 @@ type semanticReplay struct {
 	candidate  *verifiedCandidate
 	previous   *tlb.ShardStateUnsplit
 
-	blockContext     *tvm.BlockContext
-	inMessages       *tlb.InMsgDescrAugDict
-	outMessages      *tlb.OutMsgDescrAugDict
-	accountBlocks    *tlb.ShardAccountBlocksAugDict
-	replayedAccounts *tlb.ShardAccountsAugDict
+	blockContext  *tvm.BlockContext
+	inMessages    *tlb.InMsgDescrAugDict
+	outMessages   *tlb.OutMsgDescrAugDict
+	accountBlocks *tlb.ShardAccountBlocksAugDict
 
 	// accountBlockIndex is the structural pass's decode of every AccountBlock.
 	// It is frozen when that pass returns, so the precheck may read it from its
@@ -260,12 +259,9 @@ func newSemanticReplay(
 		outMessages:       outMessages,
 		accountBlocks:     candidate.accountBlocks,
 		accountBlockIndex: candidate.accountBlockIndex,
-		replayedAccounts: &tlb.ShardAccountsAugDict{
-			AugmentedDictionary: prepared.previous.Accounts.ShardAccounts.Copy(),
-		},
-		accounts:    make(map[[32]byte]*semanticAccountResult),
-		consumedIn:  make(map[cell.Hash]struct{}),
-		consumedOut: make(map[cell.Hash]struct{}),
+		accounts:          make(map[[32]byte]*semanticAccountResult),
+		consumedIn:        make(map[cell.Hash]struct{}),
+		consumedOut:       make(map[cell.Hash]struct{}),
 	}
 	if err := replay.loadMasterSpecialTransactions(); err != nil {
 		return nil, err
@@ -558,15 +554,8 @@ func (r *semanticReplay) verifyAccounts() error {
 		return err
 	}
 	r.replayAccountLanes(lanes)
-	if err = r.mergeAccountLanes(lanes); err != nil {
-		return err
-	}
 
-	if !equalCell(r.replayedAccounts.RootCell(), r.candidate.state.Accounts.ShardAccounts.RootCell()) {
-		return fmt.Errorf("%w: replayed account dictionary differs from candidate state", ErrInvalidInput)
-	}
-
-	return nil
+	return r.mergeAccountLanes(lanes)
 }
 
 // decodeAccountLanes projects the structural pass's account-block index onto one
@@ -678,7 +667,6 @@ func (r *semanticReplay) mergeAccountLanes(lanes []semanticAccountLane) error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
-	replayed := make([]cell.AugmentedEntry, 0, len(lanes))
 	for i := range lanes {
 		lane := &lanes[i]
 		if lane.err != nil {
@@ -707,27 +695,56 @@ func (r *semanticReplay) mergeAccountLanes(lanes []semanticAccountLane) error {
 		if err = addAggregateGas(&r.specialGasUsed, lane.specialGas, r.specialGasLimit); err != nil {
 			return err
 		}
-		entry, deleted, err := accountDictionaryEntry(&lane.account)
-		if err != nil {
-			return fmt.Errorf("apply replayed account %x: %w", lane.key, err)
-		}
-		if deleted {
-			if err = r.replayedAccounts.Delete(entry.Key); err != nil {
-				return fmt.Errorf("apply replayed account %x: %w", lane.key, err)
-			}
-		} else if entry.Value != nil {
-			replayed = append(replayed, entry)
+		if err = r.compareReplayedAccount(lane); err != nil {
+			return err
 		}
 		r.accounts[lane.key] = lane.result
 		r.shape.Transactions += lane.transactions
 		r.messageProcessing = append(r.messageProcessing, lane.processing...)
 	}
 
-	// One descent for the whole replay: the accounts are already in ascending
-	// key order, and the resulting dictionary is the one repeated writes build.
-	if err := r.replayedAccounts.SetMany(replayed, collationParallelism); err != nil {
-		return fmt.Errorf("%w: apply replayed accounts: %v", ErrInvalidInput, err)
+	return nil
+}
+
+// compareReplayedAccount requires the candidate state to hold exactly the
+// account the lane produced. Together with precheckAccountUpdates, which binds
+// every difference between the two dictionaries to an AccountBlock and checks
+// every changed augmentation, this fixes the whole candidate dictionary.
+//
+// The dictionary is not rebuilt from the predecessor, and the reference does not
+// rebuild it either. The collated proof holds only the balances the collator
+// read, and those depend on the order of its updates: around an account created
+// and destroyed in the same block it sums a subtree from smaller parts and never
+// reads the balance that the predecessor stores for it.
+func (r *semanticReplay) compareReplayedAccount(lane *semanticAccountLane) error {
+	entry, _, err := accountDictionaryEntry(&lane.account)
+	if err != nil {
+		return fmt.Errorf("apply replayed account %x: %w", lane.key, err)
 	}
+
+	var stored cell.Slice
+	err = r.candidate.state.Accounts.ShardAccounts.LoadValueByBytesKeyInto(lane.key[:], &stored)
+	if errors.Is(err, cell.ErrNoSuchKeyInDict) {
+		if entry.Value != nil {
+			return fmt.Errorf("%w: replayed account %x is absent from candidate state", ErrInvalidInput, lane.key)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: load candidate account %x: %v", ErrInvalidInput, lane.key, err)
+	}
+	if entry.Value == nil {
+		return fmt.Errorf("%w: candidate state holds account %x which the replay left nonexistent", ErrInvalidInput, lane.key)
+	}
+
+	value, err := stored.ToCell()
+	if err != nil {
+		return fmt.Errorf("%w: decode candidate account %x: %v", ErrInvalidInput, lane.key, err)
+	}
+	if !equalCell(value, entry.Value) {
+		return fmt.Errorf("%w: replayed account %x differs from candidate state", ErrInvalidInput, lane.key)
+	}
+
 	return nil
 }
 

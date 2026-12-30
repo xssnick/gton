@@ -596,12 +596,11 @@ func (p *preparedValidationCandidate) bindConfig(ctx context.Context, config *Co
 	if err = parseExact(&accounts, accountsRoot); err != nil {
 		return fmt.Errorf("%w: decode candidate accounts: %v", ErrInvalidInput, err)
 	}
-	// The accounts dictionary is not walked here. verifyAccounts rebuilds it
-	// from the predecessor with one update per account block and compares the
-	// resulting root cell, so every node of the candidate tree is pinned to a
-	// canonically built one. A walk would be O(all accounts in the shard) plus
-	// a DepthBalanceInfo recomputation per node, against a state that is never
-	// pruned.
+	// The accounts dictionary is not walked here. precheckAccountUpdates checks
+	// every node that differs from the predecessor's dictionary, and the others
+	// are the predecessor's own by hash. A walk would be O(all accounts in the
+	// shard) plus a DepthBalanceInfo recomputation per node, against a state that
+	// is never pruned.
 	if accounts.AugmentedDictionary == nil {
 		return fmt.Errorf("%w: invalid candidate accounts dictionary", ErrInvalidInput)
 	}

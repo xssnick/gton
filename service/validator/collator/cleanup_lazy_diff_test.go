@@ -232,7 +232,7 @@ func multiNeighborQueueRequest(t *testing.T, masterBound, shardBound, foreignBou
 	}
 	if !full {
 		req.Neighbors = masterchainNeighbor(req, covering)
-		req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return startLT }
+		req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return startLT, nil }
 		return req
 	}
 

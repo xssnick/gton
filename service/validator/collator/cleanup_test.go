@@ -77,11 +77,11 @@ func TestBuildCandidateDequeuesNeighborCoveredEntries(t *testing.T) {
 		LastMsgLT:   startLT - 10,
 		LastMsgHash: processedInfinityHash,
 	})
-	req.NeighborShardEndLT = func(mcSeqno uint32, workchain int32, prefix uint64) uint64 {
+	req.NeighborShardEndLT = func(mcSeqno uint32, workchain int32, prefix uint64) (uint64, error) {
 		if mcSeqno != req.Masterchain.ID.SeqNo || workchain != 0 {
 			t.Fatalf("unexpected shard end lt query (%d, %d, %x)", mcSeqno, workchain, prefix)
 		}
-		return shardEndLT
+		return shardEndLT, nil
 	}
 
 	candidate, err := testBuilder().BuildShard(context.Background(), req)
@@ -184,7 +184,7 @@ func TestBuildCandidateBoundsQueueCleanupWork(t *testing.T) {
 		LastMsgLT:   startLT - 10,
 		LastMsgHash: processedInfinityHash,
 	})
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return math.MaxUint64 }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return math.MaxUint64, nil }
 	// The first dequeue exhausts the normal byte class: the second covered
 	// entry stays for a later block.
 	req.Masterchain.Config.basechain.limits.bytes = limitThresholds{0, 1, 1 << 40, 1 << 41}
@@ -222,7 +222,7 @@ func TestBuildCandidateWithoutNeighborRecordsKeepsQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A resolver without records must not change a single byte.
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return math.MaxUint64 }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return math.MaxUint64, nil }
 	withResolver, err := testBuilder().BuildShard(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -269,7 +269,7 @@ func TestBuildCandidateValidatesQueueCleanupInputs(t *testing.T) {
 	}
 
 	req = base
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return math.MaxUint64 }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return math.MaxUint64, nil }
 	req.Masterchain.Config.capabilities &^= capShortDequeue
 	if _, err := testBuilder().BuildShard(context.Background(), req); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("error = %v, want ErrUnsupported without the short dequeue capability", err)

@@ -41,7 +41,7 @@ func parseQueueEntryReference(value *cell.Slice, key msgpool.QueueKey) (queueEnt
 	if err := parseExact(&internal, env.Msg); err != nil {
 		return queueEntry{}, fmt.Errorf("%w: decode queued message %x: %v", ErrInvalidInput, key, err)
 	}
-	if err := validateQueuedExtraCurrencies(internal.ExtraCurrencies); err != nil {
+	if err := validateExtraCurrencies(internal.ExtraCurrencies); err != nil {
 		return queueEntry{}, fmt.Errorf("%w: decode queued message extra currencies %x: %v", ErrInvalidInput, key, err)
 	}
 	if internal.StateInit != nil {

@@ -920,6 +920,9 @@ func verifyHeaderAndID(header *tlb.BlockHeader, candidate *Candidate) error {
 	if header.StartLt >= header.EndLt {
 		return fmt.Errorf("%w: block start lt is not below end lt", ErrInvalidInput)
 	}
+	if header.StartLt%logicalTimeAlignment != 0 {
+		return fmt.Errorf("%w: block start lt %d is not aligned to %d", ErrInvalidInput, header.StartLt, logicalTimeAlignment)
+	}
 	if header.AfterMerge && header.AfterSplit {
 		return fmt.Errorf("%w: block is both after split and after merge", ErrInvalidInput)
 	}

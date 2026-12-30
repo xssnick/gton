@@ -456,8 +456,8 @@ func newFullMasterFixtureWith(t *testing.T, options fullMasterFixtureOptions) fu
 			Processed: masterProcessed,
 		},
 	}
-	fixture.request.NeighborShardEndLT = func(uint32, int32, uint64) uint64 {
-		return shardState.GenLT
+	fixture.request.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) {
+		return shardState.GenLT, nil
 	}
 	if queued != nil {
 		fixture.request.Internals = &msgpool.Cut{Messages: []*msgpool.InternalMessage{queued}}

@@ -15,18 +15,19 @@ type semanticDispatchOrder struct {
 }
 
 type semanticDispatchChange struct {
-	queue            *tlb.AccountDispatchQueue
-	hadOld           bool
-	oldMax           uint64
-	removed          bool
-	maxRemoved       uint64
-	added            bool
-	minimumAdded     uint64
-	oldCount         uint64
-	removedCount     uint64
-	candidateBalance *tlb.CurrencyCollection
-	balanceAdded     tlb.CurrencyCollection
-	balanceRemoved   tlb.CurrencyCollection
+	queue             *tlb.AccountDispatchQueue
+	hadOld            bool
+	oldMax            uint64
+	removed           bool
+	maxRemoved        uint64
+	added             bool
+	minimumAdded      uint64
+	oldCount          uint64
+	removedCount      uint64
+	candidateMessages *cell.Dictionary
+	candidateBalance  *tlb.CurrencyCollection
+	balanceAdded      tlb.CurrencyCollection
+	balanceRemoved    tlb.CurrencyCollection
 }
 
 func (v *semanticQueueValidation) applyDispatchChanges() error {
@@ -85,6 +86,9 @@ func (v *semanticQueueValidation) applyDispatchChanges() error {
 				hash,
 			)
 		}
+		if err = v.verifyQueuedEnvelopeCells(enqueued.Msg); err != nil {
+			return err
+		}
 		if !equalCell(enqueued.Msg, expectedEnvelope) {
 			return fmt.Errorf(
 				"%w: deferred inbound message %x envelope differs from DispatchQueue",
@@ -134,6 +138,11 @@ func (v *semanticQueueValidation) applyDispatchChanges() error {
 		}
 		change, err := v.dispatchChange(changes, accountID)
 		if err != nil {
+			return err
+		}
+		// The descriptor holds the block's copy of the envelope. Check the one
+		// the new state keeps.
+		if err = v.verifyCandidateDispatchEntry(change, envelope.internal.CreatedLT); err != nil {
 			return err
 		}
 		accountQueue := change.queue
@@ -238,6 +247,7 @@ func (v *semanticQueueValidation) dispatchChange(
 			return nil, fmt.Errorf("%w: load candidate dispatch account %x: %v", ErrInvalidInput, accountID, loadErr)
 		}
 		if loadErr == nil {
+			change.candidateMessages = next.Messages
 			change.candidateBalance = next.TotalBalance
 			oldHasBalance := original == nil || original.TotalBalance != nil
 			if v.replay.transition.Config.globalVersion >= 16 {
@@ -252,6 +262,22 @@ func (v *semanticQueueValidation) dispatchChange(
 	changes[accountID] = change
 
 	return change, nil
+}
+
+func (v *semanticQueueValidation) verifyCandidateDispatchEntry(change *semanticDispatchChange, lt uint64) error {
+	if change.candidateMessages == nil {
+		return fmt.Errorf("%w: new deferred message with lt %d is absent from DispatchQueue", ErrInvalidInput, lt)
+	}
+	var value cell.Slice
+	if err := change.candidateMessages.LoadValueByUintKeyInto(lt, &value); err != nil {
+		return fmt.Errorf("%w: load new deferred message with lt %d: %v", ErrInvalidInput, lt, err)
+	}
+	var enqueued tlb.EnqueuedMsg
+	if err := loadExactSlice(&enqueued, &value); err != nil {
+		return fmt.Errorf("%w: decode new deferred message with lt %d: %v", ErrInvalidInput, lt, err)
+	}
+
+	return v.verifyQueuedEnvelopeCells(enqueued.Msg)
 }
 
 func (v *semanticQueueValidation) oldDispatchAccount(accountID [32]byte) (*tlb.AccountDispatchQueue, error) {

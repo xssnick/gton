@@ -277,8 +277,8 @@ func TestAfterSplitFullCollatedProofCarriesChangedAccount(t *testing.T) {
 			}}
 			parentNeighbor := fullCollatedTestNeighbor(t, parent)
 			childRequest.Neighbors = append([]Neighbor{parentNeighbor}, masterchainNeighbor(childRequest)...)
-			childRequest.NeighborShardEndLT = func(uint32, int32, uint64) uint64 {
-				return parentNeighbor.EndLT
+			childRequest.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) {
+				return parentNeighbor.EndLT, nil
 			}
 
 			changedAddress := leftAddress
@@ -519,6 +519,57 @@ func stateWithSplitOutboundQueue(t *testing.T, root *cell.Cell, count int) *cell
 		t.Fatal(err)
 	}
 	return root
+}
+
+// ShardState::unpack_state and ShardState::split walk the extra currencies of
+// the parent and of the taken half, so the collated proof has to hold them even
+// when no account with extra currencies is touched.
+func TestSplitPredecessorReadsWholeBalances(t *testing.T) {
+	fixture := newSplitPredecessorFixture(t, false)
+	parent := predecessorTestState(t, fixture.req.Previous.State)
+	parentStats := predecessorTestStats(t, &parent)
+	accounts := activeContracts(t, fixture.req.Header.GenUtime,
+		activeContract{
+			address: fixture.keptAccount, code: externalAcceptCode(t), balance: 11_000_000_000,
+			extra: extraCurrencies(t, map[uint32]uint64{1: 501, 2: 502}),
+		},
+		activeContract{
+			address: fixture.removedAccount, code: externalAcceptCode(t), balance: 22_000_000_000,
+			extra: extraCurrencies(t, map[uint32]uint64{1: 601, 2: 602}),
+		},
+	)
+	parent.Accounts.ShardAccounts = accounts
+	total, err := loadAccountsBalance(accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentStats.TotalBalance = total
+	parent.Stats = predecessorTestStatsCell(t, parentStats)
+	fixture.req.Previous.State = predecessorTestStateCell(t, parent)
+
+	read := predecessorReadSet(t, fixture.req)
+	prepared, err := preparePredecessor(fixture.req, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, balance := range []struct {
+		name  string
+		extra *cell.Dictionary
+	}{
+		{name: "parent", extra: total.ExtraCurrencies},
+		{name: "half", extra: prepared.stats.TotalBalance.ExtraCurrencies},
+	} {
+		root := balance.extra.AsCell()
+		if root.RefsNum() != 2 {
+			t.Fatalf("%s balance fixture has %d leaves, want 2", balance.name, root.RefsNum())
+		}
+		for i := range root.RefsNum() {
+			if _, recorded := read.Contains(root.MustPeekRef(int(i)).HashKey()); !recorded {
+				t.Fatalf("%s balance leaf %d is not in the read set", balance.name, i)
+			}
+		}
+	}
 }
 
 func TestPrepareAndBuildShardAfterMerge(t *testing.T) {
@@ -780,6 +831,14 @@ type mergePredecessorFixture struct {
 func newMergePredecessorFixture(t *testing.T) *mergePredecessorFixture {
 	t.Helper()
 
+	return newQueuedMergePredecessorFixture(t, 1)
+}
+
+// newQueuedMergePredecessorFixture gives the left child leftQueue outbound
+// messages instead of one.
+func newQueuedMergePredecessorFixture(t *testing.T, leftQueue int) *mergePredecessorFixture {
+	t.Helper()
+
 	req := emptyCandidateRequest(t)
 	target := req.Shard
 	left := groups.ShardID{Workchain: target.Workchain, Shard: mustPredecessorChild(t, target.Shard, true)}
@@ -796,6 +855,12 @@ func newMergePredecessorFixture(t *testing.T) *mergePredecessorFixture {
 	fee := tlb.FromNanoTONU(100_000)
 	leftMessage, leftValue := queuedInternal(t, leftAddress, predecessorAddress(0x12), baseState.GenLT-200,
 		req.Header.GenUtime-1, fee, fee, 96, msgpool.ShardIdent{Workchain: 0, Shard: uint64(left.Shard)})
+	leftEntries := []predecessorQueueEntry{{key: leftMessage.Key, value: leftValue}}
+	for i := 1; i < leftQueue; i++ {
+		message, value := queuedInternal(t, leftAddress, predecessorAddress(0x12), baseState.GenLT-200-uint64(i),
+			req.Header.GenUtime-1, fee, fee, 96, msgpool.ShardIdent{Workchain: 0, Shard: uint64(left.Shard)})
+		leftEntries = append(leftEntries, predecessorQueueEntry{key: message.Key, value: value})
+	}
 	rightMessage, rightValue := queuedInternal(t, rightAddress, predecessorAddress(0x92), baseState.GenLT-100,
 		req.Header.GenUtime-1, fee, fee, 96, msgpool.ShardIdent{Workchain: 0, Shard: uint64(right.Shard)})
 
@@ -830,7 +895,7 @@ func newMergePredecessorFixture(t *testing.T) *mergePredecessorFixture {
 		fees:      3,
 		masterRef: leftMasterRef,
 		processed: leftProcessed,
-		queue:     []predecessorQueueEntry{{key: leftMessage.Key, value: leftValue}},
+		queue:     leftEntries,
 	})
 	rightRoot := predecessorStateRoot(t, req.Previous.State, predecessorStateOptions{
 		ident:     mustPredecessorIdent(t, right),
@@ -846,7 +911,7 @@ func newMergePredecessorFixture(t *testing.T) *mergePredecessorFixture {
 		queue:     []predecessorQueueEntry{{key: rightMessage.Key, value: rightValue}},
 	})
 
-	leftSize, rightSize := uint64(1), uint64(1)
+	leftSize, rightSize := uint64(leftQueue), uint64(1)
 	req.Previous = PreviousBlock{
 		ID:           testBlockID(left.Workchain, left.Shard, 100, 0x31),
 		State:        leftRoot,

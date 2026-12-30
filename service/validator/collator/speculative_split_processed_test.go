@@ -135,8 +135,8 @@ func TestFullCollatedSpeculativeSplitQueuePrefixRequiresExactImports(t *testing.
 	}}
 	parentNeighbor := fullCollatedTestNeighbor(t, parent)
 	childRequest.Neighbors = append([]Neighbor{parentNeighbor}, masterchainNeighbor(childRequest)...)
-	childRequest.NeighborShardEndLT = func(uint32, int32, uint64) uint64 {
-		return parentNeighbor.EndLT
+	childRequest.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) {
+		return parentNeighbor.EndLT, nil
 	}
 
 	childCandidate, err := testBuilder().BuildShard(context.Background(), childRequest)

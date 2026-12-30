@@ -483,7 +483,7 @@ func TestGeneratedStateBuildsFirstMasterchainBlock(t *testing.T) {
 				Shard: msgpool.ShardIdent{Workchain: -1, Shard: uint64(1) << 63},
 				EndLT: previousState.GenLT,
 			}},
-			NeighborShardEndLT: func(uint32, int32, uint64) uint64 { return 0 },
+			NeighborShardEndLT: func(uint32, int32, uint64) (uint64, error) { return 0, nil },
 		},
 	)
 	if err != nil {
@@ -578,7 +578,7 @@ func TestGeneratedStateBuildsFirstMasterchainBlock(t *testing.T) {
 				Shard: msgpool.ShardIdent{Workchain: -1, Shard: uint64(1) << 63},
 				EndLT: previousState.GenLT,
 			}},
-			NeighborShardEndLT: func(uint32, int32, uint64) uint64 { return 0 },
+			NeighborShardEndLT: func(uint32, int32, uint64) (uint64, error) { return 0, nil },
 		},
 	)
 	if err != nil {

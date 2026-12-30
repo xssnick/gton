@@ -275,7 +275,7 @@ type ShardRequest struct {
 	// Required for Neighbors and whenever a parent ProcessedUpto
 	// record may cover a message generated outside that record's shard,
 	// without it the coverage check cannot decide those messages.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	// QueueCleanupUntil is the wall-clock instant out-queue cleanup stops at,
 	// the port of C++ Collator::queue_cleanup_timeout_. Zero disables the
 	// budget, which is what every deterministic entry point wants: BuildShard,
@@ -341,7 +341,7 @@ type MasterRequest struct {
 	// paging contract. BuildMaster may materialize its continuation in place.
 	Internals          *msgpool.Cut
 	Neighbors          []Neighbor
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	// FullCollatedProofs supplies the post-transition shard-neighbor block and
 	// state proofs when capFullCollatedData is active. The masterchain
 	// predecessor state is already authenticated by Previous.
@@ -398,7 +398,7 @@ type CandidateTransition struct {
 	// NeighborShardEndLT is the state-acquisition implementation of the
 	// shard end lt query. It is required whenever a
 	// ProcessedUpto record covers a message generated outside its owner shard.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 
 	// prepared is populated only by the structural verifier. It lets the
 	// production semantic verifier reuse the already decoded candidate and
@@ -428,7 +428,7 @@ type ShardVerificationRequest struct {
 	Neighbors   []Neighbor
 	// NeighborShardEndLT must be derived from the authenticated masterchain
 	// history used to acquire Neighbors.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	Semantics          CandidateTransitionVerifier
 	Candidate          *Candidate
 }
@@ -446,7 +446,7 @@ type MasterVerificationRequest struct {
 	ShardTops []ShardTop
 	Neighbors []Neighbor
 	// NeighborShardEndLT must be derived from authenticated masterchain state.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	Semantics          CandidateTransitionVerifier
 	Candidate          *Candidate
 }
@@ -484,7 +484,7 @@ type collationRequest struct {
 	dispatch            DispatchPolicy
 	internals           *msgpool.Cut
 	neighbors           []Neighbor
-	neighborShardEndLT  tlb.ShardEndLTFunc
+	neighborShardEndLT  ShardEndLTSource
 	fullCollatedProofs  FullCollatedProofProvider
 	// queueCleanupUntil bounds out-queue cleanup in wall-clock time. Zero
 	// leaves the budget inert, which is what every deterministic entry point
