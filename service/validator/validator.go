@@ -551,7 +551,7 @@ func (s *Service) Close(ctx context.Context) error {
 // drops externals and nothing else. Never returns an error: erroring here
 // would drop the message from the node relay path too.
 func (s *Service) OnExternalMessage(_ context.Context, ev hooks.ExternalMessageEvent) error {
-	priority := msgpool.ExternalPriorityBroadcast
+	priority := ev.Priority
 	if ev.IsLocal {
 		priority = msgpool.ExternalPriorityLocal
 	}
@@ -662,9 +662,11 @@ func appliedBlock(ev hooks.BlockAppliedEvent) msgpool.AppliedBlock {
 // run was derived from in the live view.
 //
 // The same block reaches OnBlockApplied later — about a second later under load
-// — and the feed's per-source identity mark makes that delivery a no-op. A block
-// this node did not accept (a shard it does not validate, a downloaded block)
-// never arrives here and is fed by OnBlockApplied exactly as before. The
+// — and the feed's per-source identity mark keeps that delivery away from the
+// out-queue runs: a block still at the mark is a no-op, one already below it only
+// has its imported externals cleaned again. A block this node did not accept (a
+// shard it does not validate, a downloaded block) never arrives here and is fed
+// by OnBlockApplied exactly as before. The
 // masterchain topology reconcile stays on the masterchain apply event: only the
 // shard internals move earlier, and acceptance never publishes a masterchain
 // state anyway.

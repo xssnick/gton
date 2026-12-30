@@ -512,7 +512,7 @@ func (e *Extension) OnBlockApplied(ctx context.Context, event hooks.BlockApplied
 }
 
 func (e *Extension) OnExternalMessage(_ context.Context, event hooks.ExternalMessageEvent) error {
-	priority := msgpool.ExternalPriorityBroadcast
+	priority := event.Priority
 	if event.IsLocal {
 		priority = msgpool.ExternalPriorityLocal
 	}

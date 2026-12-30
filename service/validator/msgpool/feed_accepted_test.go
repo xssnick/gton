@@ -206,8 +206,8 @@ func TestFeedAppliedBlockMakesALaterAcceptanceANoOp(t *testing.T) {
 // switch from one producer to the other. The pool was following the apply
 // stream; the first accepted block lands more than one block ahead of the run,
 // ApplyBlock refuses the gap and the source is reseeded from the accepted state
-// — once. The lagging applies are then no-ops and the next accepted block is
-// back on the delta path.
+// — once. The lagging applies then leave the run alone and the next accepted
+// block is back on the delta path.
 func TestFeedAcceptanceOvertakingTheApplyStreamReseedsOnce(t *testing.T) {
 	feed := newAcceptedTestFeed(t)
 	chain := newFeedTestChain(t, 0xa3, 4)
@@ -237,6 +237,33 @@ func TestFeedAcceptanceOvertakingTheApplyStreamReseedsOnce(t *testing.T) {
 	requireCutLts(t, feed, fourth, chain.lts(4)...)
 	if stats := feed.internals.Stats(); stats.Seeds != 2 || stats.AppliedBlocks != 1 || stats.Entries != 4 {
 		t.Fatalf("post-switch bookkeeping = %+v, want the delta path", stats)
+	}
+}
+
+// A block the acceptance jumped over reaches the feed only from apply, below the
+// mark. The externals it imported must leave the pool all the same.
+func TestFeedErasesExternalsOfAnOvertakenBlock(t *testing.T) {
+	feed := newAcceptedTestFeed(t)
+	chain := newFeedTestChain(t, 0xa6, 3)
+	external := buildExtMsg(t, 0, testAddr(0x61), bodyWithTag(5), msgOpts{})
+	if _, err := feed.pool.AddExternal(len(external.raw), external.root, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if pooled := feed.pool.Stats().Pooled; pooled != 1 {
+		t.Fatalf("pooled = %d, want the external", pooled)
+	}
+
+	if !feed.ObserveAccepted(chain.block(t, 3)) {
+		t.Fatal("the accepted block did not advance its source")
+	}
+	overtaken := chain.block(t, 2)
+	overtaken.BlockRoot = blockWithDescriptors(buildInMsgDescr(t, []*cell.Cell{external.root}), newOutDescrDict(t).AsCell())
+	overtaken.ID.RootHash = overtaken.BlockRoot.Hash()
+	if feed.Observe(overtaken) {
+		t.Fatal("the overtaken block advanced its source")
+	}
+	if pooled := feed.pool.Stats().Pooled; pooled != 0 {
+		t.Fatalf("pooled = %d, want the imported external erased", pooled)
 	}
 }
 

@@ -50,14 +50,19 @@ const (
 	DefaultPerAddressLimit    = 256
 	DefaultTTL                = 10 * time.Minute
 	DefaultIncludedRetryDelay = 10 * time.Second
+
+	// fullWarnInterval spaces the warnings about a full pool: one overload
+	// refuses thousands of messages.
+	fullWarnInterval = time.Minute
 )
 
 // Config assembles a Pool.
 type Config struct {
 	// MempoolLimit caps pooled messages per priority level.
 	MempoolLimit int
-	// MempoolBytesLimit caps the total raw size of pooled messages across
-	// all priorities; 0 uses 256 MiB.
+	// MempoolBytesLimit caps the total raw size of pooled messages per priority
+	// level, so that broadcasts cannot use up the space of local and
+	// high-priority messages; 0 uses 256 MiB.
 	MempoolBytesLimit int64
 	// PerAddressLimit caps pooled messages per destination and priority.
 	PerAddressLimit int

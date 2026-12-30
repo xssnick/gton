@@ -252,6 +252,17 @@ func TestExtensionBootstrapsAndAppliesMasterchain(t *testing.T) {
 	if pooled := extension.(*Extension).messages.Stats().Pooled; pooled != 1 {
 		t.Fatalf("pooled external messages = %d, want 1", pooled)
 	}
+	if err = extension.OnExternalMessage(context.Background(), hooks.ExternalMessageEvent{
+		Priority:       12,
+		SerializedSize: len(message.ToBOC()),
+		MessageRoot:    message,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pooledExternals := extension.(*Extension).messages.SelectForBlock(msgpool.ShardIdent{Shard: msgpool.ShardAll}, 0)
+	if len(pooledExternals) != 1 || pooledExternals[0].Priority() != 12 {
+		t.Fatalf("pooled externals = %+v, want the configured sender priority", pooledExternals)
+	}
 	destination := msgpool.AccountDestination{Workchain: 0, Account: [32]byte{0x42}}
 	if len(warmer.accounts) != 1 || warmer.accounts[0] != destination {
 		t.Fatalf("prewarmed external accounts = %+v, want %+v", warmer.accounts, destination)

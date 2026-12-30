@@ -91,7 +91,7 @@ const (
 // a later pipeline finishes, so feeding from acceptance is the parity move. The
 // two producers deliver the same block twice; the per-source bookkeeping keys on
 // the block identity (seqno and root hash), so whichever arrives first advances
-// the pool and the other is a no-op — see observeSource.
+// the pool and the other never touches the out-queue runs — see observeSource.
 type Feed struct {
 	pool      *Pool
 	internals *Internals
@@ -168,9 +168,11 @@ type pendingFeedHead struct {
 //
 // The mark is the block identity, not the seqno alone. Two producers deliver
 // the same block (acceptance first, the apply pipeline later), and the second
-// delivery must be a no-op; a block at the same height with another root hash
-// is not the same block and must run, because feedInternals is the only path
-// that reseeds a destination away from a same-height fork.
+// delivery must not touch the out-queue runs: it is a no-op while the block is
+// still at the mark, and only has its imported externals cleaned again once the
+// mark has moved past it. A block at the same height with another root hash is
+// not the same block and must run, because feedInternals is the only path that
+// reseeds a destination away from a same-height fork.
 type feedSource struct {
 	mu        sync.Mutex
 	processed bool
@@ -261,11 +263,13 @@ func (f *Feed) Observe(block AppliedBlock) bool {
 // ObserveAccepted advances the pool by one block this node accepted in
 // consensus, with the state the acceptance computed. It is Observe with another
 // producer: the same block reaches Observe from the apply pipeline later, and
-// that delivery is then a no-op. The caller runs it synchronously on the
-// acceptance path, the way the apply hook runs Observe — a 250-message block
-// costs ~0.4 ms on the delta path (BenchmarkHookProcessBlock250); only the first
-// block that overtakes the apply stream pays a reseed, because the run is then
-// behind by more than one block and ApplyBlock refuses the gap.
+// that delivery does not touch the out-queue runs; if acceptance has moved on by
+// then, it only cleans the block's imported externals again. The caller runs
+// ObserveAccepted synchronously on the acceptance path, the way the apply hook
+// runs Observe — a 250-message block costs ~0.4 ms on the delta path
+// (BenchmarkHookProcessBlock250); only the first block that overtakes the apply
+// stream pays a reseed, because the run is then behind by more than one block and
+// ApplyBlock refuses the gap.
 func (f *Feed) ObserveAccepted(block AppliedBlock) bool {
 	return f.observe(block, feedOriginAccepted)
 }
@@ -331,8 +335,13 @@ func (f *Feed) SweepSettled() {
 // source behind that fresh block, and the second producer of a block already fed
 // cannot re-run its delta.
 //
-// Only a block below the mark, or the very block at the mark, is refused. A
-// same-height block with another root hash runs: acceptance and apply cannot
+// Only a block below the mark, or the very block at the mark, is refused. The
+// externals of a block below the mark are still cleaned: acceptance can overtake
+// the apply stream by several blocks at a session start, and the ones it jumped
+// over arrive here for the first time. The cleanup is idempotent and leaves the
+// out-queue runs alone, so it is equally safe for a block that was fed before.
+//
+// A same-height block with another root hash runs: acceptance and apply cannot
 // disagree on a finalized block, but a preloaded or restored view can name
 // another candidate at that height, and feedInternals reseeding the destination
 // from the delivered state is the only way back onto the chain.
@@ -344,6 +353,10 @@ func (f *Feed) observeSource(source ShardIdent, block AppliedBlock) bool {
 	seqno := block.ID.SeqNo
 	if tracked.processed && (seqno < tracked.seqno ||
 		seqno == tracked.seqno && bytes.Equal(block.ID.RootHash, tracked.rootHash[:])) {
+		if seqno < tracked.seqno {
+			f.eraseApplied(block)
+		}
+
 		return false
 	}
 

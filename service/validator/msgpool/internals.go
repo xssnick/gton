@@ -40,6 +40,9 @@ type InternalMessage struct {
 	// Key is the source out-queue dictionary key: next-hop prefix and
 	// message hash.
 	Key QueueKey
+	// Current is the prefix of the hop that holds the message. It is derived
+	// from a regular current address, the only form a shard queue may carry.
+	Current AccountPrefix
 	// EnqueuedLT orders the message inside the import stream — the
 	// canonical AugOutMsgQueue leaf lt (emitted_lt for v2 envelopes,
 	// otherwise created_lt).
@@ -851,6 +854,9 @@ type CutSource struct {
 	// Visible is the top source block admissible for the collation context
 	// (the masterchain shard configuration; for the own chain — the parent).
 	Visible SourceRef
+	// CurrentIn keeps only the messages held by this part of the source shard;
+	// nil keeps all of them.
+	CurrentIn *ShardIdent
 }
 
 // CutRequest describes one collation input slice.
@@ -997,7 +1003,7 @@ func (n *destinationState) sourceCursorLocked(source ShardIdent, sel CutSource, 
 	// entries mutate their tombstones there); every filter is a pure value
 	// predicate, so nothing runs after the lock but the merge itself.
 	cursor := &cutCursor{}
-	cursor.snapshot(run.entries, sel.Visible.Seqno, limit)
+	cursor.snapshot(run.entries, sel.Visible.Seqno, sel.CurrentIn, limit)
 	return cursor, nil
 }
 
@@ -1124,7 +1130,7 @@ func (n *destinationState) candidateCursorLocked(
 	}
 
 	cursor := &cutCursor{}
-	cursor.snapshot(view.entries, chain[len(chain)-1].seqno, limit)
+	cursor.snapshot(view.entries, chain[len(chain)-1].seqno, nil, limit)
 	return cursor, replaced, nil
 }
 
@@ -1319,9 +1325,9 @@ type cutCursor struct {
 }
 
 // snapshot copies the admissible entries visible at the cut position up to
-// limit (<= 0 means all). One extra admissible entry marks the snapshot as
-// truncated.
-func (c *cutCursor) snapshot(entries []runEntry, maxSeqno uint32, limit int) {
+// limit (<= 0 means all), restricted to currentIn unless it is nil. One extra
+// admissible entry marks the snapshot as truncated.
+func (c *cutCursor) snapshot(entries []runEntry, maxSeqno uint32, currentIn *ShardIdent, limit int) {
 	capacity := len(entries)
 	if limit > 0 {
 		capacity = min(limit, capacity)
@@ -1330,6 +1336,9 @@ func (c *cutCursor) snapshot(entries []runEntry, maxSeqno uint32, limit int) {
 	for i := range entries {
 		// visibleAt already contains the source-seqno bound.
 		if !entries[i].visibleAt(maxSeqno) {
+			continue
+		}
+		if currentIn != nil && !currentIn.ContainsPrefix(entries[i].msg.Current) {
 			continue
 		}
 		if limit > 0 && len(c.entries) == limit {

@@ -1,12 +1,15 @@
 package msgpool
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -177,6 +180,60 @@ func TestBytesBudget(t *testing.T) {
 	if stats.PooledBytes != limit || stats.Pooled != 2 || stats.OverflowBytes != 1 {
 		t.Fatalf("pool after byte overflow = %+v, want bytes=%d pooled=2 overflow=1", stats, limit)
 	}
+}
+
+func TestBytesBudgetIsPerPriorityLevel(t *testing.T) {
+	broadcast := buildExtMsg(t, 0, testAddr(0x09), bodyWithTag(1), msgOpts{})
+	local := buildExtMsg(t, 0, testAddr(0x0a), bodyWithTag(1), msgOpts{})
+	other := buildExtMsg(t, 0, testAddr(0x0b), bodyWithTag(1), msgOpts{})
+	env := newPoolEnv(t, func(c *Config) { c.MempoolBytesLimit = int64(len(broadcast.raw)) })
+
+	// Broadcasts that fill their level leave the local level its own budget.
+	env.mustAdd(broadcast, ExternalPriorityBroadcast)
+	pooled := env.mustAdd(local, ExternalPriorityLocal)
+
+	// A priority raise respects the budget of the level it moves to.
+	if _, err := env.pool.AddExternal(len(broadcast.raw), broadcast.root, nil, ExternalPriorityLocal); err != nil {
+		t.Fatal(err)
+	}
+	if bumps := env.pool.Stats().PriorityBumps; bumps != 0 {
+		t.Fatalf("priority bumps = %d, want the full level to refuse the move", bumps)
+	}
+
+	// Removal and moves return the bytes to the level the message leaves.
+	env.pool.EraseApplied([][32]byte{pooled.HashNorm})
+	if _, err := env.pool.AddExternal(len(broadcast.raw), broadcast.root, nil, ExternalPriorityLocal); err != nil {
+		t.Fatal(err)
+	}
+	if bumps := env.pool.Stats().PriorityBumps; bumps != 1 {
+		t.Fatalf("priority bumps = %d, want the emptied level to take the message", bumps)
+	}
+	env.mustAdd(other, ExternalPriorityBroadcast)
+}
+
+func TestFullPoolWarningIsRateLimited(t *testing.T) {
+	var output bytes.Buffer
+	logger := zerolog.New(&output).Level(zerolog.WarnLevel)
+	env := newPoolEnv(t, func(c *Config) {
+		c.MempoolLimit = 1
+		c.Logger = &logger
+	})
+	env.mustAdd(buildExtMsg(t, 0, testAddr(1), bodyWithTag(1), msgOpts{}), 0)
+	refuse := func(tag byte) {
+		t.Helper()
+		message := buildExtMsg(t, 0, testAddr(tag), bodyWithTag(uint64(tag)), msgOpts{})
+		if _, err := env.pool.AddExternal(len(message.raw), message.root, nil, 0); !errors.Is(err, ErrExternalCapacity) {
+			t.Fatalf("add to a full pool = %v, want ErrExternalCapacity", err)
+		}
+	}
+
+	refuse(2)
+	refuse(3)
+	requireEqual(t, strings.Count(output.String(), "pool is full"), 1, "warnings of one overload")
+
+	env.clock.advance(fullWarnInterval)
+	refuse(4)
+	requireEqual(t, strings.Count(output.String(), "pool is full"), 2, "warnings after the interval")
 }
 
 func TestSelectShardFilteringAndPriorityOrder(t *testing.T) {

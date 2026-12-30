@@ -557,16 +557,27 @@ func TestExternalMessagesArePooledWithPriorities(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitFor(t, func() bool { return s.pool.Stats().Pooled == 2 }, "messages not pooled")
+	// A custom overlay sender keeps the priority it is configured with.
+	custom := extMsgCell(t, testAddr(0x03), 3)
+	customEvent := externalHookEvent(custom, false)
+	customEvent.Priority = 12
+	if err := s.OnExternalMessage(context.Background(), customEvent); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, func() bool { return s.pool.Stats().Pooled == 3 }, "messages not pooled")
 	sel := s.pool.SelectForBlock(allShard, 0)
-	if len(sel) != 2 {
+	if len(sel) != 3 {
 		t.Fatalf("selected %d", len(sel))
 	}
-	// Local API submissions come first (higher priority).
-	var localHash [32]byte
-	copy(localHash[:], local.Hash())
-	if sel[0].Hash != localHash {
-		t.Fatal("local message must have the higher priority")
+	// Local API submissions come before the public broadcasts.
+	want := []*cell.Cell{custom, local, remote}
+	priorities := []int{12, msgpool.ExternalPriorityLocal, msgpool.ExternalPriorityBroadcast}
+	for i := range want {
+		if sel[i].Hash != want[i].HashKey() || sel[i].Priority() != priorities[i] {
+			t.Fatalf("message %d = %x with priority %d, want %x with %d",
+				i, sel[i].Hash, sel[i].Priority(), want[i].HashKey(), priorities[i])
+		}
 	}
 }
 
@@ -2032,8 +2043,8 @@ func TestFeedInternalsReplacesSameHeightForkFromAppliedState(t *testing.T) {
 
 // TestSettledStaleHeadCannotRunAfterFreshBlock fixes the exact ordering where
 // the settle loop has already selected N, then the apply hook commits N+1
-// before N enters source bookkeeping. N must be rejected as a whole: it may
-// neither clean externals nor reseed/drop the internal source behind N+1.
+// before N enters source bookkeeping. N may only clean the externals it
+// imported: it must not reseed or drop the internal source behind N+1.
 func TestSettledStaleHeadCannotRunAfterFreshBlock(t *testing.T) {
 	s := newTestService(t, Options{})
 	internals := s.pool.Internals()
@@ -2059,8 +2070,8 @@ func TestSettledStaleHeadCannotRunAfterFreshBlock(t *testing.T) {
 	stale := appliedEvent(buildAppliedBlockRoot(t, []*cell.Cell{pooled}))
 	stale.CurrentState = nil
 	s.feed.Observe(appliedBlock(stale))
-	if got := s.pool.Stats().Pooled; got != 1 {
-		t.Fatalf("stale head cleaned %d pooled externals", 1-got)
+	if got := s.pool.Stats().Pooled; got != 0 {
+		t.Fatalf("block behind the mark left %d imported externals pooled", got)
 	}
 
 	top, err := internals.SourceTop(allShard, allShard)

@@ -90,3 +90,53 @@ func TestInternalsAdditionBelowTombstonedTailKeepsRunOrder(t *testing.T) {
 	cutAt(sref(11, 0xab), 50)
 	cutAt(sref(10, 0xaa), 90, 100)
 }
+
+// TestCutKeepsMessagesHeldByPartOfTheSource pins the filter that turns a split
+// parent's queue into the queue of our virtual sibling. A page limit counts only
+// the messages that pass it.
+func TestCutKeepsMessagesHeldByPartOfTheSource(t *testing.T) {
+	left := ShardIdent{Workchain: 0, Shard: 0x4000000000000000}
+	right := ShardIdent{Workchain: 0, Shard: 0xc000000000000000}
+	messages := []*InternalMessage{imsg(100, 1), imsg(200, 2), imsg(300, 3), imsg(400, 4)}
+	for i, message := range messages {
+		message.Current = AccountPrefix{Workchain: 0, Prefix: left.Shard}
+		if i%2 == 1 {
+			message.Current.Prefix = right.Shard
+		}
+	}
+	bindTestMessages(baseSource, 10, messages)
+
+	pool := New(Config{})
+	defer pool.Close()
+	internals := pool.Internals()
+	if err := internals.ReconcileDestinations([]ShardIdent{testOwner}); err != nil {
+		t.Fatal(err)
+	}
+	ref := sref(10, 0xaa)
+	if err := internals.Seed(testOwner, baseSource, ref, messages, uint64(len(messages))); err != nil {
+		t.Fatal(err)
+	}
+	branch, err := internals.OpenBranch(testOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer branch.Close()
+
+	request := CutRequest{
+		Sources: map[ShardIdent]CutSource{baseSource: {Visible: ref, CurrentIn: &right}},
+		Limit:   2,
+	}
+	committed, err := internals.Cut(testOwner, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireLts(t, committed, 200, 400)
+	branched, err := branch.Cut(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireLts(t, branched, 200, 400)
+	if committed.More || branched.More {
+		t.Fatalf("filtered cuts report a tail: committed=%v branch=%v", committed.More, branched.More)
+	}
+}
