@@ -8,6 +8,7 @@ import (
 
 	"github.com/xssnick/gton/service/externalmsg"
 
+	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -39,11 +40,19 @@ func (s *Server) handleSendBocReturnHash(ctx context.Context, params requestPara
 		return nil, apiErr
 	}
 
-	hash := root.Hash()
+	loader, err := root.BeginParse()
+	if err != nil {
+		return nil, internalError("cannot parse external message: " + err.Error())
+	}
+	var msg tlb.ExternalMessage
+	if err = tlb.LoadFromCell(&msg, loader); err != nil {
+		return nil, internalError("cannot parse external message: " + err.Error())
+	}
+
 	return extMessageInfo{
 		Type:     extMessageInfoType,
-		Hash:     tonHash(hash),
-		HashNorm: tonHash(hash),
+		Hash:     tonHash(root.Hash()),
+		HashNorm: tonHash(msg.NormalizedHash()),
 	}, nil
 }
 

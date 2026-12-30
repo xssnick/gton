@@ -175,12 +175,47 @@ func TestClassifyQuery(t *testing.T) {
 		{"ready-wait-fast", []tl.Serializable{ton.WaitMasterchainSeqno{Seqno: 10}, ton.GetMasterchainInf{}}, queryClassFast},
 		{"ready-wait-bounded", []tl.Serializable{ton.WaitMasterchainSeqno{Seqno: 10}, ton.GetAccountState{}}, queryClassBounded},
 		{"unready-wait", []tl.Serializable{ton.WaitMasterchainSeqno{Seqno: 11}, ton.GetMasterchainInf{}}, queryClassWait},
+		{"nested-query", []tl.Serializable{
+			liteclient.LiteServerQueryPrefix{},
+			liteclient.LiteServerQuery{Data: []tl.Serializable{ton.WaitMasterchainSeqno{Seqno: 11}, ton.GetMasterchainInf{}}},
+		}, queryClassBounded},
 		{"invalid-wait", []tl.Serializable{ton.WaitMasterchainSeqno{Seqno: -1}, ton.GetAccountState{}}, queryClassBounded},
 	}
 	for _, tc := range cases {
 		if got := srv.classifyQuery(tc.query); got != tc.want {
 			t.Fatalf("%s: class = %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestNestedQueryDoesNotWait: the bounded class runs on an executor worker, so a
+// wait hidden in a nested liteServer.query must not be executed there.
+func TestNestedQueryDoesNotWait(t *testing.T) {
+	srv := testServer(&fakeStore{})
+	nested := liteclient.LiteServerQuery{Data: []tl.Serializable{
+		ton.WaitMasterchainSeqno{Seqno: 100, Timeout: 10_000},
+		ton.GetTime{},
+	}}
+
+	for name, items := range map[string][]tl.Serializable{
+		"last":     {liteclient.LiteServerQueryPrefix{}, nested},
+		"not last": {nested, ton.GetTime{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+
+			resp, timing := srv.handleQueryDataWithTiming(ctx, items, nil)
+			if lsErr, ok := resp.(ton.LSError); !ok || lsErr.Text != "unknown query" {
+				t.Fatalf("response = %+v, want unknown query", resp)
+			}
+			if timing.waitDuration != 0 {
+				t.Fatalf("nested query waited for %s", timing.waitDuration)
+			}
+			if name := timing.queryName(); name != "LiteServerQuery" {
+				t.Fatalf("query name = %q, want the wrapper", name)
+			}
+		})
 	}
 }
 

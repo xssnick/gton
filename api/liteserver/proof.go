@@ -73,14 +73,16 @@ func (s *Server) accountProof(ctx context.Context, block ton.BlockIDExt, account
 	return fragments.AccountProof(accountID, pruned)
 }
 
-func (s *Server) masterShardProof(fragments *liveview.BlockView, addr *address.Address, withProof bool) ([]*cell.Cell, ton.BlockIDExt, error) {
+// masterShardProof takes the workchain separately because the address keeps only
+// its low 8 bits, which would alias a missing workchain to an existing one.
+func (s *Server) masterShardProof(fragments *liveview.BlockView, workchain int32, addr *address.Address, withProof bool) ([]*cell.Cell, ton.BlockIDExt, error) {
 	extra, err := fragments.McStateExtra()
 	if err != nil {
 		return nil, ton.BlockIDExt{}, err
 	}
 
 	leafShard := accountLeafShard(addr)
-	shardBlock, _, resolveErr := blockproof.ShardInfoFromHashes(extra.ShardHashes, addr.Workchain(), leafShard, false)
+	shardBlock, _, resolveErr := blockproof.ShardInfoFromHashes(extra.ShardHashes, workchain, leafShard, false)
 	if resolveErr != nil && !errors.Is(resolveErr, storage.ErrNotFound) {
 		return nil, ton.BlockIDExt{}, resolveErr
 	}
@@ -95,7 +97,7 @@ func (s *Server) masterShardProof(fragments *liveview.BlockView, addr *address.A
 	if resolveErr == nil {
 		proofShard = shardBlock.Shard
 	}
-	stateProof, err := fragments.ShardHashesProof(addr.Workchain(), proofShard, false)
+	stateProof, err := fragments.ShardHashesProof(workchain, proofShard, false)
 	if err != nil {
 		return nil, ton.BlockIDExt{}, err
 	}

@@ -324,8 +324,7 @@ func LoadRunMethodAccountState(accountCell *cell.Cell) (tlb.AccountState, error)
 	if err := tlb.LoadFromCell(&account, loader); err != nil {
 		return tlb.AccountState{}, err
 	}
-	if !account.IsValid || account.Status != tlb.AccountStatusActive || account.StateInit == nil ||
-		account.StateInit.Code == nil || account.StateInit.Data == nil {
+	if !CanRunMethod(&account) {
 		return tlb.AccountState{}, fmt.Errorf("account is not active")
 	}
 	return account, nil
@@ -429,7 +428,8 @@ func runMethodInMsgParams() tuple.Tuple {
 }
 
 func AccountBalanceTuple(account tlb.AccountState) tuple.Tuple {
-	var extra *cell.Cell
+	// Kept untyped: a nil *cell.Cell would reach the VM as a cell, not as null.
+	var extra any
 	if account.ExtraCurrencies != nil && !account.ExtraCurrencies.IsEmpty() {
 		extra = account.ExtraCurrencies.AsCell()
 	}

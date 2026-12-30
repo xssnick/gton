@@ -15,6 +15,11 @@ import (
 
 const RunMethodGasLimit int64 = 300000
 
+// RunMethodStackOps bounds the serialization of a get-method's parameters and,
+// separately, of its c7 and result stack together, as FakeVmStateLimits does in
+// the reference lite server.
+const RunMethodStackOps = 1000
+
 type RunMethodSource struct {
 	Master      ton.BlockIDExt
 	MasterState *cell.Cell
@@ -39,9 +44,10 @@ type RunMethodExecutionResult struct {
 
 func CanRunMethod(account *tlb.AccountState) bool {
 	return account != nil && account.IsValid && account.Status == tlb.AccountStatusActive &&
-		account.StateInit != nil && account.StateInit.Code != nil && account.StateInit.Data != nil
+		account.StateInit != nil && account.StateInit.Code != nil
 }
 
+// NewRunMethodStack pushes methodID as the signed long it is in the TL scheme.
 func NewRunMethodStack(methodID uint64, values []any) (*vmcore.Stack, error) {
 	stack := vmcore.NewStack()
 	for _, value := range values {
@@ -49,7 +55,7 @@ func NewRunMethodStack(methodID uint64, values []any) (*vmcore.Stack, error) {
 			return nil, err
 		}
 	}
-	if err := stack.PushInt(new(big.Int).SetUint64(methodID)); err != nil {
+	if err := stack.PushInt(big.NewInt(int64(methodID))); err != nil {
 		return nil, err
 	}
 	return stack, nil
@@ -72,15 +78,21 @@ func RunMethodStackValueToVM(value any) any {
 	}
 }
 
+// RunMethodStackValues lists a result stack from the top. Tuples are shared by
+// pointer in the VM but every consumer expands them once per path, so a result
+// the reference lite server refuses to serialize is refused here too.
 func RunMethodStackValues(stack *vmcore.Stack) ([]any, error) {
 	if stack == nil {
 		return nil, nil
 	}
 
-	cp := stack.Copy()
-	values := make([]any, 0, cp.Len())
-	for cp.Len() > 0 {
-		value, err := cp.PopAny()
+	if _, err := tlb.NewStackEncoder(RunMethodStackOps).EncodeStack(stack); err != nil {
+		return nil, err
+	}
+
+	values := make([]any, 0, stack.Len())
+	for i := 0; i < stack.Len(); i++ {
+		value, err := stack.Get(i)
 		if err != nil {
 			return nil, err
 		}
@@ -106,8 +118,10 @@ func ExecuteRunMethod(vm *tvm.TVM, account tlb.AccountState, req RunMethodReques
 		return RunMethodExecutionResult{}, fmt.Errorf("load masterchain config: %w", err)
 	}
 
+	// In proof mode the TVM takes them from the account root itself. Since
+	// version 15 an account's private libraries are not visible to its code.
 	var accountLibs *cell.Dictionary
-	if !proof {
+	if !proof && config.Prepared.GlobalVersion() < 15 {
 		accountLibs = stateInit.Lib
 	}
 

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -30,6 +31,16 @@ func TestRunMethodIDHashesStringAndAcceptsInteger(t *testing.T) {
 	}
 	if id != 123 {
 		t.Fatalf("method id = %d, want 123", id)
+	}
+
+	id, apiErr = runMethodID(requestParams{body: map[string]json.RawMessage{
+		"method": json.RawMessage(`-1`),
+	}})
+	if apiErr != nil {
+		t.Fatalf("runMethodID negative integer: %v", apiErr.message)
+	}
+	if int64(id) != -1 {
+		t.Fatalf("method id = %d, want -1", int64(id))
 	}
 }
 
@@ -83,7 +94,10 @@ func TestTypedStackEntriesMatchRunGetMethodStdSchema(t *testing.T) {
 	}
 	tup := tuple.NewTupleValue(big.NewInt(7))
 
-	entries := typedStackEntries([]any{big.NewInt(85143), root, slice, tup})
+	entries, err := typedStackEntries([]any{big.NewInt(85143), root, slice, tup})
+	if err != nil {
+		t.Fatalf("typedStackEntries: %v", err)
+	}
 	if len(entries) != 4 {
 		t.Fatalf("entries len = %d, want 4", len(entries))
 	}
@@ -105,11 +119,36 @@ func TestTypedStackEntriesMatchRunGetMethodStdSchema(t *testing.T) {
 }
 
 func TestLegacyStackEntriesFormatNumbersAsHex(t *testing.T) {
-	entries := legacyStackEntries([]any{big.NewInt(85143), big.NewInt(-42)})
+	entries, err := legacyStackEntries([]any{big.NewInt(85143), big.NewInt(-42)})
+	if err != nil {
+		t.Fatalf("legacyStackEntries: %v", err)
+	}
 	if entries[0][0] != "num" || entries[0][1] != "0x14c97" {
 		t.Fatalf("unexpected positive entry: %#v", entries[0])
 	}
 	if entries[1][0] != "num" || entries[1][1] != "-0x2a" {
 		t.Fatalf("unexpected negative entry: %#v", entries[1])
+	}
+}
+
+func TestStackEntryEncoderBoundsRepeatedBOCs(t *testing.T) {
+	root := cell.BeginCell().MustStoreUInt(0xabc, 16).EndCell()
+	slice, err := root.BeginParse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := len(bocBase64(root))
+
+	// Every entry repeats the BOC of the same cell; three of the four fit.
+	value := tuple.NewTupleValue(root, slice, tuple.NewTupleValue(root))
+	encoder := stackEntryEncoder{bocBytesLeft: 3 * size}
+	if _, err = encoder.typedEntry(value); err != nil {
+		t.Fatalf("entries within the limit: %v", err)
+	}
+	if _, err = encoder.typedEntry(root); !errors.Is(err, errStackEntriesTooLarge) {
+		t.Fatalf("typed entry error = %v, want %v", err, errStackEntriesTooLarge)
+	}
+	if _, err = encoder.legacyEntry(root); !errors.Is(err, errStackEntriesTooLarge) {
+		t.Fatalf("legacy entry error = %v, want %v", err, errStackEntriesTooLarge)
 	}
 }

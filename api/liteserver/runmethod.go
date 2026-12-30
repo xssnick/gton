@@ -12,7 +12,6 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/tvm/cell"
-	"github.com/xssnick/tonutils-go/tvm/tuple"
 	vmcore "github.com/xssnick/tonutils-go/tvm/vm"
 )
 
@@ -97,13 +96,7 @@ func (s *Server) handleRunSmcMethod(ctx context.Context, query ton.RunSmcMethod)
 
 	result.ExitCode = int32(exec.Result.ExitCode)
 
-	if query.Mode&4 != 0 {
-		resultStack, err := vmStackToCell(exec.Result.Stack)
-		if err != nil {
-			return errorResponse(err, "cannot serialize resulting stack")
-		}
-		result.Result = resultStack
-	}
+	encoder := tlb.NewStackEncoder(liveview.RunMethodStackOps)
 	if query.Mode&8 != 0 {
 		c7ForResult := exec.C7
 		if query.Mode&32 == 0 {
@@ -118,10 +111,20 @@ func (s *Server) handleRunSmcMethod(ctx context.Context, query ton.RunSmcMethod)
 			}
 		}
 
-		result.InitC7, err = stackValueToCell(tupleToTLB(c7ForResult))
+		result.InitC7, err = encoder.EncodeValue(c7ForResult)
 		if err != nil {
 			return errorResponse(err, "cannot serialize c7")
 		}
+	}
+
+	// The reference serializes the stack in every mode, so a result over the
+	// limit fails the query even when the client did not ask for it.
+	resultStack, err := encoder.EncodeStack(exec.Result.Stack)
+	if err != nil {
+		return errorResponse(err, "cannot serialize resulting stack")
+	}
+	if query.Mode&4 != 0 {
+		result.Result = resultStack
 	}
 	if query.Mode&2 != 0 {
 		result.StateProof = exec.Result.Proof
@@ -146,7 +149,7 @@ func runMethodStack(methodID uint64, params []byte) (*vmcore.Stack, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parameter list boc cannot be deserialized as a VmStack: %w", err)
 		}
-		if err := stack.LoadFromCell(loader); err != nil {
+		if err := stack.LoadFromCellLimited(loader, liveview.RunMethodStackOps); err != nil {
 			return nil, fmt.Errorf("parameter list boc cannot be deserialized as a VmStack: %w", err)
 		}
 		if loader.BitsLeft() != 0 || loader.RefsNum() != 0 {
@@ -177,7 +180,7 @@ func (s *Server) runMethodAccount(ctx context.Context, id *ton.BlockIDExt, accou
 	if !isFullBlockID(&ref.shard) {
 		return runMethodAccount{
 			base:        ref.base,
-			shard:       ton.BlockIDExt{},
+			shard:       ref.shard,
 			shardProof:  shardProof,
 			masterState: ref.masterState,
 			masterCache: ref.masterCache,
@@ -301,65 +304,4 @@ func shardStateMasterRef(stateRoot *cell.Cell) (ton.BlockIDExt, error) {
 		return ton.BlockIDExt{}, fmt.Errorf("load shard stats master ref info: %w", err)
 	}
 	return blockIDFromExtRef(masterchainID, masterchainShard, masterRef), nil
-}
-
-func vmStackToCell(stack *vmcore.Stack) (*cell.Cell, error) {
-	cp := stack.Copy()
-	tlbStack := tlb.NewStack()
-	for range cp.Len() {
-		value, err := cp.PopAny()
-		if err != nil {
-			return nil, err
-		}
-		tlbStack.Push(vmToTLBStackValue(value))
-	}
-	return tlbStack.ToCell()
-}
-
-func vmToTLBStackValue(value any) any {
-	switch v := value.(type) {
-	case tuple.Tuple:
-		return tupleToTLB(v)
-	case vmcore.NaN:
-		return tlb.StackNaN{}
-	case *vmcore.NaN:
-		return tlb.StackNaN{}
-	case *cell.Cell:
-		if v == nil {
-			return nil
-		}
-		return v
-	case *cell.Slice:
-		if v == nil {
-			return nil
-		}
-		return v
-	case *cell.Builder:
-		if v == nil {
-			return nil
-		}
-		return v
-	default:
-		return value
-	}
-}
-
-func tupleToTLB(value tuple.Tuple) []any {
-	result := make([]any, 0, value.Len())
-	for i := 0; i < value.Len(); i++ {
-		v, err := value.Index(i)
-		if err != nil {
-			panic(err)
-		}
-		result = append(result, vmToTLBStackValue(v))
-	}
-	return result
-}
-
-func stackValueToCell(value any) (*cell.Cell, error) {
-	builder := cell.BeginCell()
-	if err := tlb.SerializeStackValue(builder, value); err != nil {
-		return nil, err
-	}
-	return builder.EndCell(), nil
 }
