@@ -68,6 +68,9 @@ func (s *Store) publishLiveBlockArtifacts(artifacts storage.LiveBlockArtifacts, 
 		s.rememberAcceptedStateLocked(prepared.block)
 	}
 	prepared.accepted = accepted
+	if accepted {
+		prepared.stateUpdate = artifacts.StateUpdate
+	}
 	published, ready := s.publishLiveBlockArtifactsPreparedLocked(prepared)
 	// Exact block/state waiters are driven by sync publications, including a
 	// non-current shard or a non-final block. They must not depend on the
@@ -287,6 +290,7 @@ func (s *Store) publishLiveBlockArtifactsPreparedLocked(prepared livePreparedBlo
 		stateFlushed:    prepared.stateFlushed || flushed.state,
 		fragments:       prepared.fragments,
 		acceptedOwner:   prepared.accepted,
+		stateUpdate:     prepared.stateUpdate,
 		nonfinalOwner:   prepared.nonfinal,
 	}, prepared.state)
 	published := s.publishPendingCurrentLocked()

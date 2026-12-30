@@ -867,6 +867,9 @@ func TestAcceptancePublishesTheShardStateAheadOfTheStore(t *testing.T) {
 	if published.Root == nil || !bytes.Equal(published.Root.Hash(), published.Block.RootHash) {
 		t.Error("the publication carries no parsed block root")
 	}
+	if published.StateUpdate == nil {
+		t.Error("the publication carries no state update, so a non-final successor's state cannot be read")
+	}
 	var link bool
 	for _, proof := range published.Proofs {
 		if proof.Kind == storage.ServedProofBlockLink && len(proof.Data) > 0 {

@@ -127,8 +127,10 @@ func (s *Store) cachedBlockByUnixTime(key storage.BlockHistoryKey, utime uint32)
 	return cloneBlockID(entries[idx].block), nil
 }
 
-// cachedDirectBlockByLTForPrefix answers from the live index only when the
-// sliding window covers lt. Otherwise only the backing store can know the
+// cachedDirectBlockByLTForPrefix answers from the live index only when the hit
+// contains lt or directly follows the previous indexed block. A seqno gap means
+// the shard was merged and split again, and the blocks in between are indexed
+// under the parent shard; below the window only the backing store knows the
 // preceding history.
 func (s *Store) cachedDirectBlockByLTForPrefix(key storage.BlockHistoryKey, lt uint64) (ton.BlockIDExt, error) {
 	s.mu.RLock()
@@ -138,14 +140,21 @@ func (s *Store) cachedDirectBlockByLTForPrefix(key storage.BlockHistoryKey, lt u
 	idx := sort.Search(len(entries), func(i int) bool {
 		return entries[i].endLT >= lt
 	})
-	if idx >= len(entries) || idx == 0 && (entries[idx].startLT == 0 || entries[idx].startLT >= lt) {
+	if idx >= len(entries) {
+		return ton.BlockIDExt{}, storage.ErrNotFound
+	}
+
+	contained := entries[idx].startLT != 0 && lt > entries[idx].startLT
+	bracketed := idx > 0 && entries[idx-1].seqno+1 == entries[idx].seqno
+	if !contained && !bracketed {
 		return ton.BlockIDExt{}, storage.ErrNotFound
 	}
 	return cloneBlockID(entries[idx].block), nil
 }
 
-// cachedDirectBlockByUnixTimeForPrefix carries the same coverage requirement
-// over to the unix-time index.
+// cachedDirectBlockByUnixTimeForPrefix carries the same adjacency requirement
+// over to the unix-time index. An equal time alone proves nothing: an earlier
+// block of another shard in the prefix chain can share the second.
 func (s *Store) cachedDirectBlockByUnixTimeForPrefix(key storage.BlockHistoryKey, utime uint32) (ton.BlockIDExt, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -154,7 +163,7 @@ func (s *Store) cachedDirectBlockByUnixTimeForPrefix(key storage.BlockHistoryKey
 	idx := sort.Search(len(entries), func(i int) bool {
 		return entries[i].genUTime >= utime
 	})
-	if idx >= len(entries) || idx == 0 && entries[0].genUTime >= utime {
+	if idx == 0 || idx >= len(entries) || entries[idx-1].seqno+1 != entries[idx].seqno {
 		return ton.BlockIDExt{}, storage.ErrNotFound
 	}
 	return cloneBlockID(entries[idx].block), nil

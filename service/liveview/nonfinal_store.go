@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/xssnick/gton/service/blockproof"
@@ -113,9 +114,9 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 		s.mu.Unlock()
 		return false, nil
 	}
-	if s.acceptedStateOwnsBlockLocked(key, block) {
-		// THE BLOCK IS ALREADY PUBLISHED, by this node's own acceptance, with the
-		// full state the validator computed for it. Rebuilding that state here
+	if s.publishedStateLocked(key, block) {
+		// THE BLOCK IS ALREADY PUBLISHED with its state, by this node's own
+		// acceptance or by the apply pipeline. Rebuilding that state here
 		// from cell records would produce a second materialization of one block
 		// — the exact cost the accepted publication exists to avoid, since
 		// chain_state.go compares tip states by pointer — and it would pay for a
@@ -124,10 +125,11 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 		// republished.
 		//
 		// The kind bit IS recorded, because it is the only thing this path would
-		// have contributed that the accepted publication does not: the liteserver's
-		// pending-shard-blocks listing reads it. The cell index stays empty, which
-		// costs a later non-final successor nothing — it resolves this block's
-		// predecessor state out of s.states, and that entry is the full tree.
+		// have contributed that the other publication does not: the liteserver's
+		// pending-shard-blocks listing reads it. The cell index stays empty: the
+		// cells the apply pipeline has not flushed yet are served by the base cell
+		// loader, and those of an accepted block are indexed when a non-final
+		// successor needs them, see recordAcceptedPredecessorCells.
 		pending := s.nonFinalPending[key]
 		pending.block = cloneBlockID(block)
 		pending.kind |= kind
@@ -230,6 +232,13 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 		return false, nil
 	}
 
+	if err = s.recordAcceptedPredecessorCells(artifacts.Meta.PrevRefs); err != nil {
+		if keepWaiting {
+			s.deleteNonfinalWaiting(block)
+		}
+		return false, err
+	}
+
 	prepared, err := prepareLiveBlockArtifacts(artifacts)
 	if err == nil {
 		// Kept inline (and its error kept fatal): this state was reconstructed
@@ -264,7 +273,6 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 
 	prepared.nonfinal = true
 	published, masterReady := s.publishLiveBlockArtifactsPreparedLocked(prepared)
-	s.removeNonfinalLookupIndexesLocked(block)
 	s.trimNonfinalPendingLocked()
 	s.signalBlockArtifactsLocked()
 	if published || masterReady {
@@ -273,6 +281,65 @@ func (s *Store) publishNonfinalBlockArtifacts(artifacts storage.LiveBlockArtifac
 	}
 	s.mu.Unlock()
 	return true, nil
+}
+
+type acceptedPredecessor struct {
+	block  ton.BlockIDExt
+	update *cell.Cell
+}
+
+// recordAcceptedPredecessorCells indexes the cells created by the accepted,
+// not yet applied blocks a non-final block is built on. The state of the
+// non-final block is a lazy tree over its own update, the cell index and the
+// base loader, and until the pipeline applies an accepted block its new cells
+// are in neither of the last two: they exist only in its resident state.
+//
+// It runs for the successor and not for the accepted block itself, because a
+// successor accepted here as well brings a resident state and needs no records.
+func (s *Store) recordAcceptedPredecessorCells(prevRefs []ton.BlockIDExt) error {
+	var missing []acceptedPredecessor
+	s.mu.RLock()
+	queue := append([]ton.BlockIDExt(nil), prevRefs...)
+	for len(queue) > 0 {
+		block := queue[0]
+		queue = queue[1:]
+		key := storage.BlockKey(block)
+		cached := s.blocks[key]
+		// Behind an applied block the base loader has every cell, and behind a
+		// non-final one its own publication has already recorded them.
+		if cached == nil || !cached.acceptedOwner || s.coveredByCurrentStateLocked(block) {
+			continue
+		}
+		if s.nonFinalPending[key].cells.Empty() {
+			missing = append(missing, acceptedPredecessor{block: block, update: cached.stateUpdate})
+		}
+		queue = append(queue, cached.meta.PrevRefs...)
+	}
+	s.mu.RUnlock()
+
+	// Oldest first, which is the order the pending bound evicts in.
+	for i := len(missing) - 1; i >= 0; i-- {
+		accepted := missing[i]
+		if accepted.update == nil {
+			return fmt.Errorf("accepted predecessor %s has no state update", storage.FormatBlockRef(accepted.block))
+		}
+		cells, err := storage.PrepareStateUpdateCells(accepted.update)
+		if err != nil {
+			return fmt.Errorf("prepare state cells of accepted predecessor %s: %w", storage.FormatBlockRef(accepted.block), err)
+		}
+
+		key := storage.BlockKey(accepted.block)
+		s.mu.Lock()
+		// The kind stays as the ingest of the block recorded it. Without one the
+		// entry only backs its successors and is not listed.
+		pending := s.nonFinalPending[key]
+		pending.block = accepted.block
+		pending.cells = cells
+		s.putNonfinalPendingLocked(key, pending)
+		s.mu.Unlock()
+	}
+
+	return nil
 }
 
 func (s *Store) nonfinalReadyToPrepareLocked(key storage.BlockRootHash, block ton.BlockIDExt, meta *storage.BlockMeta, original storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind, keepWaiting bool) bool {
@@ -634,16 +701,6 @@ func (s *Store) nonfinalBlockStateLocked(block ton.BlockIDExt) (*storage.BlockSt
 	return nil, storage.ErrNotFound
 }
 
-func (s *Store) removeNonfinalLookupIndexesLocked(block ton.BlockIDExt) {
-	seqKey := liveSeqKey{workchain: block.Workchain, shard: block.Shard, seqno: block.SeqNo}
-	if indexed, ok := s.seqIndex[seqKey]; ok && blockIDEqual(indexed, block) {
-		delete(s.seqIndex, seqKey)
-	}
-	if meta := s.metas[storage.BlockKey(block)]; meta != nil {
-		s.removeMetaHistoryIndexLocked(meta)
-	}
-}
-
 func (s *Store) rememberNonfinalWaitingLocked(artifacts storage.LiveBlockArtifacts, kind storage.LiveBlockNonfinalKind) {
 	key := storage.BlockKey(artifacts.Block)
 	waiting := s.nonFinalWaiting[key]
@@ -782,8 +839,8 @@ func (s *Store) deleteNonfinalBlockLocked(key storage.BlockRootHash, block ton.B
 	// the checkpoint, before one masterchain block moves the applied current state
 	// past the block without naming it; deleting that copy here left the store
 	// unable to answer for the block until the flush. The non-final path can also
-	// hold a listing entry for a block it never published — see the accepted
-	// branch of publishNonfinalBlockArtifacts — and releasing that entry must
+	// hold a listing entry for a block it never published — see the already
+	// published branch of publishNonfinalBlockArtifacts — and releasing that entry must
 	// release only the entry.
 	if !cached.nonfinalOwner {
 		return
@@ -791,17 +848,21 @@ func (s *Store) deleteNonfinalBlockLocked(key storage.BlockRootHash, block ton.B
 	s.deleteLiveBlockLocked(liveKey, cached, liveBlockKind(cached.id))
 }
 
-// acceptedStateOwnsBlockLocked reports that this node's own acceptance has
-// already published this exact block, so its state is the one materialization the
-// store holds for it.
-func (s *Store) acceptedStateOwnsBlockLocked(key storage.BlockRootHash, block ton.BlockIDExt) bool {
-	enrolled, ok := s.acceptedStates[key]
-	if !ok || !blockIDEqual(enrolled, block) {
+// publishedStateLocked reports that a producer other than the non-final path has
+// already published this exact block with its state cells, so the store holds a
+// materialization a non-final rebuild could only duplicate.
+func (s *Store) publishedStateLocked(key storage.BlockRootHash, block ton.BlockIDExt) bool {
+	cached := s.blocks[key]
+	if cached == nil || cached.nonfinalOwner {
 		return false
 	}
-	cached := s.blocks[key]
+	stateKey, ok := liveBlockLookupKeyFromBlock(block)
+	if !ok {
+		return false
+	}
+	state, ok := s.states[stateKey]
 
-	return cached != nil && cached.acceptedOwner && blockIDEqual(cached.id, block)
+	return ok && state.Cell != nil && blockIDEqual(state.Block, block)
 }
 
 func (s *Store) deleteNonfinalPendingLocked(key storage.BlockRootHash) {

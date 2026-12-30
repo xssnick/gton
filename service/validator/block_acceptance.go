@@ -188,6 +188,8 @@ func (p *preparedBlockAcceptance) Describe(ctx context.Context) error {
 //     top description, and that read is the other half of the acceptance retry
 //     loop. The bytes are the ones just submitted, so what the store will hold
 //     later is byte-identical.
+//   - the state update — the live view indexes the cells it created when a block
+//     built on this one is published without a resident state of its own.
 //
 // The publication is also what advances the validator's internal-message pool
 // (liveview.Store.ObserveAcceptedBlockStates, Service.onAcceptedBlockState): the
@@ -195,8 +197,9 @@ func (p *preparedBlockAcceptance) Describe(ctx context.Context) error {
 // only on the node's applied-block hook, about a second after acceptance under
 // load. The observer runs on this goroutine after the state is installed, so the
 // pool never names a source position whose state the live view cannot serve, and
-// the later apply of the same block is a no-op there. Its cost is the applied
-// hook's own bookkeeping (~0.4 ms for a 250-message block on the delta path).
+// the later apply of the same block leaves the out-queue mirror as it is. Its
+// cost is the applied hook's own bookkeeping (~0.4 ms for a 250-message block on
+// the delta path).
 //
 // This full-state publication excludes masterchain blocks and replayed blocks
 // without a retained state. Local shard ingress separately publishes bounded,
@@ -245,12 +248,13 @@ func (a *BlockAccepter) publishAcceptedState(prepared *preparedBlockAcceptance) 
 	}
 
 	if err = a.node.PublishAcceptedBlockState(storage.LiveBlockArtifacts{
-		Block:     block,
-		Root:      prepared.block.Block,
-		BlockData: prepared.block.BlockBOC,
-		Meta:      prepared.block.Meta,
-		State:     state,
-		Proofs:    proofs,
+		Block:       block,
+		Root:        prepared.block.Block,
+		BlockData:   prepared.block.BlockBOC,
+		Meta:        prepared.block.Meta,
+		State:       state,
+		StateUpdate: prepared.block.StateUpdate,
+		Proofs:      proofs,
 	}); err != nil {
 		a.log.Debug().
 			Err(err).

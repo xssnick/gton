@@ -869,3 +869,39 @@ func TestCachedDirectLookupRequiresLiveWindowCoverage(t *testing.T) {
 		})
 	}
 }
+
+// A shard that merged into its parent and split again leaves a seqno gap in its
+// own index; the blocks of the merged period are indexed under the parent.
+func TestPrefixLookupFindsMergedPeriodBlocks(t *testing.T) {
+	ctx := context.Background()
+	child := storage.BlockHistoryKey{Workchain: 0, Shard: 1 << 61}
+	parent := storage.BlockHistoryKey{Workchain: 0, Shard: 1 << 62}
+
+	live := New(noopBacking{})
+	seedLiveHistory(live,
+		testHistoryMeta(child, 10, 100, 110, 1000),
+		testHistoryMeta(parent, 11, 200, 210, 1010),
+		testHistoryMeta(parent, 12, 300, 310, 1020),
+		testHistoryMeta(child, 13, 400, 410, 1030),
+		testHistoryMeta(child, 14, 500, 510, 1040),
+	)
+
+	for lt, want := range map[uint64]uint32{150: 11, 205: 11, 305: 12, 405: 13, 450: 14, 505: 14} {
+		block, err := live.LookupBlockByLTForPrefix(ctx, child, lt)
+		if err != nil {
+			t.Fatalf("lookup lt %d: %v", lt, err)
+		}
+		if block.SeqNo != want {
+			t.Errorf("lookup lt %d = seqno %d, want %d", lt, block.SeqNo, want)
+		}
+	}
+	for utime, want := range map[uint32]uint32{1010: 11, 1020: 12, 1030: 13, 1040: 14} {
+		block, err := live.LookupBlockByUnixTimeForPrefix(ctx, child, utime)
+		if err != nil {
+			t.Fatalf("lookup utime %d: %v", utime, err)
+		}
+		if block.SeqNo != want {
+			t.Errorf("lookup utime %d = seqno %d, want %d", utime, block.SeqNo, want)
+		}
+	}
+}

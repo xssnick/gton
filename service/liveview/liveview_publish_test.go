@@ -123,7 +123,10 @@ func TestAcceptedPublicationNotifiesObserversBeforeTheNonfinalPromotion(t *testi
 	})
 	defer stop()
 
-	if err := live.PublishAcceptedBlockState(accepted.artifacts()); err != nil {
+	parent := accepted.artifacts()
+	parent.StateUpdate = accepted.ingestArtifacts(t, appliedShardTopState(0x60),
+		testLiveBlockID(0, acceptedStateShardID(), acceptedStateAppliedSeqno, 0x60)).StateUpdate
+	if err := live.PublishAcceptedBlockState(parent); err != nil {
 		t.Fatalf("publish the accepted parent: %v", err)
 	}
 	if waitingDuringObserver != 1 {
