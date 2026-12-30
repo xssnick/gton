@@ -555,6 +555,7 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 		BroadcastAdmission:       broadcastAdmission,
 		ExternalMessageAdmission: externalAdmission,
 		BlockReceivedObserver:    coordinator,
+		MasterState:              liveStore,
 	}); err != nil {
 		return fmt.Errorf("bind p2p runtime callbacks: %w", err)
 	}

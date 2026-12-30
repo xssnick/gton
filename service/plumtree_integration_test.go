@@ -146,14 +146,6 @@ func (livePlumtreePeerStore) BlockProof(
 	return nil, storage.ErrNotFound
 }
 
-func (livePlumtreePeerStore) NextKeyBlocks(context.Context, uint32, int) ([]ton.BlockIDExt, error) {
-	return nil, storage.ErrNotFound
-}
-
-func (livePlumtreePeerStore) CurrentState(context.Context) (*storage.CurrentState, error) {
-	return nil, storage.ErrNotFound
-}
-
 func (livePlumtreePeerStore) ZeroStateSize(
 	context.Context,
 	ton.BlockIDExt,

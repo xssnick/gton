@@ -303,27 +303,9 @@ func lookupBlockBySeqNoInHistoryWithIterator(
 	return ton.BlockIDExt{}, errBlockHistoryMissing
 }
 
-func (s *Store) NextKeyBlocks(ctx context.Context, after uint32, limit int) ([]ton.BlockIDExt, error) {
-	metas, err := s.nextKeyBlockMetas(ctx, after, limit, true)
-	if err != nil {
-		return nil, err
-	}
-
-	blocks := make([]ton.BlockIDExt, 0, len(metas))
-	for _, meta := range metas {
-		blocks = append(blocks, meta.ID)
-	}
-	return blocks, nil
-}
-
-// NextKeyBlockMetas returns metadata for known key blocks with seqno > after in
-// ascending order. Unlike NextKeyBlocks, which serves peers and therefore only
-// returns blocks whose full data is served, it has no served-full requirement.
+// NextKeyBlockMetas returns metadata for the locally stored key blocks with
+// seqno > after in ascending order. Pruned key blocks are not in the index.
 func (s *Store) NextKeyBlockMetas(ctx context.Context, after uint32, limit int) ([]*storage.BlockMeta, error) {
-	return s.nextKeyBlockMetas(ctx, after, limit, false)
-}
-
-func (s *Store) nextKeyBlockMetas(ctx context.Context, after uint32, limit int, requireServedFull bool) ([]*storage.BlockMeta, error) {
 	if limit <= 0 || after == ^uint32(0) {
 		return nil, storage.ErrNotFound
 	}
@@ -393,9 +375,6 @@ func (s *Store) nextKeyBlockMetas(ctx context.Context, after uint32, limit int, 
 				"key block index invariant violated for %s: metadata is not marked as key block",
 				storage.FormatBlockRef(block),
 			)
-		}
-		if requireServedFull && !meta.Has(storage.BlockMetaHasServedFull) {
-			continue
 		}
 		metas = append(metas, meta)
 	}

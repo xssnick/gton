@@ -120,8 +120,8 @@ func TestPrepareQueriesUseMetadataWithoutReadingPayloads(t *testing.T) {
 		})
 	}
 
-	if store.blockMetaCalls != 5 {
-		t.Fatalf("block metadata calls = %d, want 5", store.blockMetaCalls)
+	if store.blockMetaCalls != 4 {
+		t.Fatalf("block metadata calls = %d, want 4", store.blockMetaCalls)
 	}
 	if store.zeroStateSizeCalls != 1 {
 		t.Fatalf("zerostate size calls = %d, want 1", store.zeroStateSizeCalls)
@@ -146,12 +146,6 @@ func TestPrepareQueriesPropagateMetadataErrorsWithoutReadingPayloads(t *testing.
 		{
 			name: "prepare block proof",
 			query: PrepareBlockProof{
-				Block: block,
-			},
-		},
-		{
-			name: "prepare key block proof",
-			query: PrepareKeyBlockProof{
 				Block: block,
 			},
 		},
@@ -234,7 +228,6 @@ func newMetadataQueryTestSubscription(
 	base := newTestPeerStore()
 	prev := testStoredMasterBlockID(100)
 	next := testStoredMasterBlockID(101)
-	keyBlock := testStoredMasterBlockID(102)
 	zeroState := testStoredMasterBlockID(0)
 
 	if err := base.SaveBlockFull(&tnstore.ServedBlockFull{
@@ -246,14 +239,6 @@ func newMetadataQueryTestSubscription(
 	}
 	if err := base.LinkNextBlock(prev, next); err != nil {
 		tb.Fatalf("link next block: %v", err)
-	}
-	if err := base.SaveBlockProof(
-		tnstore.ServedProofKeyBlock,
-		keyBlock,
-		[]byte{0x03},
-		nil,
-	); err != nil {
-		tb.Fatalf("save key block proof: %v", err)
 	}
 	if err := base.SaveZeroState(zeroState, []byte{0x04}, nil); err != nil {
 		tb.Fatalf("save zerostate: %v", err)
@@ -291,13 +276,6 @@ func newMetadataQueryTestSubscription(
 			name: "prepare block proof",
 			query: PrepareBlockProof{
 				Block: next,
-			},
-			response: PreparedProof{},
-		},
-		{
-			name: "prepare key block proof",
-			query: PrepareKeyBlockProof{
-				Block: keyBlock,
 			},
 			response: PreparedProof{},
 		},

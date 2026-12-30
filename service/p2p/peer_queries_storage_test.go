@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/xssnick/gton/service/archive/packfile"
 	"github.com/xssnick/gton/service/blockproof"
 	tnstore "github.com/xssnick/gton/service/storage"
-	"github.com/xssnick/gton/service/storage/pebblestore"
 
 	tonnodeapi "github.com/xssnick/tonutils-go/adnl/node"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
@@ -820,200 +821,209 @@ func registerPeerQueryArchivePack(t *testing.T, store *testPeerStore, masterchai
 	store.mu.Unlock()
 }
 
+// The answer comes from the applied masterchain state, so it is complete although
+// the peer storage holds none of the key blocks, as after archive pruning or a
+// start from a persistent state.
 func TestDispatchPeerQueryServesNextKeyBlockIDs(t *testing.T) {
-	store := newTestPebbleStore(t)
-	logger := discardLogger()
-	node, err := New(Options{
-		Logger:               &logger,
-		PeerStorage:          store,
-		StateArtifactStorage: store,
-		StateFilesDir:        t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("create node: %v", err)
-	}
+	forged := testStoredMasterBlockID(12)
+	forged.RootHash = bytes.Repeat([]byte{0xee}, 32)
 
-	sub := testOverlaySubscription(&overlaySubscription{
-		node: node,
-		spec: overlaySpec{
-			Name:              "masterchain",
-			ProtoVersionMajor: masterchainProtoVersionMajor,
-			ProtoVersionMinor: masterchainProtoVersionMinor,
-		},
-		log: discardLogger(),
-	})
+	for _, test := range []struct {
+		name       string
+		block      ton.BlockIDExt
+		maxSize    int32
+		want       []uint32
+		incomplete bool
+		failed     bool
+	}{
+		{name: "from zerostate", block: testStoredMasterBlockID(0), maxSize: 8, want: []uint32{10, 12, 14, 20}, incomplete: true},
+		{name: "limited", block: testStoredMasterBlockID(10), maxSize: 2, want: []uint32{12, 14}},
+		{name: "last key block", block: testStoredMasterBlockID(20), maxSize: 2, incomplete: true},
+		{name: "ahead of the applied state", block: testStoredMasterBlockID(21), maxSize: 2, incomplete: true},
+		{name: "not a key block", block: testStoredMasterBlockID(11), maxSize: 2, failed: true},
+		{name: "unknown key block", block: forged, maxSize: 2, failed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node := newTestNode(t)
+			node.masterState = newTestMasterState(t, testStoredMasterBlockID(20), 0, 10, 12, 14)
+			sub := testOverlaySubscription(&overlaySubscription{
+				node: node,
+				spec: overlaySpec{Name: "masterchain"},
+				log:  discardLogger(),
+			})
 
-	anchor := testStoredMasterBlockID(10)
-	saveTestServedMasterBlockMeta(t, store, anchor)
-	for seqno := uint32(11); seqno <= 14; seqno++ {
-		block := testStoredMasterBlockID(seqno)
-		meta := &tnstore.BlockMeta{ID: block, GenUTime: seqno}
-		if seqno == 12 || seqno == 14 {
-			meta.Mark(tnstore.BlockMetaIsKeyBlock)
-			saveTestServedMasterBlockMeta(t, store, block)
-			continue
-		}
-		if err = store.SaveBlockMeta(meta); err != nil {
-			t.Fatalf("save block meta %d: %v", seqno, err)
-		}
-	}
-	node.RememberSeenMasterchainBlock(testStoredMasterBlockID(14))
-
-	resp, err := sub.dispatchPeerQuery(context.Background(), GetNextKeyBlockIDs{
-		Block:   testStoredMasterBlockID(10),
-		MaxSize: 2,
-	})
-
-	if err != nil {
-		t.Fatalf("getNextKeyBlockIds: %v", err)
-	}
-	keyBlocks, ok := resp.(KeyBlocks)
-	if !ok {
-		t.Fatalf("unexpected getNextKeyBlockIds response %T", resp)
-	}
-	if keyBlocks.Error || keyBlocks.Incomplete || len(keyBlocks.Blocks) != 2 {
-		t.Fatalf("unexpected key blocks response %#v", keyBlocks)
-	}
-	if keyBlocks.Blocks[0].SeqNo != 12 || keyBlocks.Blocks[1].SeqNo != 14 {
-		t.Fatalf("unexpected key block seqnos %#v", keyBlocks.Blocks)
+			resp, err := sub.dispatchPeerQuery(context.Background(), GetNextKeyBlockIDs{
+				Block:   test.block,
+				MaxSize: test.maxSize,
+			})
+			if err != nil {
+				t.Fatalf("getNextKeyBlockIds: %v", err)
+			}
+			keyBlocks, ok := resp.(KeyBlocks)
+			if !ok {
+				t.Fatalf("unexpected getNextKeyBlockIds response %T", resp)
+			}
+			if keyBlocks.Error != test.failed || keyBlocks.Incomplete != test.incomplete || len(keyBlocks.Blocks) != len(test.want) {
+				t.Fatalf("key blocks response = %#v, want seqnos %v", keyBlocks, test.want)
+			}
+			for i, seqno := range test.want {
+				want := testStoredMasterBlockID(seqno)
+				if !keyBlocks.Blocks[i].Equals(&want) {
+					t.Fatalf("key block %d = %v, want seqno %d", i, keyBlocks.Blocks[i], seqno)
+				}
+			}
+		})
 	}
 }
 
-func TestDispatchPeerQueryNextKeyBlockIDsRejectsNonKeyAnchor(t *testing.T) {
-	store := newTestPebbleStore(t)
-	anchor := testStoredMasterBlockID(10)
-	if err := store.SaveBlockMeta(&tnstore.BlockMeta{ID: anchor, GenUTime: 10}); err != nil {
-		t.Fatalf("save anchor meta: %v", err)
+// Archive pruning deletes the metadata of a key block and keeps its proof.
+func TestDispatchPeerQueryPreparesKeyBlockProofWithoutMetadata(t *testing.T) {
+	keyBlock := testStoredMasterBlockID(10)
+	linkOnly := testStoredMasterBlockID(12)
+	base := newTestPeerStore()
+	if err := base.SaveBlockProof(tnstore.ServedProofKeyBlock, keyBlock, []byte{0x01}, nil); err != nil {
+		t.Fatalf("save key block proof: %v", err)
 	}
-	keyBlock := testStoredMasterBlockID(12)
-	meta := &tnstore.BlockMeta{ID: keyBlock}
-	meta.Mark(tnstore.BlockMetaIsKeyBlock)
-	if err := store.SaveBlockMeta(meta); err != nil {
-		t.Fatalf("save key block meta: %v", err)
+	if err := base.SaveBlockProof(tnstore.ServedProofKeyBlockLink, linkOnly, []byte{0x02}, nil); err != nil {
+		t.Fatalf("save key block proof link: %v", err)
 	}
+	sub := metadataQueryErrorTestSubscription(&prunedMetaPeerStore{PeerStorage: base})
 
-	logger := discardLogger()
-	node, err := New(Options{
-		Logger:               &logger,
-		PeerStorage:          store,
-		StateArtifactStorage: store,
-		StateFilesDir:        t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("create node: %v", err)
-	}
-	node.RememberSeenMasterchainBlock(keyBlock)
-
-	sub := testOverlaySubscription(&overlaySubscription{
-		node: node,
-		spec: overlaySpec{
-			Name:              "masterchain",
-			ProtoVersionMajor: masterchainProtoVersionMajor,
-			ProtoVersionMinor: masterchainProtoVersionMinor,
-		},
-		log: discardLogger(),
-	})
-
-	resp, err := sub.dispatchPeerQuery(context.Background(), GetNextKeyBlockIDs{
-		Block:   anchor,
-		MaxSize: 1,
-	})
-
-	if err != nil {
-		t.Fatalf("getNextKeyBlockIds: %v", err)
-	}
-	keyBlocks, ok := resp.(KeyBlocks)
-	if !ok {
-		t.Fatalf("unexpected getNextKeyBlockIds response %T", resp)
-	}
-	if !keyBlocks.Error {
-		t.Fatalf("expected error-shaped key blocks response, got %#v", keyBlocks)
+	for _, test := range []struct {
+		name  string
+		query PrepareKeyBlockProof
+		want  tl.Serializable
+	}{
+		{"full", PrepareKeyBlockProof{Block: keyBlock}, PreparedProof{}},
+		{"full as partial", PrepareKeyBlockProof{Block: keyBlock, AllowPartial: true}, PreparedProofLink{}},
+		{"link", PrepareKeyBlockProof{Block: linkOnly, AllowPartial: true}, PreparedProofLink{}},
+		{"link without partial", PrepareKeyBlockProof{Block: linkOnly}, PreparedProofEmpty{}},
+		{"missing", PrepareKeyBlockProof{Block: testStoredMasterBlockID(14), AllowPartial: true}, PreparedProofEmpty{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response, err := sub.dispatchPeerQuery(context.Background(), test.query)
+			if err != nil {
+				t.Fatalf("prepareKeyBlockProof: %v", err)
+			}
+			if response != test.want {
+				t.Fatalf("response = %T, want %T", response, test.want)
+			}
+		})
 	}
 }
 
-func TestDispatchPeerQueryNextKeyBlockIDsUsesKeyIndexForLargeGap(t *testing.T) {
-	store := newTestPebbleStore(t)
-	anchor := testStoredMasterBlockID(10)
-	saveTestServedMasterBlockMeta(t, store, anchor)
-	keyBlock := testStoredMasterBlockID(500_000)
-	saveTestServedMasterBlockMeta(t, store, keyBlock)
-
-	countingStore := &countingSeqNoLookupStore{PeerStorage: store}
-	logger := discardLogger()
-	node, err := New(Options{
-		Logger:               &logger,
-		PeerStorage:          countingStore,
-		StateArtifactStorage: store,
-		StateFilesDir:        t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("create node: %v", err)
-	}
-	node.RememberSeenMasterchainBlock(keyBlock)
-
-	sub := testOverlaySubscription(&overlaySubscription{
-		node: node,
-		spec: overlaySpec{
-			Name:              "masterchain",
-			ProtoVersionMajor: masterchainProtoVersionMajor,
-			ProtoVersionMinor: masterchainProtoVersionMinor,
-		},
-		log: discardLogger(),
-	})
-
-	resp, err := sub.dispatchPeerQuery(context.Background(), GetNextKeyBlockIDs{
-		Block:   testStoredMasterBlockID(10),
-		MaxSize: 1,
-	})
-
-	if err != nil {
-		t.Fatalf("getNextKeyBlockIds: %v", err)
-	}
-	keyBlocks, ok := resp.(KeyBlocks)
-	if !ok {
-		t.Fatalf("unexpected getNextKeyBlockIds response %T", resp)
-	}
-	if keyBlocks.Error || keyBlocks.Incomplete || len(keyBlocks.Blocks) != 1 || keyBlocks.Blocks[0].SeqNo != keyBlock.SeqNo {
-		t.Fatalf("unexpected key blocks response %#v", keyBlocks)
-	}
-	if countingStore.lookupBlockBySeqNoCalls != 0 {
-		t.Fatalf("LookupBlockBySeqNo calls = %d, want 0", countingStore.lookupBlockBySeqNoCalls)
-	}
-}
-
-type countingSeqNoLookupStore struct {
+type prunedMetaPeerStore struct {
 	PeerStorage
-
-	lookupBlockBySeqNoCalls int
 }
 
-func saveTestServedMasterBlockMeta(t *testing.T, store *pebblestore.Store, block ton.BlockIDExt) {
+func (*prunedMetaPeerStore) BlockMeta(context.Context, ton.BlockIDExt) (*tnstore.BlockMeta, error) {
+	return nil, tnstore.ErrNotFound
+}
+
+type testMasterState struct {
+	block ton.BlockIDExt
+	root  *cell.Cell
+}
+
+// newTestMasterState builds the state of a key block whose history holds every
+// earlier block, the listed seqnos being key blocks.
+func newTestMasterState(t *testing.T, master ton.BlockIDExt, keySeqnos ...uint32) *testMasterState {
 	t.Helper()
 
-	meta := &tnstore.BlockMeta{
-		ID:       block,
-		GenUTime: block.SeqNo,
+	history, err := cell.NewAugDict(32, testKeyMaxLTAugmentation{})
+	if err != nil {
+		t.Fatalf("create block history: %v", err)
 	}
-	meta.Mark(tnstore.BlockMetaIsKeyBlock)
-	if _, err := store.SaveStateCheckpointEntries(context.Background(), []tnstore.StateCheckpointBlock{{
-		State: &tnstore.BlockState{
-			Block:         block,
-			StateRootHash: bytes.Repeat([]byte{0x01}, 32),
-		},
-		Artifact: &tnstore.ServedBlockFull{
-			ID:    block,
-			Block: []byte{0x01},
-			Proof: []byte{0x02},
-			Meta:  meta,
-		},
-	}}, tnstore.StateCellRecords{}, nil); err != nil {
-		t.Fatalf("save served master block meta %s: %v", tnstore.FormatBlockRef(block), err)
+	for seqno := uint32(0); seqno < master.SeqNo; seqno++ {
+		block := testStoredMasterBlockID(seqno)
+		ref, err := tlb.ToCell(&tlb.KeyExtBlkRef{
+			IsKey:  slices.Contains(keySeqnos, seqno),
+			BlkRef: tlb.ExtBlkRef{EndLt: uint64(seqno), SeqNo: seqno, RootHash: block.RootHash, FileHash: block.FileHash},
+		})
+		if err != nil {
+			t.Fatalf("build block history entry: %v", err)
+		}
+		if err = history.SetIntKey(new(big.Int).SetUint64(uint64(seqno)), ref); err != nil {
+			t.Fatalf("store block history entry: %v", err)
+		}
 	}
+	historyCell, err := history.ToCell()
+	if err != nil {
+		t.Fatalf("serialize block history: %v", err)
+	}
+
+	info := cell.BeginCell().
+		MustStoreUInt(0, 16+32+32+1).
+		MustStoreBuilder(historyCell.ToBuilder()).
+		MustStoreBoolBit(true).
+		MustStoreBoolBit(false).
+		EndCell()
+	empty := cell.BeginCell().EndCell()
+	extra := cell.BeginCell().
+		MustStoreUInt(0xcc26, 16).
+		MustStoreBoolBit(false).
+		MustStoreSlice(make([]byte, 32), 256).
+		MustStoreRef(empty).
+		MustStoreRef(info).
+		EndCell()
+	root := cell.BeginCell().
+		MustStoreRef(empty).
+		MustStoreRef(empty).
+		MustStoreRef(empty).
+		MustStoreRef(extra).
+		EndCell()
+
+	return &testMasterState{block: master, root: root}
 }
 
-func (s *countingSeqNoLookupStore) LookupBlockBySeqNo(ctx context.Context, ref tnstore.BlockSeqRef) (ton.BlockIDExt, error) {
-	s.lookupBlockBySeqNoCalls++
-	return ton.BlockIDExt{}, tnstore.ErrNotFound
+func (s *testMasterState) CurrentState(context.Context) (*tnstore.CurrentState, error) {
+	return &tnstore.CurrentState{
+		Masterchain: tnstore.BlockState{Block: s.block, StateRootHash: s.root.Hash()},
+	}, nil
+}
+
+func (s *testMasterState) LoadStateCellTree(_ context.Context, block ton.BlockIDExt, rootHash []byte) (*cell.Cell, error) {
+	if !block.Equals(&s.block) || !bytes.Equal(rootHash, s.root.Hash()) {
+		return nil, tnstore.ErrNotFound
+	}
+	return s.root, nil
+}
+
+type testKeyMaxLTAugmentation struct{}
+
+func (testKeyMaxLTAugmentation) SkipExtra(loader *cell.Slice) error {
+	var extra tlb.KeyMaxLt
+	return tlb.LoadFromCell(&extra, loader)
+}
+
+func (a testKeyMaxLTAugmentation) EmptyExtra(dst *cell.Builder) error {
+	return a.store(dst, tlb.KeyMaxLt{})
+}
+
+func (a testKeyMaxLTAugmentation) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
+	var ref tlb.KeyExtBlkRef
+	if err := tlb.LoadFromCell(&ref, value.Copy()); err != nil {
+		return err
+	}
+	return a.store(dst, tlb.KeyMaxLt{IsKey: ref.IsKey, MaxEndLT: ref.BlkRef.EndLt})
+}
+
+func (a testKeyMaxLTAugmentation) CombineExtra(leftExtra, rightExtra *cell.Slice, dst *cell.Builder) error {
+	var left, right tlb.KeyMaxLt
+	if err := tlb.LoadFromCell(&left, leftExtra.Copy()); err != nil {
+		return err
+	}
+	if err := tlb.LoadFromCell(&right, rightExtra.Copy()); err != nil {
+		return err
+	}
+	return a.store(dst, tlb.KeyMaxLt{IsKey: left.IsKey || right.IsKey, MaxEndLT: max(left.MaxEndLT, right.MaxEndLT)})
+}
+
+func (testKeyMaxLTAugmentation) store(dst *cell.Builder, extra tlb.KeyMaxLt) error {
+	if err := dst.StoreBoolBit(extra.IsKey); err != nil {
+		return err
+	}
+	return dst.StoreUInt(extra.MaxEndLT, 64)
 }
 
 func TestAnswerPeerQueryStopsSilentlyAfterNodeContextCancel(t *testing.T) {

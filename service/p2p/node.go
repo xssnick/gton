@@ -154,6 +154,7 @@ type Node struct {
 	broadcastAdmission              BroadcastAdmission
 	externalMessageAdmission        ExternalMessageAdmission
 	blockReceivedObserver           BlockReceivedObserver
+	masterState                     MasterStateReader
 	broadcastPipelineObserver       BroadcastPipelineObserver
 	runtimeCallbacksMu              sync.Mutex
 	runtimeCallbacksBound           bool

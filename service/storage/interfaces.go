@@ -61,9 +61,8 @@ type CellGeneration interface {
 type BlockMetaStorage interface {
 	SaveBlockMeta(meta *BlockMeta) error
 	BlockMeta(ctx context.Context, block ton.BlockIDExt) (*BlockMeta, error)
-	NextKeyBlocks(ctx context.Context, after uint32, limit int) ([]ton.BlockIDExt, error)
-	// NextKeyBlockMetas iterates the same key-block index as NextKeyBlocks but
-	// without the served-full requirement, returning the stored metadata.
+	// NextKeyBlockMetas returns the metadata of the key blocks stored locally with
+	// seqno > after. Pruned and never downloaded key blocks are missing from it.
 	NextKeyBlockMetas(ctx context.Context, after uint32, limit int) ([]*BlockMeta, error)
 	LookupBlockBySeqNo(ctx context.Context, ref BlockSeqRef) (ton.BlockIDExt, error)
 	LookupBlockByLT(ctx context.Context, key BlockHistoryKey, lt uint64) (ton.BlockIDExt, error)

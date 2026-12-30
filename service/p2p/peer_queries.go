@@ -546,7 +546,19 @@ func (s *overlaySubscription) servePrepareKeyBlockProof(ctx context.Context, blo
 		return nil, errors.New("cannot download proof for zero state")
 	}
 
-	meta, err := s.localBlockMeta(ctx, block, tnstore.BlockMetaHasProofKeyBlock)
+	// Archive pruning drops the block metadata of old key blocks but keeps their
+	// proofs, so only the proof itself tells whether it can be served.
+	if allowPartial {
+		_, err := s.node.chainNode().localBlockProof(ctx, tnstore.ServedProofKeyBlockLink, block)
+		if err == nil {
+			return PreparedProofLink{}, nil
+		}
+		if !errors.Is(err, tnstore.ErrNotFound) {
+			return nil, err
+		}
+	}
+
+	_, err := s.node.chainNode().localBlockProof(ctx, tnstore.ServedProofKeyBlock, block)
 	if errors.Is(err, tnstore.ErrNotFound) {
 		return PreparedProofEmpty{}, nil
 	}
@@ -554,15 +566,10 @@ func (s *overlaySubscription) servePrepareKeyBlockProof(ctx context.Context, blo
 		return nil, err
 	}
 
-	if allowPartial && (meta.Has(tnstore.BlockMetaHasProofKeyBlock) ||
-		meta.Has(tnstore.BlockMetaHasProofKeyBlockLink)) {
+	if allowPartial {
 		return PreparedProofLink{}, nil
 	}
-	if meta.Has(tnstore.BlockMetaHasProofKeyBlock) {
-		return PreparedProof{}, nil
-	}
-
-	return PreparedProofEmpty{}, nil
+	return PreparedProof{}, nil
 }
 
 func (s *overlaySubscription) serveKeyBlockProofLink(ctx context.Context, block ton.BlockIDExt) (tl.Serializable, error) {
@@ -684,13 +691,6 @@ func (s *overlaySubscription) serveNextKeyBlockIDs(ctx context.Context, block to
 		return KeyBlocks{Error: true}, nil
 	}
 
-	if block.SeqNo > 0 {
-		meta, err := s.node.chainNode().peerStorage.BlockMeta(ctx, block)
-		if err != nil || !meta.Has(tnstore.BlockMetaIsKeyBlock) {
-			return KeyBlocks{Error: true}, nil
-		}
-	}
-
 	limit := int(maxSize)
 	if maxSize < 0 || limit > 8 {
 		limit = 8
@@ -699,52 +699,64 @@ func (s *overlaySubscription) serveNextKeyBlockIDs(ctx context.Context, block to
 		return KeyBlocks{}, nil
 	}
 
-	latestSeqno, err := s.seenMasterchainSeqnoForKeyBlockScan(ctx)
+	info, master, err := s.node.chainNode().appliedMasterStateInfo(ctx)
 	if err != nil {
 		return KeyBlocks{Error: true}, nil
-	}
-	if latestSeqno <= block.SeqNo || block.SeqNo == ^uint32(0) {
-		return KeyBlocks{Incomplete: true}, nil
 	}
 
-	blocks := make([]ton.BlockIDExt, 0, limit)
-	next, err := s.node.chainNode().peerStorage.NextKeyBlocks(ctx, block.SeqNo, limit)
-	if errors.Is(err, tnstore.ErrNotFound) {
-		return KeyBlocks{Incomplete: true}, nil
-	}
-	if err != nil {
-		return KeyBlocks{Error: true}, nil
-	}
-	for _, nextBlock := range next {
-		if nextBlock.SeqNo > latestSeqno {
-			break
+	if block.SeqNo == 0 {
+		blocks, err := info.KeyBlockIDsFrom(master, 1, limit)
+		if err != nil {
+			return KeyBlocks{Error: true}, nil
 		}
-		blocks = append(blocks, nextBlock)
+		return KeyBlocks{Blocks: blocks, Incomplete: len(blocks) < limit}, nil
 	}
 
-	return KeyBlocks{
-		Blocks:     blocks,
-		Incomplete: len(blocks) < limit,
-	}, nil
+	// Listing from the requested block itself also verifies it: the first entry
+	// is that very block, unless it is not a key block of this chain. The list is
+	// empty when the applied state has no key block that recent.
+	blocks, err := info.KeyBlockIDsFrom(master, block.SeqNo, limit+1)
+	if err != nil {
+		return KeyBlocks{Error: true}, nil
+	}
+	if len(blocks) == 0 {
+		return KeyBlocks{Incomplete: true}, nil
+	}
+	if !blocks[0].Equals(&block) {
+		return KeyBlocks{Error: true}, nil
+	}
+
+	blocks = blocks[1:]
+	return KeyBlocks{Blocks: blocks, Incomplete: len(blocks) < limit}, nil
 }
 
-func (s *overlaySubscription) seenMasterchainSeqnoForKeyBlockScan(ctx context.Context) (uint32, error) {
-	latest, err := s.node.chainNode().SeenMasterchainBlock()
-	if err == nil {
-		return latest.SeqNo, nil
-	}
-	if err != nil && !errors.Is(err, tnstore.ErrNotFound) {
-		return 0, err
+// appliedMasterStateInfo reads the block history of the applied masterchain
+// state. Unlike the local block index it is complete whatever the node has
+// pruned or never downloaded.
+func (n *Node) appliedMasterStateInfo(ctx context.Context) (blockproof.MasterStateInfo, ton.BlockIDExt, error) {
+	if n.masterState == nil {
+		return blockproof.MasterStateInfo{}, ton.BlockIDExt{}, tnstore.ErrNotFound
 	}
 
-	current, err := s.node.chainNode().peerStorage.CurrentState(ctx)
-	if err == nil && tnstore.BlockIDHashesKnown(current.Masterchain.Block) {
-		return current.Masterchain.Block.SeqNo, nil
+	current, err := n.masterState.CurrentState(ctx)
+	if err != nil {
+		return blockproof.MasterStateInfo{}, ton.BlockIDExt{}, err
 	}
-	if err != nil && !errors.Is(err, tnstore.ErrNotFound) {
-		return 0, err
+	master := current.Masterchain
+	root, err := n.masterState.LoadStateCellTree(ctx, master.Block, master.StateRootHash)
+	if err != nil {
+		return blockproof.MasterStateInfo{}, ton.BlockIDExt{}, err
 	}
-	return 0, tnstore.ErrNotFound
+
+	prefix, err := blockproof.LoadMcStateExtraPrefix(root, false)
+	if err != nil {
+		return blockproof.MasterStateInfo{}, ton.BlockIDExt{}, err
+	}
+	info, err := blockproof.LoadMasterStateInfo(prefix.Info)
+	if err != nil {
+		return blockproof.MasterStateInfo{}, ton.BlockIDExt{}, err
+	}
+	return info, master.Block, nil
 }
 
 func (s *overlaySubscription) serveArchiveInfo(ctx context.Context, masterchainSeqno int32, workchain int32, shard int64) (tl.Serializable, error) {

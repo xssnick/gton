@@ -356,6 +356,13 @@ type BlockReceivedObserver interface {
 	ObserveBlockReceived(ctx context.Context, event BlockReceivedEvent)
 }
 
+// MasterStateReader reads the applied masterchain state, which key block
+// lookups of remote peers are answered from.
+type MasterStateReader interface {
+	CurrentState(ctx context.Context) (*storage.CurrentState, error)
+	LoadStateCellTree(ctx context.Context, block ton.BlockIDExt, rootHash []byte) (*cell.Cell, error)
+}
+
 // RuntimeCallbacks binds the independently owned service components that P2P
 // calls after construction. The named fields keep the composition root from
 // having to manufacture one object that implements every runtime policy.
@@ -366,6 +373,7 @@ type RuntimeCallbacks struct {
 	BroadcastAdmission       BroadcastAdmission
 	ExternalMessageAdmission ExternalMessageAdmission
 	BlockReceivedObserver    BlockReceivedObserver
+	MasterState              MasterStateReader
 }
 
 type CustomOverlayConfig struct {
