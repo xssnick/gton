@@ -407,8 +407,12 @@ func validateShardDescriptionProofChain(block ton.BlockIDExt, signatures shardDe
 		if err != nil {
 			return nil, fmt.Errorf("parse shard top block description proof %s value flow: %w", storage.FormatBlockRef(current), err)
 		}
-		if parsed.Extra == nil || len(parsed.Extra.CreatedBy) != 32 {
-			return nil, fmt.Errorf("shard top block description proof %s has no creator id", storage.FormatBlockRef(current))
+
+		// A proof may prune the block extra. The reference then takes a zero
+		// creator, which enters the creator statistics of the masterchain block.
+		var createdBy [32]byte
+		if parsed.Extra != nil {
+			copy(createdBy[:], parsed.Extra.CreatedBy)
 		}
 
 		masterchainRef := masterchainBlockIDFromExtRef(parsed.BlockInfo.MasterRef)
@@ -435,9 +439,6 @@ func validateShardDescriptionProofChain(block ton.BlockIDExt, signatures shardDe
 				return nil, fmt.Errorf("non-tip shard top block description proof %s is before a split", storage.FormatBlockRef(current))
 			}
 		}
-
-		var createdBy [32]byte
-		copy(createdBy[:], parsed.Extra.CreatedBy)
 
 		links = append(links, shardTopBlockDescriptionLink{
 			Block:          current,

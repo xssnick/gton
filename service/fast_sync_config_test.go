@@ -31,14 +31,13 @@ type fastSyncConfigMalformedParamTestCase struct {
 }
 
 // A config param this build cannot read must degrade to the default, never stop
-// the caller: these are applied on the masterchain apply path, and param 30 and
-// the validator sets pick a broadcast transport rather than validate anything.
+// the caller: these are applied on the masterchain apply path, and the validator
+// sets pick a broadcast transport rather than validate anything.
 // The reference node has no error path here at all.
 func TestFastSyncConfigFromConfigDegradesOnMalformedParams(t *testing.T) {
 	t.Parallel()
 
 	tests := []fastSyncConfigMalformedParamTestCase{
-		{name: "new consensus", param: tlb.ConfigParamNewConsensusConfig},
 		{name: "previous validators", param: tlb.ConfigParamPrevValidators},
 		{name: "current validators", param: tlb.ConfigParamCurrentValidators},
 		{name: "next validators", param: tlb.ConfigParamNextValidators},
@@ -48,18 +47,11 @@ func TestFastSyncConfigFromConfigDegradesOnMalformedParams(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			value := fastSyncConfigTestMalformedValidatorSetCell(t)
-			if test.param == tlb.ConfigParamNewConsensusConfig {
-				value = cell.BeginCell().MustStoreUInt(0xff, 8).EndCell()
-			}
 			cfg := fastSyncConfigTestBlockchainConfig(t, map[uint32]*cell.Cell{
-				test.param: value,
+				test.param: fastSyncConfigTestMalformedValidatorSetCell(t),
 			})
 
 			config := fastSyncConfigFromConfig(cfg)
-			if config.plumtreeEnabled(-1) || config.plumtreeEnabled(0) {
-				t.Fatal("malformed config enabled Plumtree")
-			}
 			if got := config.roster.Len(); got != 0 {
 				t.Fatalf("roster from malformed config = %d entries, want 0", got)
 			}
@@ -69,66 +61,6 @@ func TestFastSyncConfigFromConfigDegradesOnMalformedParams(t *testing.T) {
 				t.Fatalf("root keys from malformed config = %v, want none", got)
 			}
 			_ = config.plumtreePolicy()
-		})
-	}
-}
-
-// An unreadable param 30 must not cost the node its validator roster: the two
-// are independent, and the reference node reads them independently too.
-func TestFastSyncConfigFromConfigKeepsRosterWhenConsensusParamIsMalformed(t *testing.T) {
-	t.Parallel()
-
-	adnlID := fastSyncConfigTestPeerID(0x91)
-	cfg := fastSyncConfigTestBlockchainConfig(t, map[uint32]*cell.Cell{
-		tlb.ConfigParamNewConsensusConfig: cell.BeginCell().
-			MustStoreUInt(0xff, 8).
-			EndCell(),
-		tlb.ConfigParamCurrentValidators: fastSyncConfigTestValidatorSetCell(
-			t,
-			fastSyncConfigTestValidator{
-				publicKey: fastSyncConfigTestPublicKey(0x92),
-				adnlID:    adnlID,
-			},
-		),
-	})
-
-	config := fastSyncConfigFromConfig(cfg)
-	if got := config.roster.ADNLIDs(); !slices.Equal(got, []p2p.PeerID{adnlID}) {
-		t.Fatalf("roster = %v, want %v", got, []p2p.PeerID{adnlID})
-	}
-	if config.plumtreeEnabled(-1) || config.plumtreeEnabled(0) {
-		t.Fatal("malformed param 30 enabled Plumtree")
-	}
-}
-
-// A consensus config variant this build does not know is the case that matters:
-// it will appear on mainnet the day param 30 gains a new record, and it must
-// read as "no Plumtree", exactly as the v1 record does.
-func TestConsensusPlumtreeProtocolVersionIgnoresUnknownVariants(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		value any
-		want  uint8
-	}{
-		{name: "absent", value: nil, want: 0},
-		{name: "simplex v1", value: tlb.NewConsensusConfigSimplex{}, want: 0},
-		{name: "unknown variant", value: struct{ Unknown int }{}, want: 0},
-		{
-			name:  "simplex v2",
-			value: tlb.NewConsensusConfigSimplexV2{ProtocolVersion: 2},
-			want:  2,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := consensusPlumtreeProtocolVersion(test.value); got != test.want {
-				t.Fatalf("protocol version = %d, want %d", got, test.want)
-			}
 		})
 	}
 }
@@ -175,12 +107,6 @@ func TestFastSyncConfigFromConfigAllowsAbsentValidatorParams(t *testing.T) {
 			if got := config.roster.Len(); got != len(test.params) {
 				t.Fatalf("validator roster length = %d, want %d", got, len(test.params))
 			}
-			if config.plumtreeEnabled(-1) {
-				t.Fatal("absent param 30 enabled masterchain Plumtree")
-			}
-			if config.plumtreeEnabled(0) {
-				t.Fatal("absent param 30 enabled shard Plumtree")
-			}
 		})
 	}
 }
@@ -197,7 +123,6 @@ func TestFastSyncConfigFromConfigUnionsValidatorSets(t *testing.T) {
 	uniqueADNL := fastSyncConfigTestPeerID(0x66)
 
 	cfg := fastSyncConfigTestBlockchainConfig(t, map[uint32]*cell.Cell{
-		tlb.ConfigParamNewConsensusConfig: fastSyncConfigTestConsensusCell(2, 1),
 		tlb.ConfigParamPrevValidators: fastSyncConfigTestValidatorSetCell(
 			t,
 			fastSyncConfigTestValidator{publicKey: keyA, adnlID: zeroADNL},
@@ -236,13 +161,6 @@ func TestFastSyncConfigFromConfigUnionsValidatorSets(t *testing.T) {
 	fastSyncConfigTestSortPeerIDs(expectedRootIDs)
 	if got := config.roster.RootPublicKeyIDs(); !slices.Equal(got, expectedRootIDs) {
 		t.Fatalf("validator root ids = %v, want %v", got, expectedRootIDs)
-	}
-
-	if !config.plumtreeEnabled(-1) {
-		t.Fatal("param 30 protocol version 2 did not enable masterchain Plumtree")
-	}
-	if config.plumtreeEnabled(0) {
-		t.Fatal("param 30 protocol version 1 enabled shard Plumtree")
 	}
 }
 
@@ -300,21 +218,6 @@ func fastSyncConfigTestValidatorSetCell(
 	return result
 }
 
-func fastSyncConfigTestConsensusCell(
-	masterchainVersion,
-	shardVersion uint8,
-) *cell.Cell {
-	masterchain := fastSyncConfigTestSimplexV2Cell(masterchainVersion)
-	shard := fastSyncConfigTestSimplexV2Cell(shardVersion)
-	return cell.BeginCell().
-		MustStoreUInt(0x10, 8).
-		MustStoreBoolBit(true).
-		MustStoreRef(masterchain).
-		MustStoreBoolBit(true).
-		MustStoreRef(shard).
-		EndCell()
-}
-
 func fastSyncConfigTestMalformedValidatorSetCell(t *testing.T) *cell.Cell {
 	t.Helper()
 
@@ -346,17 +249,6 @@ func fastSyncConfigTestMalformedValidatorSetCell(t *testing.T) *cell.Cell {
 		t.Fatalf("build malformed validator set: %v", err)
 	}
 	return result
-}
-
-func fastSyncConfigTestSimplexV2Cell(protocolVersion uint8) *cell.Cell {
-	return cell.BeginCell().
-		MustStoreUInt(0x22, 8).
-		MustStoreUInt(0, 5).
-		MustStoreUInt(uint64(protocolVersion), 2).
-		MustStoreBoolBit(false).
-		MustStoreUInt(4, 32).
-		MustStoreDict(nil).
-		EndCell()
 }
 
 func fastSyncConfigTestPublicKey(

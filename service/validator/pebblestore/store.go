@@ -39,13 +39,35 @@ const (
 	// restartRecoverable is state that a restart may lose without changing what
 	// this node is allowed to sign. The network or a durable consensus record can
 	// reconstruct it; losing it costs replay, re-fetching, or telemetry only. The
-	// collator marker is the explicit accepted exception to that rule. The
-	// callback of this class fires once the write is in the write-ahead log
-	// rather than after the log has been fsynced.
+	// callback of this class fires once Pebble has accepted the write, which may
+	// still sit in this process's log buffer: a kill loses it unless a later
+	// write pushed the buffer out.
 	//
 	// Error reporting is unchanged. Only the stable-media wait goes away.
 	restartRecoverable
+	// processKillSafe is what a restarted process reads to avoid announcing a
+	// window or proposing for a slot twice: the pool cursor and the collator
+	// candidate marker. Its callback does not wait for the disk either, but the
+	// record is handed to the operating system at once, so only a machine failure
+	// can lose it, not a killed process. An operator accepts that remaining risk
+	// to keep the block path independent of fsync latency.
+	processKillSafe
 )
+
+// walBlockSize is the size of Pebble's in-memory write-ahead log block. Without
+// a sync request the log writer passes a block to the operating system only once
+// it is full.
+const walBlockSize = 32 << 10
+
+// walPaddingFlushBytes bounds how much padding the live log may collect. Pebble
+// starts a new log only when the memtable fills up, and log-only records do not
+// count towards that, so the padding would otherwise pile up and be read back on
+// the next start.
+const walPaddingFlushBytes = 32 << 20
+
+// walBlockPadding is a log-only record that fills the current log block from any
+// offset, which pushes out every record written before it.
+var walBlockPadding = make([]byte, walBlockSize)
 
 type writeRequest struct {
 	apply func(*pebble.Batch) error
@@ -94,6 +116,9 @@ type Store struct {
 
 	queue      chan writeRequest
 	writerDone chan struct{}
+	// walPadding counts the padding bytes written since the memtable was last
+	// flushed because of them. Only the writer goroutine touches it.
+	walPadding int
 
 	// stateMu is held shared across every queue send and exclusively by Close
 	// while it closes the queue. isClosed is stored under the exclusive lock but
@@ -156,10 +181,11 @@ func (s *Store) Validator() *ValidatorStore {
 // one fsync, so separating the two workloads is not free and must be measured
 // before it is done.
 //
-// Restart-recoverable writes share this queue too. In particular the collator
-// candidate marker is intentionally NoSync: an abrupt machine failure can lose
-// the fence and permit another candidate for an already expired slot, a risk the
-// operator accepts to keep the block path independent of disk fsync latency.
+// The relaxed writes share this queue too. In particular the collator candidate
+// marker is intentionally not fsynced: an abrupt machine failure can lose the
+// fence and permit another candidate for an already expired slot, a risk the
+// operator accepts to keep the block path independent of disk fsync latency. A
+// killed process does not lose it, see processKillSafe.
 func (s *Store) Collator() *CollatorStore {
 	return s.collator
 }
@@ -429,9 +455,21 @@ func (s *Store) commitRequests(requests []writeRequest) {
 
 	// Every batch commits without waiting for the disk, so the fsync of a
 	// commitment never holds the writer and the requests queued behind it. A
-	// failed commit is fatal in either class.
+	// failed commit is fatal in every class.
 	if fatalErr == nil && !batch.Empty() {
 		fatalErr = batch.Commit(pebble.NoSync)
+
+		// Asking for a sync would push the record out too, but the log has one
+		// fsync in flight at a time, so the next vote would wait for this one
+		// before its own.
+		if fatalErr == nil && requests[0].durability == processKillSafe {
+			fatalErr = s.db.LogData(walBlockPadding, pebble.NoSync)
+			s.walPadding += len(walBlockPadding)
+		}
+		if fatalErr == nil && s.walPadding >= walPaddingFlushBytes {
+			_, fatalErr = s.db.AsyncFlush()
+			s.walPadding = 0
+		}
 	}
 	closeErr := batch.Close()
 	if fatalErr == nil {

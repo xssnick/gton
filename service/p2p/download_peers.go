@@ -203,6 +203,7 @@ func (s *overlaySubscription) downloadBlockFullFromPeer(ctx context.Context, req
 	if !downloaded.ID.Equals(&requested) {
 		return DownloadedBlock{}, fmt.Errorf("peer returned %s for requested block %s", downloaded.BlockRef(), tnstore.FormatBlockRef(requested))
 	}
+	downloaded.SourcePeerID = peer.id
 	s.noteChainBlockDownloadSuccess(requested, peer, downloaded, time.Since(started))
 	return *downloaded, nil
 }
@@ -330,10 +331,10 @@ func preferDownloadPeer(peers []*overlayPeer, preferredPeerID PeerID) []*overlay
 	return peers
 }
 
-func (s *overlaySubscription) nextBlockDescription(ctx context.Context, prev ton.BlockIDExt) (ton.BlockIDExt, error) {
+func (s *overlaySubscription) nextBlockDescription(ctx context.Context, prev ton.BlockIDExt) (DescribedBlock, error) {
 	peers := s.chainBlockDownloadCandidates(prev)
 	if len(peers) == 0 {
-		return ton.BlockIDExt{}, errors.New("overlay has no connected peers")
+		return DescribedBlock{}, errors.New("overlay has no connected peers")
 	}
 
 	req := GetNextBlockDescription{PrevBlock: prev}
@@ -366,9 +367,9 @@ func (s *overlaySubscription) nextBlockDescription(ctx context.Context, prev ton
 		}
 	})
 	if err != nil {
-		return ton.BlockIDExt{}, err
+		return DescribedBlock{}, err
 	}
-	return res.value, nil
+	return DescribedBlock{ID: res.value, SourcePeerID: res.peer.id}, nil
 }
 
 func (s *overlaySubscription) downloadNextFullFromPeers(ctx context.Context, previous *tnstore.BlockMeta, peers []*overlayPeer, parallelism int, req DownloadNextBlockFull) (*DownloadedBlock, error) {
@@ -427,6 +428,7 @@ func (s *overlaySubscription) downloadNextFullFromPeer(ctx context.Context, prev
 	if err = validateDownloadedNextLink(expected, block.ID, block.Meta.PrevRefs); err != nil {
 		return DownloadedBlock{}, err
 	}
+	block.SourcePeerID = peer.id
 	elapsed := time.Since(started)
 	if liveTail && isMasterchainBlock(previous.ID) {
 		s.noteLiveNextDownloadSuccess(previous.ID, peer, block, elapsed, liveNotAvailableMisses)

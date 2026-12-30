@@ -969,8 +969,8 @@ func TestDownloadNextBlockFullUsesLiveCacheBeforeOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("next block description from live cache: %v", err)
 	}
-	if !desc.Equals(&next) {
-		t.Fatalf("unexpected next description: got=%s want=%s", storage.FormatBlockRef(desc), storage.FormatBlockRef(next))
+	if !desc.ID.Equals(&next) || !desc.SourcePeerID.IsZero() {
+		t.Fatalf("unexpected next description: got=%s want=%s", storage.FormatBlockRef(desc.ID), storage.FormatBlockRef(next))
 	}
 
 	got, err := node.DownloadNextBlockFull(context.Background(), prev)

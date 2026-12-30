@@ -98,8 +98,18 @@ func TestCollationAlarmsFireOnTheirOwnFaults(t *testing.T) {
 		},
 		{
 			name:      "a block that fit only after a rebuild",
-			candidate: &Candidate{Stats: Stats{CollationAttempts: 3}},
+			candidate: &Candidate{failedAttempts: []error{ErrSizeLimit, ErrSizeLimit}},
 			want:      map[CollationAlarm]int{CollationAlarmSizeLimitRetry: 1},
+		},
+		{
+			name:      "a block built only after a fault dropped work",
+			candidate: &Candidate{failedAttempts: []error{ErrInvalidInput}},
+			want:      map[CollationAlarm]int{CollationAlarmFaultRetry: 1},
+		},
+		{
+			name:      "a fault that a later overflow must not hide",
+			candidate: &Candidate{failedAttempts: []error{ErrInvalidInput, ErrSizeLimit}},
+			want:      map[CollationAlarm]int{CollationAlarmSizeLimitRetry: 1, CollationAlarmFaultRetry: 1},
 		},
 		{
 			name:      "a block that fit at once",
@@ -109,7 +119,8 @@ func TestCollationAlarmsFireOnTheirOwnFaults(t *testing.T) {
 		{
 			name: "a slot lost because no rebuild fit",
 			buildErr: collationAttemptsError{
-				attempts: maxCollationAttempts,
+				attempts: 2,
+				failures: []error{ErrSizeLimit, ErrSizeLimit},
 				err:      fmt.Errorf("%w: block BOC is 9 bytes, limit is 8", ErrSizeLimit),
 			},
 			want: map[CollationAlarm]int{CollationAlarmSizeLimitRetry: 1},
@@ -120,6 +131,7 @@ func TestCollationAlarmsFireOnTheirOwnFaults(t *testing.T) {
 			name: "a slot lost to the deadline after its first overflow",
 			buildErr: collationAttemptsError{
 				attempts: 1,
+				failures: []error{ErrSizeLimit},
 				err:      fmt.Errorf("%w: %w", context.Canceled, ErrSizeLimit),
 			},
 			want: map[CollationAlarm]int{CollationAlarmSizeLimitRetry: 1},
@@ -141,6 +153,58 @@ func TestCollationAlarmsFireOnTheirOwnFaults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An attempt that is cut off, or that cannot start, ends the retries with an error
+// of its own. The faults before it are the reason the slot was in trouble, so
+// they must still be counted and logged, while the callers keep seeing how the
+// build really ended.
+func TestCollationAlarmsReportFaultsBeforeACutOffRebuild(t *testing.T) {
+	for _, first := range []struct {
+		name  string
+		err   error
+		alarm CollationAlarm
+		log   string
+	}{
+		{name: "fault", err: ErrInvalidInput, alarm: CollationAlarmFaultRetry,
+			log: `"first_fault":"first attempt: ` + ErrInvalidInput.Error() + `"`},
+		{name: "overflow", err: alwaysOverflows(1500), alarm: CollationAlarmSizeLimitRetry,
+			log: "the block did not fit the consensus size limit"},
+	} {
+		for _, second := range []error{
+			context.Canceled,
+			context.DeadlineExceeded,
+			ErrAcquisitionNotReady,
+			collationPrepareError{err: ErrUnsupported},
+		} {
+			t.Run(first.name+"/"+second.Error(), func(t *testing.T) {
+				_, err := retryCollation(t.Context(), func(attempt collationAttempt) (*Candidate, error) {
+					if attempt.index == 0 {
+						return nil, fmt.Errorf("first attempt: %w", first.err)
+					}
+
+					return nil, second
+				})
+				if !errors.Is(err, second) || errors.Is(err, first.err) {
+					t.Fatalf("build error = %v, want only the one that ended it", err)
+				}
+
+				var logged strings.Builder
+				observer := newCollationAlarmObserver()
+				acquisition := &LocalAcquisition{log: zerolog.New(&logged), collationObserver: observer}
+				acquisition.reportCollationAlarms(MetricChainShardchain, BuildRequest{}, nil, err)
+
+				if len(observer.alarms) != 1 || observer.alarms[first.alarm] != 1 {
+					t.Fatalf("alarms = %v, want one %s", observer.alarms, first.alarm)
+				}
+				for _, want := range []string{first.log, `"attempts":2`, `"dispatch_tail_dropped":true`} {
+					if !strings.Contains(logged.String(), want) {
+						t.Fatalf("log line %q does not contain %q", logged.String(), want)
+					}
+				}
+			})
+		}
 	}
 }
 

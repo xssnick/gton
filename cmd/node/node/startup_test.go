@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,10 @@ import (
 	"github.com/xssnick/gton"
 	nodeconfig "github.com/xssnick/gton/cmd/node/config"
 	"github.com/xssnick/gton/service/hooks"
+	"github.com/xssnick/gton/service/p2p"
+	"github.com/xssnick/gton/service/validator"
+	"github.com/xssnick/gton/service/validator/groups"
+	"github.com/xssnick/gton/service/validator/msgpool"
 
 	"github.com/rs/zerolog"
 	"github.com/xssnick/tonutils-go/adnl/dht"
@@ -81,6 +87,34 @@ func TestParseNodeFlagsRejectsNegativeArchivePrefetchWindows(t *testing.T) {
 	}
 }
 
+func TestParseNodeFlagsMempoolLimits(t *testing.T) {
+	options, _, err := parseNodeFlags(nil, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.Messages.MempoolLimit != msgpool.DefaultMempoolLimit ||
+		options.Messages.MempoolBytesLimit != msgpool.DefaultMempoolBytesLimit {
+		t.Fatalf("default mempool limits = %+v", options.Messages)
+	}
+
+	options, _, err = parseNodeFlags([]string{
+		"--mempool-max-messages", "20000",
+		"--mempool-max-bytes", "1000000",
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.Messages.MempoolLimit != 20000 || options.Messages.MempoolBytesLimit != 1000000 {
+		t.Fatalf("mempool limits = %+v", options.Messages)
+	}
+
+	for _, flag := range []string{"--mempool-max-messages=0", "--mempool-max-bytes=-1"} {
+		if _, _, err = parseNodeFlags([]string{flag}, &bytes.Buffer{}); err == nil {
+			t.Fatalf("%s was accepted", flag)
+		}
+	}
+}
+
 func TestParseNodeFlagsValidatorControlPubkey(t *testing.T) {
 	_, commands, err := parseNodeFlags([]string{"--validator-control-pubkey"}, &bytes.Buffer{})
 	if err != nil {
@@ -115,6 +149,29 @@ func TestParseNodeFlagsGenesisOverridesAndDHTDescriptor(t *testing.T) {
 	}
 	if !commands.dhtDescriptor {
 		t.Fatal("DHT descriptor command was not enabled")
+	}
+}
+
+func TestParseNodeFlagsUnsafeRotations(t *testing.T) {
+	options, _, err := parseNodeFlags([]string{
+		"--unsafe-catchain-rotate", "100:7:1",
+		"--unsafe-catchain-rotate=200:8:4294967295",
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []groups.UnsafeRotationRule{
+		{FromMasterchainSeqno: 100, CatchainSeqno: 7, ID: 1},
+		{FromMasterchainSeqno: 200, CatchainSeqno: 8, ID: 4294967295},
+	}
+	if !slices.Equal(options.UnsafeRotations, want) {
+		t.Fatalf("unsafe rotations = %+v, want %+v", options.UnsafeRotations, want)
+	}
+
+	for _, value := range []string{"", "100", "100:7", "100:7:1:2", "100:7:", "-1:7:1", "100:7:4294967296", "100:x:1"} {
+		if _, _, err = parseNodeFlags([]string{"--unsafe-catchain-rotate", value}, &bytes.Buffer{}); err == nil {
+			t.Fatalf("unsafe rotation %q was accepted", value)
+		}
 	}
 }
 
@@ -280,5 +337,104 @@ func TestParsePublicRebroadcastOptions(t *testing.T) {
 		if _, _, err := parseNodeFlags(args, &bytes.Buffer{}); err == nil {
 			t.Fatalf("accepted invalid relay arguments %q", args)
 		}
+	}
+}
+
+func TestSharedRuntimeOptionsFollowFlags(t *testing.T) {
+	options, _, err := parseNodeFlags([]string{
+		"--unsafe-catchain-rotate", "100:7:1",
+		"--mempool-max-messages", "20000",
+		"--mempool-max-bytes", "1000000",
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := options.sharedRuntimeOptions(3)
+	want := validator.SharedRuntimeOptions{
+		Groups: groups.TrackerOptions{
+			MaximalVerticalSeqno: 3,
+			UnsafeRotations:      []groups.UnsafeRotationRule{{FromMasterchainSeqno: 100, CatchainSeqno: 7, ID: 1}},
+		},
+		Messages: msgpool.Config{MempoolLimit: 20000, MempoolBytesLimit: 1000000},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("runtime options = %+v, want %+v", got, want)
+	}
+}
+
+func TestParseNodeFlagsQueryLimits(t *testing.T) {
+	options, _, err := parseNodeFlags(nil, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.Node.P2P.QueryLimits != p2p.DefaultQueryLimits() {
+		t.Fatalf("default query limits = %+v", options.Node.P2P.QueryLimits)
+	}
+
+	options, _, err = parseNodeFlags([]string{
+		"--fullnode-ratelimit-window-size", "0.5",
+		"--fullnode-ratelimit-global", "1",
+		"--fullnode-ratelimit-heavy", "2",
+		"--fullnode-ratelimit-medium", "3",
+		"--fullnode-ratelimit-small", "4",
+		"--fullnode-ratelimit-window-size-protected", "0",
+		"--fullnode-ratelimit-heavy-protected", "0",
+		"--fullnode-ratelimit-small-custom", "1000",
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := p2p.DefaultQueryLimits()
+	want.Public = p2p.QueryLimit{Window: 500 * time.Millisecond, Global: 1, Heavy: 2, Medium: 3, Small: 4}
+	want.Protected.Window = 0
+	want.Protected.Heavy = 0
+	want.Custom.Small = 1000
+	if options.Node.P2P.QueryLimits != want {
+		t.Fatalf("query limits = %+v, want %+v", options.Node.P2P.QueryLimits, want)
+	}
+
+	for _, value := range []string{"-1", "NaN", "+Inf", "86401", "1s", ""} {
+		if _, _, err = parseNodeFlags([]string{"--fullnode-ratelimit-window-size=" + value}, &bytes.Buffer{}); err == nil {
+			t.Fatalf("window size %q was accepted", value)
+		}
+	}
+	if _, _, err = parseNodeFlags([]string{"--fullnode-ratelimit-small-custom=-1"}, &bytes.Buffer{}); err == nil {
+		t.Fatal("negative limit was accepted")
+	}
+}
+
+// The config defines only a part of the p2p options. What the command line set
+// has to survive its merge.
+func TestP2PFlagsSurviveConfig(t *testing.T) {
+	options, _, err := parseNodeFlags([]string{
+		"--public-rebroadcast",
+		"--public-rebroadcast-fanout", "80",
+		"--public-rebroadcast-certificate", strings.Repeat("ab", 32) + "=AQI=",
+		"--plumtree-stats-file", "stats.jsonl",
+		"--fullnode-ratelimit-small", "7",
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cfg nodeconfig.Config
+	cfg.TON.SyncBefore = 3600
+	cfg.ADNL.ListenAddr = "127.0.0.1:30303"
+	runtimeOpts, err := cfg.RuntimeOptions(options.Node)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := runtimeOpts.Node.P2P
+	if !opts.PublicRebroadcast || opts.PublicRebroadcastFanout != 80 ||
+		len(opts.PublicRebroadcastCertificates) != 1 || opts.PlumtreeStatsFile != "stats.jsonl" {
+		t.Fatalf("relay options were lost: %+v", opts)
+	}
+	if opts.QueryLimits != options.Node.P2P.QueryLimits || opts.QueryLimits.Public.Small != 7 {
+		t.Fatalf("query limits were lost: %+v", opts.QueryLimits)
+	}
+	if opts.ListenAddr != "127.0.0.1:30303" {
+		t.Fatalf("listen address = %q", opts.ListenAddr)
 	}
 }

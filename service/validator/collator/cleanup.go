@@ -470,11 +470,12 @@ func (c *collation) queueCleanupExpired() bool {
 // message could leave a later message covered by another neighbor.
 //
 // It deliberately takes neither the lazy stream nor the budget. C++ agrees
-// (collator.cpp:2535-2597 is a plain check_for_each with no break), merge is
-// refused above mergeMaxQueueSize = 2047 entries so the eager scan is bounded,
-// and — decisively — verifyMergedQueueCleanup rejects any after-merge block
-// that left a delivered message behind. A budget here would produce blocks our
-// own validator refuses.
+// (collator.cpp:2535-2597 is a plain check_for_each with no break), and —
+// decisively — verifyMergedQueueCleanup rejects any after-merge block that left
+// a delivered message behind. A budget here would produce blocks our own
+// validator refuses. The merged queue is normally small, because a queue above
+// mergeMaxQueueSize stops adding to the underload history, but no rule bounds
+// it: a burst can arrive after the merge was announced.
 func (c *collation) cleanupMergedOutQueue(effective []Neighbor) error {
 	candidates, err := c.queueCandidates()
 	if err != nil {
@@ -637,7 +638,7 @@ func parseQueueEntry(value *cell.Slice, key msgpool.QueueKey) (queueEntry, error
 
 	// The decode reached these only after the whole message, in this order.
 	if message.extra != nil {
-		if err = validateQueuedExtraCurrencies(message.extra.AsDict(32)); err != nil {
+		if err = validateExtraCurrencies(message.extra.AsDict(32)); err != nil {
 			return queueEntry{}, fmt.Errorf("%w: decode queued message extra currencies %x: %v", ErrInvalidInput, key, err)
 		}
 	}
@@ -1007,11 +1008,12 @@ func (a queuedAddress) routingPrefix() (msgpool.AccountPrefix, error) {
 	return msgpool.AccountPrefix{Workchain: a.workchain, Prefix: a.prefix}, nil
 }
 
-// validateQueuedExtraCurrencies covers the same HashmapE 32
-// (VarUIntegerPos 32) traversal as the reference Message validator. Empty
+// validateExtraCurrencies covers the same HashmapE 32
+// (VarUIntegerPos 32) traversal as the reference CurrencyCollection validator,
+// which it runs on queued messages and on the predecessor balances. Empty
 // dictionaries are the common path; non-empty ones must be fully materialized
 // so the collated predecessor proof is sufficient for independent validation.
-func validateQueuedExtraCurrencies(extra *cell.Dictionary) error {
+func validateExtraCurrencies(extra *cell.Dictionary) error {
 	if extra == nil || extra.IsEmpty() {
 		return nil
 	}

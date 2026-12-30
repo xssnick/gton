@@ -11,7 +11,6 @@ import (
 	nodeconfig "github.com/xssnick/gton/cmd/node/config"
 	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/validator"
-	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/keyring"
 )
 
@@ -54,12 +53,10 @@ func validateValidatorADNL(entries []keyring.KeyInfo, localID [32]byte, now time
 	return nil
 }
 
-func configureValidator(cfg nodeconfig.Validator, maximalVerticalSeqno uint32) (validatorOptions, error) {
+func configureValidator(cfg nodeconfig.Validator, runtimeOptions validator.SharedRuntimeOptions) (validatorOptions, error) {
 	opts := validatorOptions{
 		Enabled: cfg.Enabled,
-		Runtime: validator.SharedRuntimeOptions{
-			Groups: groups.TrackerOptions{MaximalVerticalSeqno: maximalVerticalSeqno},
-		},
+		Runtime: runtimeOptions,
 	}
 	if !cfg.Enabled {
 		return opts, nil
@@ -94,6 +91,9 @@ func configureCollatorIDs(field string, encoded [][]byte) ([][32]byte, error) {
 			return nil, fmt.Errorf("%s[%d] requires a 32-byte ADNL ID", field, i)
 		}
 		ids[i] = [32]byte(raw)
+		if ids[i] == ([32]byte{}) {
+			return nil, fmt.Errorf("%s[%d] requires a non-zero ADNL ID", field, i)
+		}
 	}
 	return ids, nil
 }

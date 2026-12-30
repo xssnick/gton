@@ -93,9 +93,17 @@ Supported flags:
 | `--skip-cfg-check` | Continue startup after creating missing config file without manually reviewing it first. |
 | `--archive-checkpoint-period <duration>` | Maximum current-state checkpoint interval during archive catch-up. Defaults to `2m`. |
 | `--archive-prefetch-windows <n>` | Archive import window prefetch depth. Defaults to `2`. |
+| `--mempool-max-messages <n>` | External messages the validator or collator pool keeps per priority level. Further ones are refused. Defaults to `8192`. |
+| `--mempool-max-bytes <n>` | Serialized bytes of external messages the pool keeps per priority level. The parsed messages take more memory than that. Defaults to `268435456`. |
+| `--fullnode-ratelimit-window-size <seconds>` | Sliding window of the limits on queries served to overlay peers. Defaults to `1`, `0` turns the limits off. This flag and the four below cover public overlays; add `-protected` or `-custom` to the name for the other two sorts. Each sort has its own budget, shared by all its overlays and peers. |
+| `--fullnode-ratelimit-global <n>` | Heavy and medium queries together, per window. Defaults to `96`. |
+| `--fullnode-ratelimit-heavy <n>` | Archive slices, persistent state slices and zero states per window, in units of 2 MiB of requested data. Defaults to `64`. |
+| `--fullnode-ratelimit-medium <n>` | Block, proof and queue proof downloads per window. Defaults to `72`. |
+| `--fullnode-ratelimit-small <n>` | Queries answered with metadata only, per window. Defaults to `200`. |
 | `--public-rebroadcast` | Relay accepted candidates and finality from protected and custom overlays to the public shard overlay. Forward validated public external messages to their protected shard. Disabled by default. |
 | `--public-rebroadcast-fanout <n>` | Number of live public Plumtree peers selected for each part or IHAVE advertisement. Defaults to `50`. |
 | `--public-rebroadcast-certificate <overlay_hex>=<cert_base64>` | Supply a shard overlay broadcast certificate for the node's ADNL identity. Use the hex overlay short ID and the base64 boxed TL certificate. Repeat for other shards. A local signer authorized by the current shard policy can also issue the certificate. |
+| `--unsafe-catchain-rotate <mc_seqno>:<cc_seqno>:<id>` | Dangerous. Force new session ids for all validator groups, masterchain and shards, while the masterchain catchain seqno equals `cc_seqno`, starting from masterchain seqno `mc_seqno`. The catchain seqno of a shard is never compared. For recovering a halted network only: every validator must use the same values. The id must not be zero. Repeat for other masterchain catchain seqnos. |
 | `--collect-plumtree-stats <path>` | Append public and protected Plumtree topology records to a JSONL file. Rotates at 128 MiB and keeps the previous file as `.1`. Also accepts `--plumtree-stats-file`. |
 
 To export one entry for the global config's `liteservers` array:

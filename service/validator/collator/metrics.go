@@ -107,8 +107,13 @@ const (
 	// It needs its own series because a successful retry is otherwise invisible:
 	// the block that finally fits is indistinguishable from a block that fit at
 	// once, and the failed attempt's error is swallowed by the loop that
-	// replaced it. See retryUnderSizeLimit and Stats.CollationAttempts.
+	// replaced it. See retryCollation and Stats.CollationAttempts.
 	CollationAlarmSizeLimitRetry
+	// CollationAlarmFaultRetry is a collation that had to be rebuilt because an
+	// attempt failed for any other reason. The rebuild makes the same concessions
+	// an overflow makes, so a block that came out may carry no external messages
+	// at all; the fault itself is named only in the log line beside the counter.
+	CollationAlarmFaultRetry
 	collationAlarmCount
 )
 
@@ -120,6 +125,8 @@ func (a CollationAlarm) String() string {
 		return "mandatory_dequeue_overflow"
 	case CollationAlarmSizeLimitRetry:
 		return "size_limit_retry"
+	case CollationAlarmFaultRetry:
+		return "fault_retry"
 	default:
 		return "unknown"
 	}
@@ -249,8 +256,8 @@ const (
 	// under the session lock, in front of the predecessor's own commit.
 	PipelineHandoffDeclinedBaseUnseeded
 	// PipelineHandoffAbandonedRetry is a successor thrown away because its
-	// predecessor overflowed the consensus size limit and is being rebuilt: the
-	// root it was started on is one no block will ever carry.
+	// predecessor failed an attempt, by an overflow or by another fault, and is
+	// being rebuilt: the root it was started on is one no block will ever carry.
 	PipelineHandoffAbandonedRetry
 	PipelineHandoffAbandonedFailed
 	// PipelineHandoffAbandonedSuperseded covers every other way the producer
@@ -1003,7 +1010,7 @@ type prometheusObserver struct {
 	latestMessages     [metricChainCount][candidateMessageKindCount]prometheus.Gauge
 	outQueueMessages   [metricChainCount]prometheus.Observer
 	externalBatches    [metricChainCount]prometheus.Observer
-	externalStops      [metricChainCount][7]prometheus.Counter
+	externalStops      [metricChainCount][8]prometheus.Counter
 	queueCleanupStops  [metricChainCount][cleanupStopReasonCount]prometheus.Counter
 	queueCleaned       [metricChainCount]prometheus.Observer
 	loadClasses        [metricChainCount][6]prometheus.Counter
@@ -1135,7 +1142,7 @@ func (m *PrometheusMetrics) Observer(mode MetricsMode) CollationObserver {
 		o.gasUsed[chain] = m.gasUsed.WithLabelValues(modeLabel, chainLabel)
 		o.outQueueMessages[chain] = m.outQueueMessages.WithLabelValues(modeLabel, chainLabel)
 		o.externalBatches[chain] = m.externalBatches.WithLabelValues(modeLabel, chainLabel)
-		for reason, label := range [...]string{"unknown", "ready_drained", "soft_limit", "deadline", "attempt_limit", "queue_brake", "loaded"} {
+		for reason, label := range [...]string{"unknown", "ready_drained", "soft_limit", "deadline", "attempt_limit", "queue_brake", "loaded", "skipped"} {
 			o.externalStops[chain][reason] = m.externalStops.WithLabelValues(modeLabel, chainLabel, label)
 		}
 		for reason := CleanupStopReason(0); reason < cleanupStopReasonCount; reason++ {
@@ -1366,7 +1373,7 @@ func boundedCollationResult(result CollationResult) CollationResult {
 }
 
 func boundedExternalStop(reason ExternalStopReason) int {
-	if reason > ExternalStopLoaded {
+	if reason > ExternalStopSkipped {
 		return 0
 	}
 	return int(reason)

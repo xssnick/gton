@@ -158,25 +158,17 @@ func decodeBlockCandidateBroadcast(msg any) (*DownloadedBlock, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse tonNode.newBlockCandidateBroadcastCompressed block: %w", err)
 		}
-		downloaded, err := newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressed", data.ID, blockBOC, root)
-		if errors.Is(err, errBlockFileHashMismatch) {
-			// the graph fast path keeps sender-side duplicate cells while the
-			// reference node deduplicates on re-serialization; retry with the
-			// canonical serializer before rejecting, so a candidate a C++ node
-			// would accept is not dropped here
-			blockBOC, err = cell.ToBlockBOC(root, 0)
-			if err != nil {
-				return nil, fmt.Errorf("serialize tonNode.newBlockCandidateBroadcastCompressed block: %w", err)
-			}
-			downloaded, err = newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressed", data.ID, blockBOC, root)
-		}
-		return downloaded, err
+		return verifyRecreatedBlockFile(root, blockBOC, func(blockBOC []byte) (*DownloadedBlock, error) {
+			return newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressed", data.ID, blockBOC, root)
+		})
 	case tonnodeapi.NewBlockCandidateBroadcastCompressedV2:
 		root, blockBOC, err := decompressNetworkBlock(data.Compressed)
 		if err != nil {
 			return nil, fmt.Errorf("decompress tonNode.newBlockCandidateBroadcastCompressedV2: %w", err)
 		}
-		return newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressedV2", data.ID, blockBOC, root)
+		return verifyRecreatedBlockFile(root, blockBOC, func(blockBOC []byte) (*DownloadedBlock, error) {
+			return newVerifiedBlockCandidateBroadcast("tonNode.newBlockCandidateBroadcastCompressedV2", data.ID, blockBOC, root)
+		})
 	default:
 		return nil, fmt.Errorf("unexpected block candidate broadcast %T", msg)
 	}
@@ -411,14 +403,16 @@ func decodeBlockBroadcastCompressedV2WithProofRoot(data tonnodeapi.BlockBroadcas
 		return nil, nil, fmt.Errorf("decompress tonNode.blockBroadcastCompressedV2: %w", err)
 	}
 
-	block, err := verifyDownloadedBlock(
-		"tonNode.blockBroadcastCompressedV2",
-		data.ID,
-		data.Proof,
-		blockBOC,
-		broadcastProofIsLink(data.ID),
-		blockDecodeOptions{proofRoot: proofRoot, blockRoot: root, skipStateUpdateValidation: true},
-	)
+	block, err := verifyRecreatedBlockFile(root, blockBOC, func(blockBOC []byte) (*DownloadedBlock, error) {
+		return verifyDownloadedBlock(
+			"tonNode.blockBroadcastCompressedV2",
+			data.ID,
+			data.Proof,
+			blockBOC,
+			broadcastProofIsLink(data.ID),
+			blockDecodeOptions{proofRoot: proofRoot, blockRoot: root, skipStateUpdateValidation: true},
+		)
+	})
 	if err != nil {
 		return nil, nil, err
 	}

@@ -37,14 +37,14 @@ func testAfterMergeFullCollatedProof(t *testing.T, version uint32) {
 	leftNeighbor := fullCollatedTestNeighbor(t, req.Previous)
 	rightNeighbor := fullCollatedTestNeighbor(t, *req.Previous2)
 	req.Neighbors = append([]Neighbor{leftNeighbor, rightNeighbor}, masterchainNeighbor(req)...)
-	req.NeighborShardEndLT = func(_ uint32, workchain int32, shard uint64) uint64 {
+	req.NeighborShardEndLT = func(_ uint32, workchain int32, shard uint64) (uint64, error) {
 		switch {
 		case workchain == leftNeighbor.Shard.Workchain && shard == leftNeighbor.Shard.Shard:
-			return leftNeighbor.EndLT
+			return leftNeighbor.EndLT, nil
 		case workchain == rightNeighbor.Shard.Workchain && shard == rightNeighbor.Shard.Shard:
-			return rightNeighbor.EndLT
+			return rightNeighbor.EndLT, nil
 		default:
-			return req.Masterchain.EndLT
+			return req.Masterchain.EndLT, nil
 		}
 	}
 

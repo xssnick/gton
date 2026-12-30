@@ -468,6 +468,7 @@ func newValidatorStackFactory(composition validatorStackComposition) hooks.Exten
 				composition.localValidator.keys,
 				composition.localADNLID,
 				blockStats,
+				composition.localValidator.runtime.Groups,
 			))
 			factories = append(factories, newLocalValidatorFactory(
 				*composition.localValidator,
@@ -538,17 +539,6 @@ func newLocalValidatorFactory(
 			return nil, fmt.Errorf("validator composition: create shard top inbox: %w", err)
 		}
 		semantics := core.NewSemanticVerifier(node.TVM)
-		{
-			recomputeLog := node.Logger.With().Str("component", "validator").Logger()
-			semantics.SetStorageStatRecomputeObserver(func(chain core.MetricChain, account [32]byte) {
-				if validationObserver != nil {
-					validationObserver.AddStorageStatRecompute(chain)
-				}
-				recomputeLog.Warn().
-					Hex("account", account[:]).
-					Msg("candidate storage-stat proof fell short of the replay walk; stat recomputed from state")
-			})
-		}
 		acquisition, err := core.NewLocalAcquisition(core.LocalAcquisitionOptions{
 			Builder:                core.NewBuilder(node.TVM, core.SupportedSoftware()),
 			Logger:                 node.Logger.With().Str("component", "validator").Logger(),
@@ -723,14 +713,6 @@ func newStandaloneCollatorFactory(
 			return nil, fmt.Errorf("collator composition: create shard top inbox: %w", err)
 		}
 		semantics := core.NewSemanticVerifier(node.TVM)
-		{
-			recomputeLog := node.Logger.With().Str("component", "collator").Logger()
-			semantics.SetStorageStatRecomputeObserver(func(_ core.MetricChain, account [32]byte) {
-				recomputeLog.Warn().
-					Hex("account", account[:]).
-					Msg("candidate storage-stat proof fell short of the replay walk; stat recomputed from state")
-			})
-		}
 		acquisition, err := core.NewLocalAcquisition(core.LocalAcquisitionOptions{
 			Builder:                core.NewBuilder(node.TVM, core.SupportedSoftware()),
 			Logger:                 node.Logger.With().Str("component", "collator").Logger(),

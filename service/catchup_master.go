@@ -875,6 +875,7 @@ func (s *SyncCoordinator) prepareNextBlockProbeResult(ctx context.Context, prev 
 	verified, err := s.verifyDownloadedBlock(*downloaded)
 	prepareElapsed := time.Since(prepareStarted)
 	if err != nil {
+		err = s.rejectDownloadedBlock(downloaded.ID, syncBlockOriginForKind(downloaded.Kind), downloaded.SourcePeerID, err)
 		return nextBlockProbeResult{
 			source:         syncBlockSourceForKind(SyncBlockSourcePeerProbe, downloaded.Kind),
 			prepareElapsed: prepareElapsed,

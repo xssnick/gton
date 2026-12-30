@@ -29,9 +29,6 @@ func TestSemanticVerifierReplaysOrdinaryTransaction(t *testing.T) {
 	if _, ok := replay.consumedIn[message.HashKey()]; !ok {
 		t.Fatal("transaction inbound descriptor was not consumed")
 	}
-	if replay.replayedAccounts.RootCell().HashKey() != replay.candidate.state.Accounts.ShardAccounts.RootCell().HashKey() {
-		t.Fatal("replayed account dictionary differs from candidate state")
-	}
 }
 
 func TestSemanticVerifierUsesExactInboundMessageCell(t *testing.T) {

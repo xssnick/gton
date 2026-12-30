@@ -14,6 +14,7 @@ import (
 	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/gton/service/validator/blockstats"
+	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/keyring"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/liteclient"
@@ -52,6 +53,12 @@ type BlockStatsReader interface {
 	BlockStats() blockstats.Snapshot
 }
 
+// GroupReader provides the validator groups of the last applied masterchain
+// block. It returns groups.ErrNoSnapshot until the first one is applied.
+type GroupReader interface {
+	Snapshot() (*groups.Snapshot, error)
+}
+
 type TrustedClient struct {
 	ID          [32]byte
 	Permissions uint32
@@ -66,6 +73,7 @@ type Options struct {
 	LocalADNLID    [32]byte
 	State          StateReader
 	BlockStats     BlockStatsReader
+	Groups         GroupReader
 	Logger         zerolog.Logger
 }
 
@@ -78,6 +86,7 @@ type Server struct {
 	localADNLID   [32]byte
 	state         StateReader
 	blockStats    BlockStatsReader
+	groups        GroupReader
 	logger        zerolog.Logger
 
 	lifecycleMu sync.Mutex
@@ -151,6 +160,7 @@ func New(options Options) (*Server, error) {
 		localADNLID:   options.LocalADNLID,
 		state:         options.State,
 		blockStats:    options.BlockStats,
+		groups:        options.Groups,
 		logger:        options.Logger,
 		connections:   make(map[*liteclient.ServerClient]struct{}),
 	}

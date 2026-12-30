@@ -1368,7 +1368,23 @@ func TestSessionStartBetStampsItsHeaderWithoutAWindow(t *testing.T) {
 	}
 }
 
-func TestAdoptedSpeculationConflictRetriesCurrentWindow(t *testing.T) {
+// A bet ran on a guess, so however it failed the slot is still built once from
+// the inputs of the window that really opened, and is not given up as empty.
+func TestAdoptedSpeculationFailureRebuildsFromCurrentWindow(t *testing.T) {
+	for _, betErr := range []error{
+		ErrSessionConflict,
+		ErrInvalidInput,
+		ErrUnsupported,
+		ErrSizeLimit,
+		ErrCollatedRootNotFound,
+	} {
+		t.Run(betErr.Error(), func(t *testing.T) {
+			testAdoptedSpeculationFailure(t, betErr)
+		})
+	}
+}
+
+func testAdoptedSpeculationFailure(t *testing.T, betErr error) {
 	probe := newSpeculationProbe()
 	release := make(chan struct{})
 	pipeline := &runtimeTestPipeline{}
@@ -1377,7 +1393,7 @@ func TestAdoptedSpeculationConflictRetriesCurrentWindow(t *testing.T) {
 		if request.speculative != nil {
 			select {
 			case <-release:
-				return nil, ErrSessionConflict
+				return nil, betErr
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -1416,7 +1432,8 @@ func TestAdoptedSpeculationConflictRetriesCurrentWindow(t *testing.T) {
 	}
 	close(release)
 	artifact := runtimeAwaitArtifact(t, emitted)
-	if artifact.Candidate.ID.Slot != fixture.windowSize || artifact.Candidate.Parent != simplex.Parent(baseID) {
+	if artifact.Candidate.ID.Slot != fixture.windowSize || artifact.Candidate.Parent != simplex.Parent(baseID) ||
+		artifact.Candidate.Empty {
 		t.Fatalf("unexpected recovered candidate: %+v", artifact.Candidate)
 	}
 	slots, speculative := probe.snapshot()

@@ -36,6 +36,12 @@ const (
 	tvmListType              = "tvm.list"
 )
 
+// runMethodMaxResultBOCBytes caps the encoded BOCs of one result at the largest
+// packet a lite server connection can carry.
+const runMethodMaxResultBOCBytes = 1 << 24
+
+var errStackEntriesTooLarge = errors.New("result cells are too large")
+
 type runGetMethodResult struct {
 	Type              string                `json:"@type"`
 	GasUsed           int64                 `json:"gas_used"`
@@ -150,18 +156,26 @@ func (s *Server) handleRunGetMethodWithStack(ctx context.Context, params request
 		gasUsed = result.Result.GasUsed
 	}
 	if std {
+		entries, err := typedStackEntries(result.Stack)
+		if err != nil {
+			return nil, internalError("cannot serialize resulting stack: " + err.Error())
+		}
 		return runGetMethodStdResult{
 			Type:     runGetMethodResultType,
 			GasUsed:  gasUsed,
-			Stack:    typedStackEntries(result.Stack),
+			Stack:    entries,
 			ExitCode: exitCode,
 		}, nil
 	}
 
+	entries, err := legacyStackEntries(result.Stack)
+	if err != nil {
+		return nil, internalError("cannot serialize resulting stack: " + err.Error())
+	}
 	return runGetMethodResult{
 		Type:              runGetMethodResultType,
 		GasUsed:           gasUsed,
-		Stack:             legacyStackEntries(result.Stack),
+		Stack:             entries,
 		ExitCode:          exitCode,
 		BlockID:           blockIDExtFromTON(info.base),
 		LastTransactionID: transactionIDFromShardAccount(info.shard),
@@ -299,7 +313,7 @@ func runMethodID(params requestParams) (uint64, *apiError) {
 		if err != nil {
 			return 0, validationError(`failed to parse request: field "method" must be int32 or string`)
 		}
-		return uint64(uint32(id)), nil
+		return uint64(id), nil
 	default:
 		return 0, validationError(`failed to parse request: field "method" must be int32 or string`)
 	}
@@ -535,38 +549,78 @@ func parseBigIntString(raw string) (*big.Int, error) {
 	return value, nil
 }
 
-func legacyStackEntries(values []any) []legacyStackEntry {
+// stackEntryEncoder renders values from liveview.RunMethodStackValues, which
+// bounds the number of entries, as JSON. Their size is bounded here: every cell
+// and slice entry carries its own BOC, so a large cell referenced from many
+// entries is repeated in full.
+type stackEntryEncoder struct {
+	bocBytesLeft int
+}
+
+func (e *stackEntryEncoder) boc(root *cell.Cell) (string, error) {
+	encoded := bocBase64(root)
+	if len(encoded) > e.bocBytesLeft {
+		return "", errStackEntriesTooLarge
+	}
+	e.bocBytesLeft -= len(encoded)
+
+	return encoded, nil
+}
+
+func legacyStackEntries(values []any) ([]legacyStackEntry, error) {
+	encoder := stackEntryEncoder{bocBytesLeft: runMethodMaxResultBOCBytes}
 	entries := make([]legacyStackEntry, 0, len(values))
 	for _, value := range values {
-		entries = append(entries, legacyStackEntryFromValue(value))
+		entry, err := encoder.legacyEntry(value)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
 	}
-	return entries
+	return entries, nil
 }
 
-func legacyStackEntryFromValue(value any) legacyStackEntry {
+func (e *stackEntryEncoder) legacyEntry(value any) (legacyStackEntry, error) {
 	switch v := value.(type) {
 	case *big.Int:
-		return legacyStackEntry{"num", hexNumber(v)}
+		return legacyStackEntry{"num", hexNumber(v)}, nil
 	case *cell.Cell:
-		return legacyStackEntry{"cell", legacyStackEntryCell{Bytes: bocBase64(v)}}
+		encoded, err := e.boc(v)
+		if err != nil {
+			return nil, err
+		}
+		return legacyStackEntry{"cell", legacyStackEntryCell{Bytes: encoded}}, nil
 	case *cell.Slice:
-		return legacyStackEntry{"slice", legacyStackEntryCell{Bytes: bocBase64(v.MustToCell())}}
+		encoded, err := e.boc(v.MustToCell())
+		if err != nil {
+			return nil, err
+		}
+		return legacyStackEntry{"slice", legacyStackEntryCell{Bytes: encoded}}, nil
 	case tuple.Tuple:
-		return legacyStackEntry{"tuple", tvmTupleFromTuple(v)}
+		tupleValue, err := e.tuple(v)
+		if err != nil {
+			return nil, err
+		}
+		return legacyStackEntry{"tuple", tupleValue}, nil
 	default:
-		return legacyStackEntry{"unsupported", tvmStackEntry{Type: tvmStackEntryUnsupported}}
+		return legacyStackEntry{"unsupported", tvmStackEntry{Type: tvmStackEntryUnsupported}}, nil
 	}
 }
 
-func typedStackEntries(values []any) []tvmStackEntry {
+func typedStackEntries(values []any) ([]tvmStackEntry, error) {
+	encoder := stackEntryEncoder{bocBytesLeft: runMethodMaxResultBOCBytes}
 	entries := make([]tvmStackEntry, 0, len(values))
 	for _, value := range values {
-		entries = append(entries, typedStackEntryFromValue(value))
+		entry, err := encoder.typedEntry(value)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
 	}
-	return entries
+	return entries, nil
 }
 
-func typedStackEntryFromValue(value any) tvmStackEntry {
+func (e *stackEntryEncoder) typedEntry(value any) (tvmStackEntry, error) {
 	switch v := value.(type) {
 	case *big.Int:
 		return tvmStackEntry{
@@ -575,42 +629,56 @@ func typedStackEntryFromValue(value any) tvmStackEntry {
 				Type:   tvmNumberDecimalType,
 				Number: v.String(),
 			},
-		}
+		}, nil
 	case *cell.Cell:
+		encoded, err := e.boc(v)
+		if err != nil {
+			return tvmStackEntry{}, err
+		}
 		return tvmStackEntry{
 			Type: tvmStackEntryCell,
 			Cell: &tvmCell{
 				Type:  tvmCellType,
-				Bytes: bocBase64(v),
+				Bytes: encoded,
 			},
-		}
+		}, nil
 	case *cell.Slice:
+		encoded, err := e.boc(v.MustToCell())
+		if err != nil {
+			return tvmStackEntry{}, err
+		}
 		return tvmStackEntry{
 			Type: tvmStackEntrySlice,
 			Slice: &tvmSlice{
 				Type:  tvmSliceType,
-				Bytes: bocBase64(v.MustToCell()),
+				Bytes: encoded,
 			},
-		}
+		}, nil
 	case tuple.Tuple:
-		tupleValue := tvmTupleFromTuple(v)
-		return tvmStackEntry{Type: tvmStackEntryTuple, Tuple: &tupleValue}
+		tupleValue, err := e.tuple(v)
+		if err != nil {
+			return tvmStackEntry{}, err
+		}
+		return tvmStackEntry{Type: tvmStackEntryTuple, Tuple: &tupleValue}, nil
 	default:
-		return tvmStackEntry{Type: tvmStackEntryUnsupported}
+		return tvmStackEntry{Type: tvmStackEntryUnsupported}, nil
 	}
 }
 
-func tvmTupleFromTuple(value tuple.Tuple) tvmTuple {
+func (e *stackEntryEncoder) tuple(value tuple.Tuple) (tvmTuple, error) {
 	entries := make([]tvmStackEntry, 0, value.Len())
 	for i := 0; i < value.Len(); i++ {
 		item, err := value.Index(i)
 		if err != nil {
-			entries = append(entries, tvmStackEntry{Type: tvmStackEntryUnsupported})
-			continue
+			return tvmTuple{}, err
 		}
-		entries = append(entries, typedStackEntryFromValue(item))
+		entry, err := e.typedEntry(item)
+		if err != nil {
+			return tvmTuple{}, err
+		}
+		entries = append(entries, entry)
 	}
-	return tvmTuple{Type: tvmTupleType, Elements: entries}
+	return tvmTuple{Type: tvmTupleType, Elements: entries}, nil
 }
 
 func hexNumber(value *big.Int) string {

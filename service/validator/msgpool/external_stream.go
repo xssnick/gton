@@ -27,7 +27,10 @@ type ExternalStream struct {
 	snapshotAt  int
 	dirty       bool
 	closed      bool
-	wake        chan struct{}
+	// highPriorityOnly keeps messages below ExternalPriorityHigh out of the
+	// buffer.
+	highPriorityOnly bool
+	wake             chan struct{}
 }
 
 type externalSnapshotCandidate struct {
@@ -172,6 +175,38 @@ func (s *ExternalStream) TakeReady(limit int) []ExternalSnapshot {
 	return s.takeReadyLocked(limit)
 }
 
+// SetHighPriorityOnly limits the stream to messages of at least
+// ExternalPriorityHigh, or lifts that limit. Messages held back stay pooled, and
+// a following stream offers them again once the limit is lifted.
+func (s *ExternalStream) SetHighPriorityOnly(only bool) {
+	s.pool.mu.Lock()
+	defer s.pool.mu.Unlock()
+	if s.highPriorityOnly == only {
+		return
+	}
+	s.highPriorityOnly = only
+	// Either way the pool can hold messages this stream has to look at again:
+	// the ones held back, or urgent ones that found the buffer full.
+	s.dirty = true
+	if !only {
+		return
+	}
+
+	kept := 0
+	for i := 0; i < s.size; i++ {
+		at := (s.head + i) % s.capacity
+		snapshot := s.buffer[at]
+		s.buffer[at] = ExternalSnapshot{}
+		if snapshot.message.poolEntry.priority < ExternalPriorityHigh {
+			delete(s.seen, snapshot.Hash)
+			continue
+		}
+		s.buffer[(s.head+kept)%s.capacity] = snapshot
+		kept++
+	}
+	s.size = kept
+}
+
 func (s *ExternalStream) takeReadyLocked(limit int) []ExternalSnapshot {
 	batch := make([]ExternalSnapshot, 0, min(limit, s.size))
 	now := s.pool.clock.Now()
@@ -193,6 +228,9 @@ func (s *ExternalStream) takeReadyLocked(limit int) []ExternalSnapshot {
 			!entry.retryAt.IsZero() || snapshot.expiresAt <= now.UnixNano() {
 			continue
 		}
+		// Read here because a repeat from another sender can raise the priority
+		// of a message that is already buffered.
+		snapshot.priority = entry.priority
 		batch = append(batch, snapshot)
 	}
 	// Topping the buffer back up after a batch is prefetch, not correctness: the
@@ -247,6 +285,9 @@ func (s *ExternalStream) offerLocked(snapshot ExternalSnapshot) {
 		return
 	}
 	if _, exists := s.seen[snapshot.Hash]; exists {
+		return
+	}
+	if s.highPriorityOnly && snapshot.message.poolEntry.priority < ExternalPriorityHigh {
 		return
 	}
 	if s.size == s.capacity {
@@ -313,12 +354,16 @@ func (p *Pool) refillExternalStreamLocked(stream *ExternalStream) {
 	// slabs. The buffer therefore only has to fit the largest level, and it is
 	// cleared after each level, so it never keeps a removed message alive.
 	//
-	// Every entry is reactivated. Once the stream has no room left and is already
-	// marked dirty, reactivation is the only work the rest of the scan does.
+	// Every scanned entry is reactivated. Once the stream has no room left and is
+	// already marked dirty, reactivation is the only work the rest of the scan
+	// does.
 	candidates := p.refillCandidates
 	now := p.clock.Now()
 	p.expireLocked(now)
 	for _, priority := range p.prioDesc {
+		if stream.highPriorityOnly && priority < ExternalPriorityHigh {
+			break
+		}
 		candidates = candidates[:0]
 		for _, e := range p.slabs[priority].entries {
 			p.reactivateDueLocked(e, now)

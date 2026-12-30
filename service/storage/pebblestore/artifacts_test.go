@@ -1015,9 +1015,9 @@ func TestAppendArchiveEntriesAllocatesDynamicPackageIDsWithinCheckpoint(t *testi
 
 	refs, registrations, err := store.appendArchiveEntries([]archiveAppendRequest{
 		{kind: packfile.KindBlock, block: master, meta: masterMeta, data: []byte{0x01}},
-		{kind: packfile.KindBlock, block: shardA, meta: shardMeta(shardA), data: []byte{0x02}},
-		{kind: packfile.KindProof, block: shardA, meta: shardMeta(shardA), data: []byte{0x03}},
-		{kind: packfile.KindBlock, block: shardB, meta: shardMeta(shardB), data: []byte{0x04}},
+		{kind: packfile.KindBlock, block: shardA, meta: shardMeta(shardA), splitDepth: 1, data: []byte{0x02}},
+		{kind: packfile.KindProof, block: shardA, meta: shardMeta(shardA), splitDepth: 1, data: []byte{0x03}},
+		{kind: packfile.KindBlock, block: shardB, meta: shardMeta(shardB), splitDepth: 1, data: []byte{0x04}},
 	})
 	if err != nil {
 		t.Fatalf("append archive entries: %v", err)
@@ -1086,6 +1086,8 @@ func TestAppendArchiveEntriesReusesLoadedPackageIDs(t *testing.T) {
 			Block: []byte{0x03},
 			Proof: []byte{0x04},
 			Meta:  shardMeta(shardA),
+
+			ArchiveShardSplitDepth: 1,
 		}},
 	}); err != nil {
 		t.Fatalf("save shard archive: %v", err)
@@ -1102,9 +1104,9 @@ func TestAppendArchiveEntriesReusesLoadedPackageIDs(t *testing.T) {
 
 	refs, registrations, err := store.appendArchiveEntries([]archiveAppendRequest{
 		{kind: packfile.KindBlock, block: master, meta: masterMeta, data: []byte{0x05}},
-		{kind: packfile.KindBlock, block: shardA, meta: shardMeta(shardA), data: []byte{0x06}},
-		{kind: packfile.KindProof, block: shardA, meta: shardMeta(shardA), data: []byte{0x07}},
-		{kind: packfile.KindBlock, block: shardB, meta: shardMeta(shardB), data: []byte{0x08}},
+		{kind: packfile.KindBlock, block: shardA, meta: shardMeta(shardA), splitDepth: 1, data: []byte{0x06}},
+		{kind: packfile.KindProof, block: shardA, meta: shardMeta(shardA), splitDepth: 1, data: []byte{0x07}},
+		{kind: packfile.KindBlock, block: shardB, meta: shardMeta(shardB), splitDepth: 1, data: []byte{0x08}},
 	})
 	if err != nil {
 		t.Fatalf("append archive entries: %v", err)
@@ -1490,6 +1492,7 @@ func TestCheckpointArchiveAppendUsesStateMasterchainRefForShardArtifact(t *testi
 				StartLT:  uint64(shard.SeqNo),
 				EndLT:    uint64(shard.SeqNo + 1),
 			},
+			ArchiveShardSplitDepth: 1,
 		},
 	}}
 
@@ -1672,6 +1675,8 @@ func TestArchivePackIDSeparatesBasechainFullAndSplitShard(t *testing.T) {
 			Block: []byte{3},
 			Proof: []byte{4},
 			Meta:  &storage.BlockMeta{ID: split, MasterchainRefSeqno: master.SeqNo, GenUTime: 1560, StartLT: 158, EndLT: 159},
+
+			ArchiveShardSplitDepth: 1,
 		}},
 	}); err != nil {
 		t.Fatalf("save split basechain archive: %v", err)
@@ -1687,6 +1692,95 @@ func TestArchivePackIDSeparatesBasechainFullAndSplitShard(t *testing.T) {
 	}
 	if fullID == splitID {
 		t.Fatalf("archive ids collided: full=%d split=%d", fullID, splitID)
+	}
+}
+
+// Without a configured split all basechain shards share the package peers ask
+// for by the root shard. Older releases wrote one package per actual shard, and
+// those must stay readable next to the shared one.
+func TestArchiveWithoutSplitGroupsShardsAndKeepsPerShardPackages(t *testing.T) {
+	store, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	left := testShardID(0x4000000000000000)
+	right := testShardID(0xc000000000000000)
+	save := func(master ton.BlockIDExt, shard int64, seqno uint32, fill byte, splitDepth uint32) ton.BlockIDExt {
+		t.Helper()
+
+		block := testServedBlockID(0, shard, seqno, fill)
+		if err := saveTestArchiveArtifacts(store, testArchiveImport{
+			FullBlocks: []*storage.ServedBlockFull{{
+				ID:    block,
+				Block: []byte{fill},
+				Proof: []byte{fill + 1},
+				Meta: &storage.BlockMeta{
+					ID:                  block,
+					MasterchainRefSeqno: master.SeqNo,
+					GenUTime:            master.SeqNo,
+					StartLT:             uint64(seqno) * 10,
+					EndLT:               uint64(seqno)*10 + 1,
+				},
+				ArchiveShardSplitDepth: splitDepth,
+			}},
+		}); err != nil {
+			t.Fatalf("save shard %016x archive: %v", uint64(shard), err)
+		}
+		return block
+	}
+	archiveID := func(seqno uint32, shard int64) int64 {
+		t.Helper()
+
+		id, err := store.ArchiveInfo(ctx, int32(seqno), 0, shard)
+		if err != nil {
+			t.Fatalf("archive info seqno=%d shard=%016x: %v", seqno, uint64(shard), err)
+		}
+		return id
+	}
+
+	oldMaster := testServedBlockID(-1, topShard, 20150, 0x10)
+	newMaster := testServedBlockID(-1, topShard, 20250, 0x20)
+	for _, master := range []ton.BlockIDExt{oldMaster, newMaster} {
+		if err = saveTestArchiveArtifacts(store, testArchiveImport{
+			FullBlocks: []*storage.ServedBlockFull{{
+				ID:    master,
+				Block: []byte{0x01},
+				Proof: []byte{0x02},
+				Meta:  &storage.BlockMeta{ID: master, GenUTime: master.SeqNo, StartLT: 1, EndLT: 2},
+			}},
+		}); err != nil {
+			t.Fatalf("save master archive: %v", err)
+		}
+	}
+
+	// A split depth equal to the shard depth keys packages by the actual shard,
+	// which is the layout older releases produced without a split.
+	oldLeft := save(oldMaster, left, 1000, 0x30, 1)
+	save(oldMaster, right, 1000, 0x40, 1)
+	oldLeftID, oldRightID := archiveID(oldMaster.SeqNo, left), archiveID(oldMaster.SeqNo, right)
+	if oldLeftID == oldRightID {
+		t.Fatalf("per-shard packages share id %d", oldLeftID)
+	}
+
+	save(newMaster, left, 1100, 0x50, 0)
+	save(newMaster, right, 1100, 0x60, 0)
+	rootID := archiveID(newMaster.SeqNo, topShard)
+	if leftID, rightID := archiveID(newMaster.SeqNo, left), archiveID(newMaster.SeqNo, right); leftID != rootID || rightID != rootID {
+		t.Fatalf("archive ids left=%d right=%d root=%d, want one shared package", leftID, rightID, rootID)
+	}
+
+	if gotLeft, gotRight := archiveID(oldMaster.SeqNo, left), archiveID(oldMaster.SeqNo, right); gotLeft != oldLeftID || gotRight != oldRightID {
+		t.Fatalf("per-shard archive ids = %d/%d, want %d/%d", gotLeft, gotRight, oldLeftID, oldRightID)
+	}
+	data, err := store.BlockData(ctx, oldLeft)
+	if err != nil {
+		t.Fatalf("read block of a per-shard package: %v", err)
+	}
+	if !bytes.Equal(data, []byte{0x30}) {
+		t.Fatalf("block data = %x, want 30", data)
 	}
 }
 
@@ -1731,6 +1825,7 @@ func TestArchivePackIDSeparatesDeepShardPrefixes(t *testing.T) {
 					StartLT:             uint64(100 + idx),
 					EndLT:               uint64(101 + idx),
 				},
+				ArchiveShardSplitDepth: 13,
 			}},
 		}); err != nil {
 			t.Fatalf("save shard %016x archive: %v", uint64(shard), err)

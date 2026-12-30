@@ -81,9 +81,10 @@ type NoncriticalParam struct {
 }
 
 // SimplexConfig contains the #22 simplex configuration. The #21 constructor is
-// a different schema and is deliberately not interpreted as #22. Version is
-// kept because it is carried in durable session records and on the wire, where
-// it still has to be checked against externally supplied values.
+// a different schema whose fields are ignored: it selects the protocol defaults,
+// as in the reference. Version is kept because it is carried in durable session
+// records and on the wire, where it still has to be checked against externally
+// supplied values.
 type SimplexConfig struct {
 	Version               uint8
 	Flags                 uint8
@@ -111,6 +112,11 @@ func (c NewConsensusConfig) ForWorkchain(workchain int32) SimplexConfig {
 	if config != nil {
 		return *config
 	}
+	return defaultSimplexConfig()
+}
+
+// defaultSimplexConfig returns the C++ NewConsensusConfig defaults.
+func defaultSimplexConfig() SimplexConfig {
 	return SimplexConfig{Version: 2, ProtocolVersion: 2, UseQUIC: true, SlotsPerLeaderWindow: 4}
 }
 
@@ -320,14 +326,17 @@ func parseConsensusLimits(configCell *cell.Cell) (uint32, uint32, error) {
 		return 0, 0, fmt.Errorf("load constructor: %w", err)
 	}
 
-	// Only consensus_config_v4#d9 is accepted. This node does not run the
-	// catchain-era consensus, and parameter 29 survives here solely as the
-	// carrier of the two size limits below; the pre-v4 constructors
-	// (#d6/#d7/#d8) belong to chains this node cannot validate anyway, so
-	// accepting them would only defer the failure to a less obvious place.
+	// Parameter 29 survives here solely as the carrier of the two size limits
+	// below. Like read_block_limits in the reference, take them from any of the
+	// four constructors: consensus itself is configured by parameter 30, and
+	// chains made by the reference genesis scripts still carry #d7.
 	var roundCandidates uint64
 	var flagBits, boolBits uint
 	switch constructor {
+	case 0xd6:
+		roundCandidates, err = s.LoadUInt(32)
+	case 0xd7, 0xd8:
+		flagBits, boolBits = 7, 1
 	case 0xd9:
 		flagBits, boolBits = 6, 2
 	default:
@@ -375,13 +384,15 @@ func parseConsensusLimits(configCell *cell.Cell) (uint32, uint32, error) {
 		return 0, 0, err
 	}
 
-	// consensus_config_v4#d9 tail; the constructor switch above admits nothing
-	// else, so there is no other shape to branch on.
-	if _, err = s.LoadUInt(16); err != nil {
-		return 0, 0, fmt.Errorf("load proto_version: %w", err)
+	if constructor >= 0xd8 {
+		if _, err = s.LoadUInt(16); err != nil {
+			return 0, 0, fmt.Errorf("load proto_version: %w", err)
+		}
 	}
-	if _, err = loadUint32(&s, "catchain_max_blocks_coeff"); err != nil {
-		return 0, 0, err
+	if constructor == 0xd9 {
+		if _, err = loadUint32(&s, "catchain_max_blocks_coeff"); err != nil {
+			return 0, 0, err
+		}
 	}
 	if err = requireEmpty(&s); err != nil {
 		return 0, 0, err
@@ -459,6 +470,11 @@ func parseSimplexConfig(configCell *cell.Cell) (SimplexConfig, error) {
 
 	var result SimplexConfig
 	switch constructor {
+	case 0x21:
+		// Config::get_new_consensus_config in the reference reads only the v2
+		// record and keeps its defaults for a v1 one. The v1 shape is checked
+		// when the parameter is installed.
+		return defaultSimplexConfig(), nil
 	case 0x22:
 		result.Version = 2
 		flags, err := s.LoadUInt(5)

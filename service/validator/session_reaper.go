@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/xssnick/tonutils-go/tlb"
 
 	corestorage "github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/gton/service/validator/groups"
@@ -26,28 +27,9 @@ const (
 	// not turn into a permanent leak merely because three maintenance passes met
 	// it. Giving up a classified poison namespace leaks those bytes — reported at
 	// Error with the namespace named, so an operator can remove them — rather
-	// than holding the lineage watermark down and rescanning it forever.
+	// than holding the watermark down and rescanning it forever.
 	sessionReapMaxDeleteAttempts = 3
 )
-
-// reapLineage names one durable consensus lineage: one local signing identity
-// participating in one shard. The catchain seqno is what advances within a
-// lineage, so it is the one field a supersede is proven by and therefore the
-// one field this key excludes. The validator index is excluded too: the same
-// identity routinely lands at a different index in the next validator set.
-type reapLineage struct {
-	shard          groups.ShardID
-	localADNLID    [32]byte
-	validatorKeyID [32]byte
-}
-
-func lineageOf(id SessionStorageID) reapLineage {
-	return reapLineage{
-		shard:          id.Shard,
-		localADNLID:    id.LocalADNLID,
-		validatorKeyID: id.ValidatorKeyID,
-	}
-}
 
 // sessionReaper deletes durable validator namespaces the masterchain has
 // superseded.
@@ -83,15 +65,19 @@ func lineageOf(id SessionStorageID) reapLineage {
 //
 // # The rule
 //
-// A validator namespace is deleted only when the desired set proves it
-// superseded: another session for the same lineage carries a strictly greater
-// catchain seqno, and no live actor claims the namespace. That is C++'s own
-// stated correctness condition, applied where it actually holds. It means we
-// keep bytes the reference deletes in exactly the cases the reference calls a
-// bug, and it leaves one bounded residue: the newest namespace of a shard this
-// node stops validating outright is never proven superseded and survives. That
-// is one namespace per shard per identity, against today's one per rotation
-// without end.
+// A validator namespace is deleted only when the active groups prove it
+// superseded: the group that runs its shard now, or an ancestor or descendant
+// of that shard after a split or merge, has a strictly greater catchain seqno,
+// and no live actor claims the namespace. The seqno of a shard never goes back:
+// it grows with every rotation, a merged shard starts above both parents, and a
+// split leaves the children at the seqno of the parent, whose namespace then
+// waits for their first rotation. So the superseded group can never run again.
+//
+// The local identity is deliberately not part of the proof. Validator keys are
+// replaced with every election, and the namespaces of a replaced key, or of a
+// shard this node stopped validating, have no successor under that identity.
+// Future groups are not part of it either: a prepared group has a greater seqno
+// while the group before it still votes.
 type sessionReaper struct {
 	storage ValidatorStorage
 	log     *zerolog.Logger
@@ -105,10 +91,10 @@ type sessionReaper struct {
 	pending      *sessionReapRequest
 	wake         chan struct{}
 
-	// watermark is the highest desired catchain seqno a completed pass has
-	// already reaped for a lineage. It keeps the namespace scan to once per
+	// watermark is the highest active catchain seqno a completed pass has
+	// already reaped for a shard. It keeps the namespace scan to once per
 	// rotation instead of once per reconciliation.
-	watermark map[reapLineage]uint32
+	watermark map[groups.ShardID]uint32
 	// deleteFailures counts consecutive failed deletions per namespace, and
 	// abandoned is the set that exhausted them. Both are keyed by the namespace
 	// rather than by the descriptor, for the same reason the claim set is.
@@ -118,7 +104,8 @@ type sessionReaper struct {
 }
 
 type sessionReapRequest struct {
-	highest map[reapLineage]uint32
+	// highest is the catchain seqno of the group that runs each shard now.
+	highest map[groups.ShardID]uint32
 	claimed map[sessionNamespaceKey]struct{}
 	now     time.Time
 	err     error
@@ -142,7 +129,7 @@ func newSessionReaper(storage ValidatorStorage, log *zerolog.Logger) *sessionRea
 	return &sessionReaper{
 		storage:        storage,
 		log:            log,
-		watermark:      make(map[reapLineage]uint32),
+		watermark:      make(map[groups.ShardID]uint32),
 		deleteFailures: make(map[sessionNamespaceKey]int),
 		abandoned:      make(map[sessionNamespaceKey]struct{}),
 		wake:           make(chan struct{}, 1),
@@ -154,7 +141,7 @@ func newSessionReaper(storage ValidatorStorage, log *zerolog.Logger) *sessionRea
 // supervisor actor behind the reaper's five-second pass deadline.
 func (r *sessionReaper) schedule(
 	ctx context.Context,
-	desired map[sessionActorID]desiredSession,
+	highest map[groups.ShardID]uint32,
 	claimed map[sessionNamespaceKey]struct{},
 	now time.Time,
 ) {
@@ -164,7 +151,7 @@ func (r *sessionReaper) schedule(
 
 	r.startWorker(ctx)
 	r.publish(sessionReapRequest{
-		highest: highestDesiredSeqnos(desired),
+		highest: highest,
 		claimed: cloneSessionNamespaceSet(claimed),
 		now:     now,
 	}, false)
@@ -290,7 +277,7 @@ func cloneSessionNamespaceSet(source map[sessionNamespaceKey]struct{}) map[sessi
 
 func (r *sessionReaper) reapHighest(
 	ctx context.Context,
-	highest map[reapLineage]uint32,
+	highest map[groups.ShardID]uint32,
 	claimed map[sessionNamespaceKey]struct{},
 	now time.Time,
 ) {
@@ -312,12 +299,12 @@ func (r *sessionReaper) reapHighest(
 		return
 	}
 
-	// A lineage whose superseded namespace is still claimed has not been fully
-	// reaped, so its watermark must not advance: a session whose Close failed is
-	// retried on a later reconciliation, and the pass that finally frees the
-	// namespace has to be allowed to scan again rather than wait a whole
-	// catchain generation for the next rotation to unblock it.
-	blocked := make(map[reapLineage]struct{})
+	// While a superseded namespace is still claimed the pass is not finished, so
+	// the watermarks must not advance: a session whose Close failed is retried on
+	// a later reconciliation, and the pass that finally frees the namespace has
+	// to be allowed to scan again rather than wait a whole catchain generation
+	// for the next rotation to unblock it.
+	blocked := false
 	deferred := false
 	completed := true
 	for _, id := range stored {
@@ -326,25 +313,26 @@ func (r *sessionReaper) reapHighest(
 
 			break
 		}
-		if !supersededByGeneration(id, highest) {
+		supersededBy := supersedingSeqno(id, highest)
+		if supersededBy <= id.CatchainSeqno {
 			continue
 		}
 		// One namespace that cannot be keyed, claimed or deleted must not end
-		// the pass: every other superseded lineage on this node depends on it
+		// the pass: every other superseded namespace on this node depends on it
 		// continuing, and abandoning them restores exactly the unbounded growth
 		// this reaper removes.
 		key, err := sessionNamespaceKeyOf(id)
 		if err != nil {
 			// The store addresses its rows through the same derivation, so this
 			// descriptor names no rows anyone can read or delete. It is not
-			// evidence that the lineage is unfinished.
+			// evidence that the pass is unfinished.
 			r.warnNamespace(id, err, "key superseded validator namespace")
 			deferred = true
 
 			continue
 		}
 		if _, live := claimed[key]; live {
-			blocked[lineageOf(id)] = struct{}{}
+			blocked = true
 
 			continue
 		}
@@ -366,10 +354,10 @@ func (r *sessionReaper) reapHighest(
 			}
 			if isPermanentSessionDeleteError(err) {
 				if r.recordDeleteFailure(key, id, err) {
-					blocked[lineageOf(id)] = struct{}{}
+					blocked = true
 				}
 			} else {
-				blocked[lineageOf(id)] = struct{}{}
+				blocked = true
 				r.warnNamespace(id, err, "delete superseded validator namespace")
 			}
 			deferred = true
@@ -383,7 +371,7 @@ func (r *sessionReaper) reapHighest(
 				Int32("workchain", id.Shard.Workchain).
 				Uint64("shard", uint64(id.Shard.Shard)).
 				Uint32("catchain_seqno", id.CatchainSeqno).
-				Uint32("superseded_by", highest[lineageOf(id)]).
+				Uint32("superseded_by", supersededBy).
 				Msg("deleted superseded validator session storage")
 		}
 	}
@@ -398,11 +386,11 @@ func (r *sessionReaper) reapHighest(
 
 		return
 	}
-	for lineage, seqno := range highest {
-		if _, incomplete := blocked[lineage]; incomplete {
-			continue
-		}
-		r.watermark[lineage] = seqno
+	if blocked {
+		return
+	}
+	for shard, seqno := range highest {
+		r.watermark[shard] = seqno
 	}
 }
 
@@ -414,7 +402,7 @@ func isPermanentSessionDeleteError(err error) bool {
 
 // recordDeleteFailure counts one namespace's failure and reports whether it is
 // still worth retrying. A namespace that exhausts its attempts is retired
-// instead, so a permanently undeletable one stops holding its lineage's
+// instead, so a permanently undeletable one stops holding the
 // watermark down and the index scan returns to once per rotation.
 func (r *sessionReaper) recordDeleteFailure(
 	key sessionNamespaceKey,
@@ -468,19 +456,19 @@ func (r *sessionReaper) fail(now time.Time, err error, what string) {
 }
 
 // deferPass holds the next namespace scan off for one backoff. A pass that
-// could not finish its work has not consumed the generation — the watermark of
-// every lineage it left work in stays where it was — so this only decides how
+// could not finish its work has not consumed the generation — the watermarks stay
+// where they were — so this only decides how
 // soon it is tried again.
 func (r *sessionReaper) deferPass(now time.Time) {
 	r.retryAt = now.Add(sessionReapRetryDelay)
 }
 
-// hasNewGeneration reports whether any lineage has advanced past the last
-// completed pass. A lineage first seen in this reconciliation always qualifies,
+// hasNewGeneration reports whether any shard has advanced past the last
+// completed pass. A shard first seen in this reconciliation always qualifies,
 // which is what reaps namespaces a crash orphaned before the process restarted.
-func (r *sessionReaper) hasNewGeneration(highest map[reapLineage]uint32) bool {
-	for lineage, seqno := range highest {
-		if known, seen := r.watermark[lineage]; !seen || seqno > known {
+func (r *sessionReaper) hasNewGeneration(highest map[groups.ShardID]uint32) bool {
+	for shard, seqno := range highest {
+		if known, seen := r.watermark[shard]; !seen || seqno > known {
 			return true
 		}
 	}
@@ -488,35 +476,32 @@ func (r *sessionReaper) hasNewGeneration(highest map[reapLineage]uint32) bool {
 	return false
 }
 
-func highestDesiredSeqnos(desired map[sessionActorID]desiredSession) map[reapLineage]uint32 {
-	highest := make(map[reapLineage]uint32, len(desired))
-	for _, session := range desired {
-		id := session.config.StorageID
-		if !id.IsValidator {
-			continue
-		}
-		lineage := lineageOf(id)
-		if known, seen := highest[lineage]; !seen || id.CatchainSeqno > known {
-			highest[lineage] = id.CatchainSeqno
-		}
-	}
-
-	return highest
-}
-
-// supersededByGeneration is the supersede proof on its own: a validator
-// namespace the desired set has moved past. It is only half of the safety
-// condition — the claim check in reap is the other half — and it is separate so
-// a pass can tell "nothing to do here" from "something to do here that a live
-// actor is still holding".
+// supersedingSeqno is the supersede proof on its own: the greatest catchain
+// seqno among the active groups that cover the shard of id, or 0 when nothing
+// can supersede it. It is only half of the safety condition — the claim check in
+// the pass is the other half — and it is separate so a pass can tell "nothing to
+// do here" from "something to do here that a live actor is still holding".
 //
 // Observer namespaces are excluded because the consensus observer owns their
 // lifecycle and the supervisor cannot see which of them are still desired.
-func supersededByGeneration(id SessionStorageID, highest map[reapLineage]uint32) bool {
+func supersedingSeqno(id SessionStorageID, highest map[groups.ShardID]uint32) uint32 {
 	if !id.IsValidator {
-		return false
+		return 0
 	}
-	desiredSeqno, known := highest[lineageOf(id)]
 
-	return known && desiredSeqno > id.CatchainSeqno
+	shard := tlb.ShardID(uint64(id.Shard.Shard))
+	superseding := uint32(0)
+	for active, seqno := range highest {
+		if active.Workchain != id.Shard.Workchain {
+			continue
+		}
+
+		// Equal shards count as ancestors of each other.
+		activeShard := tlb.ShardID(uint64(active.Shard))
+		if activeShard.IsAncestor(shard) || shard.IsAncestor(activeShard) {
+			superseding = max(superseding, seqno)
+		}
+	}
+
+	return superseding
 }

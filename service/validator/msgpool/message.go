@@ -71,12 +71,16 @@ type ExternalSnapshot struct {
 	message    *ExternalMessage
 	generation uint64
 	expiresAt  int64
+	priority   int
 }
 
 // Reference returns the immutable identity to use in Complete feedback.
 func (m ExternalSnapshot) Reference() ExternalRef {
 	return ExternalRef{Hash: m.message.Hash, Generation: m.generation}
 }
+
+// Priority returns the pool priority the message had when it was handed out.
+func (m ExternalSnapshot) Priority() int { return m.priority }
 
 // Root returns the message root. Cell trees are treated as immutable
 // throughout the validator.

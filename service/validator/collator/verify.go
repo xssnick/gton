@@ -920,6 +920,9 @@ func verifyHeaderAndID(header *tlb.BlockHeader, candidate *Candidate) error {
 	if header.StartLt >= header.EndLt {
 		return fmt.Errorf("%w: block start lt is not below end lt", ErrInvalidInput)
 	}
+	if header.StartLt%logicalTimeAlignment != 0 {
+		return fmt.Errorf("%w: block start lt %d is not aligned to %d", ErrInvalidInput, header.StartLt, logicalTimeAlignment)
+	}
 	if header.AfterMerge && header.AfterSplit {
 		return fmt.Errorf("%w: block is both after split and after merge", ErrInvalidInput)
 	}
@@ -1460,14 +1463,14 @@ func verifyCollatedData(
 	return verifyCollatedRoots(roots, genUtime)
 }
 
-func isTopBlockDescrSet(root *cell.Cell) bool {
+func hasCollatedRootTag(root *cell.Cell, want uint64) bool {
 	var loader cell.Slice
 	err := root.BeginParseInto(&loader)
 	if err != nil {
 		return false
 	}
 	tag, err := loader.LoadUInt(32)
-	return err == nil && tag == masterTopBlockDescrSetTag
+	return err == nil && tag == want
 }
 
 func verifyTopBlockDescrSet(root *cell.Cell) error {

@@ -136,7 +136,7 @@ func buildShardEagerCleanup(b *Builder, ctx context.Context, req ShardRequest) (
 	if err := validateCollationRequest(&common); err != nil {
 		return nil, err
 	}
-	return retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	return retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		if attempt.skipDispatchTail() {
 			req.Dispatch.AttemptIndex = uint32(attempt.index)
 		}
@@ -232,7 +232,7 @@ func multiNeighborQueueRequest(t *testing.T, masterBound, shardBound, foreignBou
 	}
 	if !full {
 		req.Neighbors = masterchainNeighbor(req, covering)
-		req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return startLT }
+		req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return startLT, nil }
 		return req
 	}
 

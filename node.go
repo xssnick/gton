@@ -147,6 +147,7 @@ func DefaultNodeOptions() NodeOptions {
 		Logger:                  zerolog.Nop(),
 		ArchiveCheckpointPeriod: service.DefaultArchiveCatchUpCheckpointPeriod,
 		ArchivePrefetchWindows:  service.DefaultArchiveCatchUpPrefetchWindows,
+		P2P:                     p2p.Options{QueryLimits: p2p.DefaultQueryLimits()},
 	}
 }
 
@@ -171,6 +172,9 @@ func applyNodeOptionDefaults(opts NodeOptions) NodeOptions {
 	}
 	if opts.Storage.PersistentStateKeepRecent == 0 {
 		opts.Storage.PersistentStateKeepRecent = service.DefaultPersistentStateKeepRecent
+	}
+	if opts.P2P.QueryLimits == (p2p.QueryLimits{}) {
+		opts.P2P.QueryLimits = p2p.DefaultQueryLimits()
 	}
 	return opts
 }
@@ -555,6 +559,7 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 		BroadcastAdmission:       broadcastAdmission,
 		ExternalMessageAdmission: externalAdmission,
 		BlockReceivedObserver:    coordinator,
+		MasterState:              liveStore,
 	}); err != nil {
 		return fmt.Errorf("bind p2p runtime callbacks: %w", err)
 	}
@@ -763,6 +768,12 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 			logger.Error().Err(shutdownErr).Msg("node runtime cleanup is incomplete")
 		}
 	}()
+
+	// Before the node validates on, serves to clients or continues the stored chain.
+	if err = coordinator.CheckStoredHardforks(ctx); err != nil {
+		logger.Error().Err(err).Msg("stored chain does not match configured hardforks")
+		return fmt.Errorf("check configured hardforks: %w", err)
+	}
 
 	if extension != nil {
 		if err = extension.Start(ctx); err != nil {

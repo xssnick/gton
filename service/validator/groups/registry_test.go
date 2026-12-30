@@ -129,7 +129,7 @@ func TestResolveCollatorsByValidatorMatchesRegistrySelection(t *testing.T) {
 	}
 }
 
-func TestResolveCollatorsByValidatorFiltersValidatorSigningKeyIDs(t *testing.T) {
+func TestResolveCollatorsByValidatorFiltersZeroAndValidatorSigningKeyIDs(t *testing.T) {
 	t.Parallel()
 
 	contract := groupTestBytes(90)
@@ -142,7 +142,7 @@ func TestResolveCollatorsByValidatorFiltersValidatorSigningKeyIDs(t *testing.T) 
 	secondKeyID := registryTestKeyID(t, second.key)
 	validCollator := groupTestBytes(10)
 	storage := registryTestStorage(t, map[[32]byte]*cell.Cell{
-		first.key: registryTestValidator(registryTestEntry(t, secondKeyID, validCollator)),
+		first.key: registryTestValidator(registryTestEntry(t, [32]byte{}, secondKeyID, validCollator)),
 	})
 	configRoot := buildTestConfig(t, map[uint32]*cell.Cell{
 		configParamFundamentalContracts: registryTestFundamentalContracts(t, contract),
@@ -150,7 +150,7 @@ func TestResolveCollatorsByValidatorFiltersValidatorSigningKeyIDs(t *testing.T) 
 			first,
 			second,
 		}, true, 2),
-		configParamValidatorRegistry: registryTestConfig(contract, 2),
+		configParamValidatorRegistry: registryTestConfig(contract, 3),
 	})
 	state, config := registryTestParsedStateAndConfig(
 		t,
@@ -614,6 +614,17 @@ func registryTestOverlayCount(overlay []PersistentOverlayMember, id [32]byte) in
 	return count
 }
 
+func TestInitialRegistryRejectsZeroCollatorID(t *testing.T) {
+	for _, opts := range []TrackerOptions{
+		{InitialGlobalCollators: [][32]byte{{1}, {}}},
+		{InitialCollators: []CollatorRegistryEntry{{ValidatorKeyID: [32]byte{2}, CollatorADNLIDs: [][32]byte{{1}, {}}}}},
+	} {
+		if _, err := NewTracker(opts); err == nil {
+			t.Fatal("accepted a zero collator ID in the initial registry")
+		}
+	}
+}
+
 func TestRoleRegistryCollatorsUseGlobalADNLIDs(t *testing.T) {
 	t.Parallel()
 	addr := groupTestBytes(81)
@@ -628,7 +639,7 @@ func TestRoleRegistryCollatorsUseGlobalADNLIDs(t *testing.T) {
 	})
 	nodes := cell.NewDict(256)
 	for id, roles := range map[[32]byte]uint64{
-		collator: 3, protected: 2, validators[0].adnl: 1, registryTestKeyID(t, validators[0].key): 1,
+		{}: 1, collator: 3, protected: 2, validators[0].adnl: 1, registryTestKeyID(t, validators[0].key): 1,
 	} {
 		rec := cell.BeginCell().MustStoreUInt(0xac83c7be, 32).MustStoreUInt(roles, 32).MustStoreUInt(0, 32).MustStoreUInt(0, 32).MustStoreBoolBit(false).EndCell()
 		setTestDictionaryBytesKey(t, nodes, id, rec)

@@ -770,7 +770,7 @@ func InternalMessageFromEnvelope(envCell *cell.Cell) (*InternalMessage, error) {
 		return nil, fmt.Errorf("cannot load enveloped message created lt: %w", err)
 	}
 
-	var hop AccountPrefix
+	var hop, current AccountPrefix
 	switch env.NextAddr.Type {
 	case tlb.IntermediateAddressRegular:
 		src, err := AccountPrefixFromAddress(srcAddr)
@@ -782,6 +782,7 @@ func InternalMessageFromEnvelope(envCell *cell.Cell) (*InternalMessage, error) {
 			return nil, fmt.Errorf("envelope destination: %w", err)
 		}
 		hop = InterpolatePrefix(src, dst, int(env.NextAddr.UseDestBits))
+		current = InterpolatePrefix(src, dst, int(env.CurAddr.UseDestBits))
 	case tlb.IntermediateAddressSimple, tlb.IntermediateAddressExt:
 		hop = AccountPrefix{Workchain: env.NextAddr.Workchain, Prefix: env.NextAddr.AddrPfx}
 	default:
@@ -797,6 +798,7 @@ func InternalMessageFromEnvelope(envCell *cell.Cell) (*InternalMessage, error) {
 
 	return &InternalMessage{
 		Key:                    MakeQueueKey(hop, env.Msg.HashKey()),
+		Current:                current,
 		EnqueuedLT:             enqueuedLT,
 		QueueLT:                createdLT,
 		EnvHash:                envCell.HashKey(),

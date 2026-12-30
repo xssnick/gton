@@ -105,6 +105,7 @@ func TestCandidateLoadIncludesActualCollatedData(t *testing.T) {
 		gas:          loose,
 		ltDelta:      loose,
 		collatedData: limitThresholds{size, size + 1, size + 2, size + 3},
+		hardLTDelta:  math.MaxUint64,
 	}
 	candidate, err = testBuilder().BuildShard(context.Background(), req)
 	if err != nil {
@@ -398,7 +399,7 @@ func TestBlockLimitsAtTimeAppliesSlowCollatorPolicy(t *testing.T) {
 	}
 }
 
-func TestPrepareUsesAdjustedSlowBlockHardLTDelta(t *testing.T) {
+func TestPrepareSlowBlockLowersOnlyLTAdmission(t *testing.T) {
 	shardRequest := emptyCandidateRequest(t)
 	shardState := loadPreviousShardState(t, shardRequest)
 	shardRequest.Header.GenUtime = max(shardState.GenUTime+16, shardRequest.Masterchain.GenUtime+1)
@@ -407,9 +408,10 @@ func TestPrepareUsesAdjustedSlowBlockHardLTDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shardCollation.hardLTDelta != 200 || shardCollation.limits.limits.ltDelta[3] != 200 {
-		t.Fatalf("shard slow-block hard LT limits = (%d, %d), want (200, 200)",
-			shardCollation.hardLTDelta, shardCollation.limits.limits.ltDelta[3])
+	configured := shardRequest.Masterchain.Config.basechain.limits.ltDelta[3]
+	if got := shardCollation.limits.limits; got.ltDelta[3] != 200 || got.hardLTDelta != configured {
+		t.Fatalf("shard slow-block LT admission and validity limits = (%d, %d), want (200, %d)",
+			got.ltDelta[3], got.hardLTDelta, configured)
 	}
 
 	masterFixture := newMasterBuildFixture(t, false)
@@ -423,9 +425,10 @@ func TestPrepareUsesAdjustedSlowBlockHardLTDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if masterCollation.hardLTDelta != 200 || masterCollation.limits.limits.ltDelta[3] != 200 {
-		t.Fatalf("master slow-block hard LT limits = (%d, %d), want (200, 200)",
-			masterCollation.hardLTDelta, masterCollation.limits.limits.ltDelta[3])
+	configured = masterFixture.request.Config.masterchain.limits.ltDelta[3]
+	if got := masterCollation.limits.limits; got.ltDelta[3] != 200 || got.hardLTDelta != configured {
+		t.Fatalf("master slow-block LT admission and validity limits = (%d, %d), want (200, %d)",
+			got.ltDelta[3], got.hardLTDelta, configured)
 	}
 }
 

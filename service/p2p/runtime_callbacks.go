@@ -20,6 +20,7 @@ func (n *Node) BindRuntimeCallbacks(callbacks RuntimeCallbacks) error {
 	n.broadcastAdmission = callbacks.BroadcastAdmission
 	n.externalMessageAdmission = callbacks.ExternalMessageAdmission
 	n.blockReceivedObserver = callbacks.BlockReceivedObserver
+	n.masterState = callbacks.MasterState
 	n.runtimeCallbacksBound = true
 
 	return nil

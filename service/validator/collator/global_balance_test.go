@@ -13,6 +13,7 @@ import (
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 
 	"github.com/xssnick/gton/service/validator/msgpool"
 )
@@ -343,5 +344,49 @@ func BenchmarkGlobalBalanceSum(b *testing.B) {
 		if err != nil || value.Int64() != 900000 {
 			b.Fatalf("balance %v: %v", value, err)
 		}
+	}
+}
+
+// With capCreateStatsEnabled the masterchain info carries BlockCreateStats.
+func TestCalculateGlobalBalanceReadsStateWithCreatorStats(t *testing.T) {
+	master, store := globalBalanceAcquisitionFixture(t)
+	calculator := localGlobalBalanceCalculator{acquisition: &LocalAcquisition{store: store}, baseline: master}
+	want, err := calculator.CalculateGlobalBalance(t.Context(), master, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var state tlb.ShardStateUnsplit
+	if err = parseExact(&state, master.State); err != nil {
+		t.Fatal(err)
+	}
+	var extra tlb.McStateExtra
+	if err = parseExact(&extra, state.McStateExtra); err != nil {
+		t.Fatal(err)
+	}
+	info, err := parseMasterStateInfo(extra.Info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.Flags |= 1
+	info.BlockCreateStats = cell.BeginCell().MustStoreUInt(0x17, 8).MustStoreDict(nil).EndCell()
+	if extra.Info, err = info.ToCell(); err != nil {
+		t.Fatal(err)
+	}
+	if state.McStateExtra, err = tlb.ToCell(&extra); err != nil {
+		t.Fatal(err)
+	}
+	if master.State, err = tlb.ToCell(&state); err != nil {
+		t.Fatal(err)
+	}
+	master.ID.RootHash = master.State.Hash()
+
+	calculator = localGlobalBalanceCalculator{acquisition: &LocalAcquisition{store: store}, baseline: master}
+	got, err := calculator.CalculateGlobalBalance(t.Context(), master, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Cmp(want) != 0 {
+		t.Fatalf("balance with creator stats = %s, want %s", got, want)
 	}
 }

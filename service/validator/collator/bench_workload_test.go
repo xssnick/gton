@@ -366,7 +366,7 @@ func benchRequestFrom(tb testing.TB, profile benchProfile, req ShardRequest) Sha
 			Processed: masterFrontier,
 		},
 	}
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return startLT }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return startLT, nil }
 
 	req.Externals = make([]ExternalInput, profile.externals)
 	for i := range req.Externals {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/xssnick/gton/service/p2p"
+	"github.com/xssnick/gton/service/registry"
 	"github.com/xssnick/gton/service/state"
 	"github.com/xssnick/gton/service/storage"
 
@@ -35,6 +36,28 @@ func NewP2PStateSource(node *p2p.Node, logger ...*zerolog.Logger) state.Source {
 	}
 
 	return &p2pStateSource{node: node, log: log}
+}
+
+// InitRegistryAddresses seeds static peers only. Membership, isolation and
+// outgoing registry requests belong to the applied masterchain, not a checkpoint.
+func (s *p2pStateSource) InitRegistryAddresses(master *storage.BlockState) {
+	master = masterStateForOverlays(master, &s.log)
+	state, err := registry.Read(master.Parsed)
+	if err != nil {
+		if !errors.Is(err, registry.ErrNotFound) {
+			s.log.Warn().Err(err).Stringer("masterchain", storage.BlockRef(master.Block)).
+				Msg("failed to read validator registry before shard downloads")
+		}
+		return
+	}
+
+	view, err := protectedRegistryView(state, &s.log)
+	if err != nil {
+		s.log.Warn().Err(err).Stringer("masterchain", storage.BlockRef(master.Block)).
+			Msg("failed to load registry addresses before shard downloads")
+		return
+	}
+	s.node.InitRegistryAddresses(view.Addresses)
 }
 
 func (s *p2pStateSource) ZeroStateBlock(ctx context.Context) (ton.BlockIDExt, error) {

@@ -113,17 +113,12 @@ func (s *Server) handleQuerySequenceWithTiming(ctx context.Context, items []tl.S
 				}
 			}
 		case liteclient.LiteServerQuery:
-			if i != len(items)-1 {
-				resp := ton.LSError{Code: errCodeProtoViolation, Text: "unexpected query after liteServer.query"}
-				// Resolve the name eagerly: the lazy path would unwrap the
-				// wrapper and report the inner query instead.
-				return resp, queryLogTiming{query: liteserverTypeName(q), sequence: items, waitDuration: waitDuration}
-			}
-
-			resp, timing := s.handleQueryDataWithTiming(ctx, q.Data, gate)
-			timing.sequence = items
-			timing.waitDuration += waitDuration
-			return resp, timing
+			// Only the outer liteServer.query is unwrapped: running a nested one
+			// as a sequence of its own would hide its wait from classifyQuery.
+			resp := ton.LSError{Code: errCodeTonProtoError, Text: "unknown query"}
+			// Resolve the name eagerly: the lazy path would report the inner
+			// queries, a label the client controls.
+			return resp, queryLogTiming{query: liteserverTypeName(q), sequence: items, waitDuration: waitDuration}
 		default:
 			if i != len(items)-1 {
 				resp := ton.LSError{Code: errCodeProtoViolation, Text: "unexpected query after liteserver function"}

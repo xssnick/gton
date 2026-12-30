@@ -16,8 +16,6 @@ type PeerStorage interface {
 	NextBlockFull(ctx context.Context, prev ton.BlockIDExt) (*storage.ServedBlockFull, error)
 	BlockData(ctx context.Context, block ton.BlockIDExt) ([]byte, error)
 	BlockProof(ctx context.Context, kind storage.ServedProofKind, block ton.BlockIDExt) ([]byte, error)
-	NextKeyBlocks(ctx context.Context, after uint32, limit int) ([]ton.BlockIDExt, error)
-	CurrentState(ctx context.Context) (*storage.CurrentState, error)
 	ZeroStateSize(ctx context.Context, block ton.BlockIDExt) (int64, error)
 	ZeroState(ctx context.Context, block ton.BlockIDExt) ([]byte, error)
 	PersistentStateSize(ctx context.Context, block ton.BlockIDExt, masterchainBlock ton.BlockIDExt, effectiveShard int64) (int64, error)

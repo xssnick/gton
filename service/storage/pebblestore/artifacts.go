@@ -973,7 +973,7 @@ func (s *Store) ArchiveInfo(ctx context.Context, masterchainSeqno int32, workcha
 }
 
 func (s *Store) archiveInfoForSplitShardPrefix(ctx context.Context, baseSeqno uint32, startSeqno uint32, workchain int32, shard int64) ([]byte, error) {
-	for depth := uint32(1); depth <= 60; depth++ {
+	for depth := uint32(0); depth <= 60; depth++ {
 		prefix, err := archivePackShardPrefix(workchain, shard, depth)
 		if err != nil {
 			return nil, err

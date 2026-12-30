@@ -241,7 +241,7 @@ func validateMasterShardLayoutFSM(input masterShardLayoutFSMInput) error {
 			uint64(input.now) < previousEnd && !input.fields.beforeSplit {
 			return fmt.Errorf("live split/merge announcement was changed without a topology reason")
 		}
-		if fsmInherited && (uint64(input.now) > previousEnd || input.fields.beforeSplit) {
+		if fsmInherited && (uint64(input.now) >= previousEnd || input.fields.beforeSplit) {
 			return fmt.Errorf("expired split/merge announcement was inherited")
 		}
 	} else if input.fields.beforeSplit {

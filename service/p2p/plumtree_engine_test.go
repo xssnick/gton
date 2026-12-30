@@ -284,51 +284,6 @@ func TestPlumtreeEngineOriginalSenderUsesOneEagerPeerAndPrunesPayloads(t *testin
 	}
 }
 
-func TestPlumtreeEngineOriginalSenderTransitionResetsPeerTopology(t *testing.T) {
-	t.Parallel()
-
-	now := time.Unix(1_800_000_060, 0)
-	engine := plumtreeEngineTestNew(
-		t,
-		plumtreeEngineTestPeer(1),
-		false,
-		&plumtreeEngineTestPeers{receives: make(map[PeerID]bool)},
-		&plumtreeEngineTestVerifier{},
-		func() time.Time { return now },
-	)
-	peer := plumtreeEngineTestPeer(2)
-	engine.mu.Lock()
-	engine.promoteEagerLocked(&engine.slots[0], peer, true, now)
-	engine.slots[1].reservePending(peer, now)
-	engine.mu.Unlock()
-
-	engine.SetOriginalSender(true)
-
-	engine.mu.Lock()
-	if !engine.isOriginalSender || engine.localEagerLimit != plumtreeOriginalEagerLimit {
-		engine.mu.Unlock()
-		t.Fatal("engine did not enter the original-sender role")
-	}
-	for i := range engine.slots {
-		if len(engine.slots[i].eager) != 0 || len(engine.slots[i].pending) != 0 {
-			engine.mu.Unlock()
-			t.Fatalf("slot %d retained routing state across role transition", i)
-		}
-	}
-	if len(engine.activities) != 0 {
-		engine.mu.Unlock()
-		t.Fatal("role transition retained eager activity")
-	}
-	engine.mu.Unlock()
-
-	engine.SetOriginalSender(false)
-	engine.mu.Lock()
-	defer engine.mu.Unlock()
-	if engine.isOriginalSender || engine.localEagerLimit != plumtreeRegularEagerLimit {
-		t.Fatal("engine did not leave the original-sender role")
-	}
-}
-
 func TestPlumtreeEngineAcceptsOnlyDecodedValueIdentityVariants(t *testing.T) {
 	t.Parallel()
 
@@ -700,6 +655,74 @@ func TestPlumtreeEngineRepairDelayTargetsAndActiveCap(t *testing.T) {
 	engine.mu.Unlock()
 	if _, ok := engine.StartVerifiedRepair(now, candidate); !ok {
 		t.Fatal("repair refused after capacity became available")
+	}
+}
+
+// The sender chooses the id of a simple broadcast, so it can name an FEC
+// broadcast. One id must never own a simple and an FEC state at once.
+func TestPlumtreeEngineRejectsSimpleAndFECWithOneID(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_800_000_200, 0)
+	peer := plumtreeEngineTestPeer(52)
+	source := plumtreeEngineTestSource(0x43)
+	fullHash := sha256.Sum256([]byte("fec payload"))
+	fec := BroadcastPlumtreeFEC{
+		Timestamp:    plumtreeUnixSeconds(now),
+		Source:       source,
+		Certificate:  overlay.CertificateEmpty{},
+		FullDataHash: fullHash[:],
+		FullDataSize: 300,
+		TreeIndex:    plumtreeFECTreeOffset,
+		Data:         make([]byte, plumtreeFECPartSize(300)),
+		Signature:    bytes.Repeat([]byte{0x91}, ed25519.SignatureSize),
+	}
+	id, err := plumtreeFECBroadcastID(0, fullHash[:], fec.FullDataSize, int32(len(fec.Data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	simple := plumtreeEngineTestSimple(now, id, source, []byte("simple payload"))
+
+	for _, simpleFirst := range []bool{false, true} {
+		engine := plumtreeEngineTestNew(t, plumtreeEngineTestPeer(51), false,
+			&plumtreeEngineTestPeers{receives: map[PeerID]bool{peer: true}},
+			&plumtreeEngineTestVerifier{}, func() time.Time { return now })
+		engine.mu.Lock()
+		engine.promoteEagerLocked(&engine.slots[plumtreeSimpleTree], peer, true, now)
+		engine.promoteEagerLocked(&engine.slots[fec.TreeIndex], peer, true, now)
+		engine.mu.Unlock()
+
+		handleSimple := func() (plumtreeActions, error) {
+			return engine.HandleSimple(t.Context(), now, peer, plumtreeEngineTestSimpleEnvelope(t, simple, 0xa1))
+		}
+		handleFEC := func() (plumtreeActions, error) {
+			return engine.HandleFEC(t.Context(), now, peer, plumtreeEngineTestFECEnvelope(t, fec, 0xa2))
+		}
+		first, second := handleFEC, handleSimple
+		if simpleFirst {
+			first, second = handleSimple, handleFEC
+		}
+
+		if _, err = first(); err != nil {
+			t.Fatalf("simple first %t: first broadcast: %v", simpleFirst, err)
+		}
+		if simpleFirst {
+			// Later broadcasts push the id out of the bounded delivered cache.
+			engine.mu.Lock()
+			engine.delivered = newPlumtreeRingSet[[sha256.Size]byte](plumtreeDeliveredLimit)
+			engine.mu.Unlock()
+		}
+		actions, err := second()
+		if err == nil || len(actions.Deliveries) != 0 {
+			t.Fatalf("simple first %t: accepted a second broadcast with the same id", simpleFirst)
+		}
+
+		engine.mu.Lock()
+		states := len(engine.simpleStates) + len(engine.fecStates)
+		engine.mu.Unlock()
+		if states != 1 {
+			t.Fatalf("simple first %t: %d states for one id", simpleFirst, states)
+		}
 	}
 }
 

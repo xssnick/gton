@@ -198,7 +198,7 @@ func (b *BlockBroadcasts) publicRelayCertificate(sub *overlaySubscription, size 
 			}
 		}
 	}
-	b.producersMu.Lock()
+	b.signersMu.Lock()
 	var signer overlay.BroadcastSigner
 	for lease, key := range b.signers {
 		if policy.authorizes(key, size) {
@@ -206,7 +206,7 @@ func (b *BlockBroadcasts) publicRelayCertificate(sub *overlaySubscription, size 
 			break
 		}
 	}
-	b.producersMu.Unlock()
+	b.signersMu.Unlock()
 	if signer == nil {
 		return nil, errors.New("public relay requires an authorized validator key or shard overlay certificate")
 	}

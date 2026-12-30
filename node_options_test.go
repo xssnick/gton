@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/xssnick/gton/service"
+	"github.com/xssnick/gton/service/p2p"
 )
 
 func TestRunNodeRejectsNegativeArchivePrefetchWindows(t *testing.T) {
@@ -39,5 +40,18 @@ func TestApplyNodeOptionDefaultsUsesServiceDefaults(t *testing.T) {
 	}
 	if opts.Storage.PersistentStateKeepRecent != service.DefaultPersistentStateKeepRecent {
 		t.Fatalf("persistent states kept = %d, want %d", opts.Storage.PersistentStateKeepRecent, service.DefaultPersistentStateKeepRecent)
+	}
+	if opts.P2P.QueryLimits != p2p.DefaultQueryLimits() {
+		t.Fatalf("query limits = %+v, want %+v", opts.P2P.QueryLimits, p2p.DefaultQueryLimits())
+	}
+}
+
+func TestApplyNodeOptionDefaultsKeepsQueryLimits(t *testing.T) {
+	limits := p2p.DefaultQueryLimits()
+	limits.Public.Window = 0
+
+	opts := applyNodeOptionDefaults(NodeOptions{P2P: p2p.Options{QueryLimits: limits}})
+	if opts.P2P.QueryLimits != limits {
+		t.Fatalf("query limits = %+v, want %+v", opts.P2P.QueryLimits, limits)
 	}
 }

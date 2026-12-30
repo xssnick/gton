@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -61,12 +62,13 @@ func (s *SyncCoordinator) runShardDescriptionProcessor(parent context.Context) {
 	const workers = 8
 	ctx, cancel := context.WithCancel(parent)
 	inflight := make(map[storage.BlockRootHash]bool)
+	var waiting []*shardFinality
 	latest := make(map[shardFinalityGroup]generatedShardTop)
-	completed := make(chan p2p.BroadcastEvent, workers)
+	completed := make(chan *shardFinality, workers)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
-	ticker := time.NewTicker(shardDescriptionHintTTL)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	install := func(ev p2p.BroadcastEvent) {
@@ -81,18 +83,62 @@ func (s *SyncCoordinator) runShardDescriptionProcessor(parent context.Context) {
 		latest[group] = generatedShardTop{ev.Block.SeqNo, time.Now().Add(shardDescriptionHintTTL)}
 		s.observeShardTopBlockDescription(ctx, ev)
 	}
+	start := func() {
+		kept := waiting[:0]
+		for _, finality := range waiting {
+			if !finality.ready || len(inflight) == workers {
+				kept = append(kept, finality)
+				continue
+			}
+
+			inflight[storage.BlockKey(finality.event.Block)] = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.processShardFinality(ctx, finality)
+				select {
+				case completed <- finality:
+				case <-ctx.Done():
+				}
+			}()
+		}
+		clear(waiting[len(kept):])
+		waiting = kept
+	}
 	for {
+		start()
+
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.broadcastValidatorCache.shardTopViewAdvanced:
+			// A missing body does not depend on the view, its download keeps the
+			// pace of the ticker.
+			for _, finality := range waiting {
+				finality.ready = finality.ready || finality.event.Downloaded != nil
+			}
 		case now := <-ticker.C:
+			waiting = slices.DeleteFunc(waiting, func(finality *shardFinality) bool {
+				return now.After(finality.expires)
+			})
+			for _, finality := range waiting {
+				finality.ready = true
+			}
 			for group, top := range latest {
 				if now.After(top.expires) {
 					delete(latest, group)
 				}
 			}
-		case ev := <-completed:
-			install(ev)
+		case finality := <-completed:
+			if errors.Is(finality.err, p2p.ErrBroadcastSignatureRetryable) {
+				// The worker is released: a finality that waits for the masterchain
+				// view or for a body must not hold back the others.
+				delete(inflight, storage.BlockKey(finality.event.Block))
+				finality.ready = false
+				waiting = waitShardFinality(waiting, finality)
+				continue
+			}
+			install(finality.event)
 		case ev, ok := <-s.blockSync.ShardDescriptions():
 			if !ok {
 				return
@@ -109,29 +155,12 @@ func (s *SyncCoordinator) runShardDescriptionProcessor(parent context.Context) {
 			if s.shardTopObserver == nil && (s.liveState == nil || !s.liveState.NonfinalBlockCacheEnabled()) {
 				continue
 			}
-			key := storage.BlockKey(ev.Block)
-			group := shardFinalityGroup{storage.ShardKeyFromBlock(ev.Block), ev.ShardCatchainSeqno}
-			if inflight[key] || ev.Block.SeqNo <= latest[group].seqno {
+			finality := s.newShardFinality(ev)
+			if inflight[storage.BlockKey(ev.Block)] || ev.Block.SeqNo <= latest[finality.group].seqno ||
+				slices.ContainsFunc(waiting, func(other *shardFinality) bool { return other.event.Block.Equals(&ev.Block) }) {
 				continue
 			}
-			if len(inflight) == workers {
-				select {
-				case <-ctx.Done():
-					return
-				case done := <-completed:
-					install(done)
-				}
-			}
-			inflight[key] = true
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				s.processShardFinality(ctx, &ev)
-				select {
-				case completed <- ev:
-				case <-ctx.Done():
-				}
-			}()
+			waiting = waitShardFinality(waiting, finality)
 		}
 	}
 }

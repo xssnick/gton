@@ -25,6 +25,8 @@ var (
 // UnsafeRotationRule describes one local emergency catchain rotation. It is
 // explicit because this value is not stored on-chain.
 type UnsafeRotationRule struct {
+	// CatchainSeqno is that of the masterchain. While it matches, the session
+	// ids of all groups change, those of the shards included.
 	CatchainSeqno        uint32
 	FromMasterchainSeqno uint32
 	ID                   uint32
@@ -196,6 +198,9 @@ func NewTracker(options TrackerOptions) (*Tracker, error) {
 		}
 		ids = slices.Clone(options.InitialGlobalCollators)
 		slices.SortFunc(ids, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+		if ids[0] == ([32]byte{}) {
+			return nil, errors.New("initial global registry has a zero collator ID")
+		}
 		if len(slices.Compact(ids)) != len(ids) {
 			return nil, errors.New("initial global registry has duplicated collator IDs")
 		}

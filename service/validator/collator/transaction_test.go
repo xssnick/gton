@@ -702,6 +702,7 @@ type activeContract struct {
 	address *address.Address
 	code    *cell.Cell
 	balance uint64
+	extra   *cell.Dictionary
 }
 
 func activeContracts(tb testing.TB, lastPaid uint32, contracts ...activeContract) *tlb.ShardAccountsAugDict {
@@ -748,7 +749,7 @@ func activeShardAccount(tb testing.TB, contract activeContract, lastPaid uint32)
 		MustStoreBuilder(storage.ToBuilder()).
 		MustStoreUInt(0, 64).
 		MustStoreBigCoins(new(big.Int).SetUint64(contract.balance)).
-		MustStoreDict(nil).
+		MustStoreDict(contract.extra).
 		MustStoreBoolBit(true).
 		MustStoreBuilder(stateInit.ToBuilder()).
 		EndCell()
@@ -804,4 +805,18 @@ func externalSendCode(tb testing.TB, message *cell.Cell) *cell.Cell {
 		tb.Fatal(err)
 	}
 	return code.EndCell()
+}
+
+func extraCurrencies(tb testing.TB, amounts map[uint32]uint64) *cell.Dictionary {
+	tb.Helper()
+
+	result := cell.NewDict(32)
+	for id, amount := range amounts {
+		key := cell.BeginCell().MustStoreUInt(uint64(id), 32).EndCell()
+		value := cell.BeginCell().MustStoreBigVarUInt(new(big.Int).SetUint64(amount), 32).EndCell()
+		if err := result.Set(key, value); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return result
 }

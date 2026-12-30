@@ -681,6 +681,9 @@ func TestCandidateRelaySurvivesPrivateBroadcastFailure(t *testing.T) {
 	) {
 		t.Fatal("candidate publication lost the validator certificate signer")
 	}
+	if publisher.candidates[0].Mode != p2p.BlockBroadcastModeFastSync|p2p.BlockBroadcastModeCustom {
+		t.Fatalf("candidate publication routes = %d, want FastSync and custom", publisher.candidates[0].Mode)
+	}
 }
 
 func TestAcceptedBlockPublicationResolvesValidatorCertificateSigner(t *testing.T) {
@@ -1710,7 +1713,7 @@ func TestValidatorEndpointOwnsPlumtreeProducerLease(t *testing.T) {
 	if publisher.activeProducers != 1 ||
 		publisher.producerRegistrations != 1 {
 		publisher.mu.Unlock()
-		t.Fatal("validator endpoint did not register its public Plumtree producer role")
+		t.Fatal("validator endpoint did not register its signer for the public relay")
 	}
 	publisher.mu.Unlock()
 
@@ -1718,7 +1721,7 @@ func TestValidatorEndpointOwnsPlumtreeProducerLease(t *testing.T) {
 	publisher.mu.Lock()
 	defer publisher.mu.Unlock()
 	if publisher.activeProducers != 0 {
-		t.Fatal("validator endpoint retained its Plumtree producer role after retirement")
+		t.Fatal("validator endpoint retained its public relay signer after retirement")
 	}
 }
 

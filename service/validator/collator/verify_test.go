@@ -646,6 +646,24 @@ func TestVerifyShardCandidateUsesMechanicalMergeRoot(t *testing.T) {
 	}
 }
 
+// A burst can fill the queue of a child whose merge is already announced. The
+// limit that keeps such a child from announcing one must not refuse the block.
+func TestMergeWithQueueAboveTheUnderloadLimit(t *testing.T) {
+	const leftQueue = int(mergeMaxQueueSize) + 1
+
+	fixture := newQueuedMergePredecessorFixture(t, leftQueue)
+	candidate, err := testBuilder().BuildShard(context.Background(), fixture.req)
+	if err != nil {
+		t.Fatalf("build merge block: %v", err)
+	}
+	if candidate.Stats.OutQueueSize != uint64(leftQueue)+1 {
+		t.Fatalf("merged queue size = %d, want %d", candidate.Stats.OutQueueSize, leftQueue+1)
+	}
+	if err = verifyShardCandidateForTest(context.Background(), shardVerificationRequest(fixture.req, candidate)); err != nil {
+		t.Fatalf("verify merge block: %v", err)
+	}
+}
+
 func TestVerifyMasterCandidate(t *testing.T) {
 	request := newVerificationMasterCandidate(t)
 	candidate := request.Candidate

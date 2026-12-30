@@ -152,6 +152,57 @@ func OldMasterBlockID(prevBlocks *tlb.OldMcBlocksInfoAugDict, seqno uint32) (ton
 	return masterExtBlkRefBlockID(ref.BlkRef), nil
 }
 
+// KeyBlockIDsFrom returns up to limit consecutive key blocks with seqno >= from
+// in ascending order. master is the block the state belongs to: the history
+// holds only its predecessors, so a key block at the head is added from it.
+func (info MasterStateInfo) KeyBlockIDsFrom(master ton.BlockIDExt, from uint32, limit int) ([]ton.BlockIDExt, error) {
+	blocks := make([]ton.BlockIDExt, 0, limit)
+	err := info.PrevBlocks.TraverseExtraBorrowed(func(keyPrefix, extra, value *cell.Slice) (int, error) {
+		hasKeyBlock, err := extra.LoadBoolBit()
+		if err != nil {
+			return 0, err
+		}
+		if !hasKeyBlock {
+			return 0, nil
+		}
+
+		prefixBits := keyPrefix.BitsLeft()
+		prefix, err := keyPrefix.LoadUInt(prefixBits)
+		if err != nil {
+			return 0, err
+		}
+		if (prefix+1)<<(32-prefixBits) <= uint64(from) {
+			return 0, nil
+		}
+		if value == nil {
+			// Lower seqnos first.
+			return 6, nil
+		}
+
+		var ref tlb.KeyExtBlkRef
+		if err = tlb.LoadFromCell(&ref, value); err != nil {
+			return 0, err
+		}
+		if uint64(ref.BlkRef.SeqNo) != prefix {
+			return 0, fmt.Errorf("old mc block seqno mismatch: got %d want %d", ref.BlkRef.SeqNo, prefix)
+		}
+
+		blocks = append(blocks, masterExtBlkRefBlockID(ref.BlkRef))
+		if len(blocks) == limit {
+			return 1, nil
+		}
+		return 0, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if info.AfterKeyBlock && master.SeqNo >= from && len(blocks) < limit {
+		blocks = append(blocks, master)
+	}
+	return blocks, nil
+}
+
 func (info MasterStateInfo) LastKeyBlockID(master ton.BlockIDExt) (ton.BlockIDExt, error) {
 	if info.AfterKeyBlock {
 		return master, nil

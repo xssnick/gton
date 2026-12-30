@@ -76,9 +76,6 @@ func splitStateParts(block ton.BlockIDExt, proof *cell.Cell, splitDepth uint32, 
 		effectiveShard += increment
 	}
 
-	if len(parts) == 0 {
-		return nil, nil, fmt.Errorf("split state header has no non-empty account parts")
-	}
 	if err = validateSplitStateHeaderPruning(&header); err != nil {
 		return nil, nil, err
 	}

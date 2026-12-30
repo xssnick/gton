@@ -65,6 +65,12 @@ func (n *Node) IsHardfork(block ton.BlockIDExt) bool {
 	return ok
 }
 
+// Hardforks returns the active hardforks of the global config ordered by seqno.
+// The slice and its block IDs are shared and must not be modified.
+func (n *Node) Hardforks() []ton.BlockIDExt {
+	return n.hardforks
+}
+
 // HardforkAfter returns the configured hardfork immediately after prev, not a
 // verified chain head. The returned block ID shares immutable config hashes.
 func (n *Node) HardforkAfter(prev ton.BlockIDExt) (ton.BlockIDExt, error) {
@@ -115,14 +121,18 @@ func blockIDFullKeyFromBlock(block ton.BlockIDExt) (blockIDFullKey, bool) {
 	if !storage2.BlockIDHashesKnown(block) {
 		return blockIDFullKey{}, false
 	}
+	return newBlockIDFullKey(block), true
+}
 
-	var key blockIDFullKey
-	key.workchain = block.Workchain
-	key.shard = block.Shard
-	key.seqno = block.SeqNo
+func newBlockIDFullKey(block ton.BlockIDExt) blockIDFullKey {
+	key := blockIDFullKey{
+		workchain: block.Workchain,
+		shard:     block.Shard,
+		seqno:     block.SeqNo,
+	}
 	copy(key.rootHash[:], block.RootHash)
 	copy(key.fileHash[:], block.FileHash)
-	return key, true
+	return key
 }
 
 func hardforksFromConfig(blocks []liteclient.ConfigBlock) ([]ton.BlockIDExt, map[blockIDFullKey]struct{}, error) {

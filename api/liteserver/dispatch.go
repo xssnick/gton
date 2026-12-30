@@ -162,7 +162,7 @@ func (s *Server) classifyQuery(data tl.Serializable) queryClass {
 
 	fast := false
 	for _, item := range items {
-		switch q := unwrapLiteServerQuery(item).(type) {
+		switch q := item.(type) {
 		case liteclient.LiteServerQueryPrefix:
 		case ton.WaitMasterchainSeqno:
 			if q.Seqno >= 0 && !s.store.MasterchainSeqnoReady(uint32(q.Seqno)) {

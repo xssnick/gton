@@ -13,9 +13,18 @@ import (
 	"github.com/xssnick/tonutils-go/ton"
 )
 
-const stateSnapshotRetryDelay = time.Second
+const (
+	stateSnapshotRetryDelay        = time.Second
+	stateSnapshotRetryWarnAttempts = 60
+
+	// Choosing a snapshot verifies the whole key block chain again, so an expired
+	// snapshot that is still the best choice is kept at least this long.
+	stateSnapshotReselectInterval = time.Hour
+)
 
 const shardStateDownloadParallelism = 4
+
+var errStateSnapshotExpired = errors.New("persistent state snapshot has expired")
 
 type Syncer struct {
 	source     Source
@@ -57,6 +66,25 @@ func NewSyncer(source Source, storage storage2.StateStorage, opts SyncerOptions,
 }
 
 func (s *Syncer) SyncCurrent(ctx context.Context) (*storage2.CurrentState, error) {
+	for {
+		current, err := s.syncSelectedSnapshot(ctx)
+		if !errors.Is(err, errStateSnapshotExpired) {
+			return current, err
+		}
+
+		s.log.Warn().
+			Err(err).
+			Msg("selected state snapshot expired before all shard states were downloaded, choosing again")
+
+		// This only forgets the choice. Downloaded states stay in the storage and
+		// are used again when the next choice refers to the same blocks.
+		if err = s.storage.ClearStateSyncProgress(ctx); err != nil {
+			return nil, fmt.Errorf("clear expired state sync progress: %w", err)
+		}
+	}
+}
+
+func (s *Syncer) syncSelectedSnapshot(ctx context.Context) (*storage2.CurrentState, error) {
 	progress, err := s.storage.StateSyncProgress(ctx)
 	switch {
 	case err == nil:
@@ -101,7 +129,7 @@ func (s *Syncer) masterchainStateStage(ctx context.Context) (blockStateSnapshot,
 		return blockStateSnapshot{}, fmt.Errorf("load stored masterchain state %s: %w", storage2.FormatBlockRef(master), err)
 	}
 
-	for {
+	for attempt := 1; ; attempt++ {
 		masterState, err := s.downloadBlockState(ctx, master, master, 0)
 		if err == nil {
 			s.log.Info().
@@ -116,11 +144,7 @@ func (s *Syncer) masterchainStateStage(ctx context.Context) (blockStateSnapshot,
 			return blockStateSnapshot{}, err
 		}
 
-		s.log.Debug().
-			Err(err).
-			Str("masterchain", storage2.FormatBlockRef(master)).
-			Dur("retry_in", stateSnapshotRetryDelay).
-			Msg("masterchain state snapshot is not available, retrying selected masterchain state")
+		s.logRetryStateSnapshot(err, master, master, attempt)
 
 		if err = waitStateSnapshotRetry(ctx); err != nil {
 			return blockStateSnapshot{}, err
@@ -205,6 +229,13 @@ func (s *Syncer) shardStatesStage(ctx context.Context, masterSnapshot blockState
 		}
 	}
 
+	// Both a fresh sync and a resumed checkpoint can need registry peers
+	// for the very first shard. The source may only borrow the state here.
+	if peers, ok := s.source.(RegistryAddressSource); ok {
+		peers.InitRegistryAddresses(masterState)
+	}
+
+	reselectAt := stateSnapshotReselectTime(masterState.Parsed.GenUTime, next.SyncedAt)
 	masterState.Cell = nil
 	masterState.Parsed = nil
 
@@ -282,8 +313,11 @@ func (s *Syncer) shardStatesStage(ctx context.Context, masterSnapshot blockState
 			if !errors.Is(err, storage2.ErrNotFound) {
 				err = fmt.Errorf("load stored shard state %s: %w", storage2.FormatBlockRef(plan.block), err)
 			} else {
-				snapshot, err := s.downloadShardState(workerCtx, plan.block, master, plan.splitDepth)
-				if err != nil && !errors.Is(err, context.Canceled) {
+				snapshot, err := s.downloadShardState(workerCtx, plan.block, master, plan.splitDepth, reselectAt)
+
+				// Expiry does not stop the downloads already running: the next choice
+				// may refer to the same blocks.
+				if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errStateSnapshotExpired) {
 					cancelWorkers()
 				}
 				results <- shardStateResult{snapshot: snapshot, err: err}
@@ -380,8 +414,24 @@ func (s *Syncer) appendSnapshotCheckpointEntry(ctx context.Context, entries *[]s
 	return nil
 }
 
-func (s *Syncer) downloadShardState(ctx context.Context, shardBlock ton.BlockIDExt, master ton.BlockIDExt, splitDepth uint32) (blockStateSnapshot, error) {
-	for {
+// stateSnapshotReselectTime returns when missing shard states stop being worth
+// waiting for: peers delete a persistent state once its TTL has passed.
+func stateSnapshotReselectTime(masterUTime uint32, selectedAt time.Time) time.Time {
+	expiresAt := time.Unix(int64(PersistentStateTTL(masterUTime)), 0)
+	keepUntil := selectedAt.Add(stateSnapshotReselectInterval)
+	if keepUntil.After(expiresAt) {
+		return keepUntil
+	}
+	return expiresAt
+}
+
+func (s *Syncer) downloadShardState(ctx context.Context, shardBlock ton.BlockIDExt, master ton.BlockIDExt, splitDepth uint32, reselectAt time.Time) (blockStateSnapshot, error) {
+	for attempt := 1; ; attempt++ {
+		// Zero states have no TTL.
+		if shardBlock.SeqNo != 0 && !time.Now().Before(reselectAt) {
+			return blockStateSnapshot{}, fmt.Errorf("%w: block=%s masterchain=%s", errStateSnapshotExpired, storage2.FormatBlockRef(shardBlock), storage2.FormatBlockRef(master))
+		}
+
 		shardState, err := s.downloadBlockState(ctx, shardBlock, master, splitDepth)
 		if err == nil {
 			return shardState, nil
@@ -393,17 +443,26 @@ func (s *Syncer) downloadShardState(ctx context.Context, shardBlock ton.BlockIDE
 			return blockStateSnapshot{}, err
 		}
 
-		s.log.Debug().
-			Err(err).
-			Str("block", storage2.FormatBlockRef(shardBlock)).
-			Str("masterchain", storage2.FormatBlockRef(master)).
-			Dur("retry_in", stateSnapshotRetryDelay).
-			Msg("shard state snapshot is not available, retrying shard state")
+		s.logRetryStateSnapshot(err, shardBlock, master, attempt)
 
 		if err = waitStateSnapshotRetry(ctx); err != nil {
 			return blockStateSnapshot{}, err
 		}
 	}
+}
+
+func (s *Syncer) logRetryStateSnapshot(err error, block ton.BlockIDExt, master ton.BlockIDExt, attempt int) {
+	evt := s.log.Debug()
+	if attempt%stateSnapshotRetryWarnAttempts == 0 {
+		evt = s.log.Warn()
+	}
+	evt.
+		Err(err).
+		Str("block", storage2.FormatBlockRef(block)).
+		Str("masterchain", storage2.FormatBlockRef(master)).
+		Int("attempt", attempt).
+		Dur("retry_in", stateSnapshotRetryDelay).
+		Msg("state snapshot is not available, retrying the same state")
 }
 
 func waitStateSnapshotRetry(ctx context.Context) error {

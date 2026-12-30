@@ -3,7 +3,6 @@ package p2p
 import (
 	"bytes"
 	"crypto/ed25519"
-	"sync"
 	"testing"
 	"time"
 )
@@ -132,53 +131,23 @@ func TestPlumtreeDroppedAskedAnnouncerKeepsUnaskedPending(t *testing.T) {
 	}
 }
 
-// The producer lease flips the role while QUIC handlers deliver IHAVEs, so the
-// role check has to read it under the engine lock. Run with -race.
-func TestPlumtreeIHaveReadsOriginalSenderUnderLock(t *testing.T) {
+func TestPlumtreeOriginalSenderBuffersNoIHave(t *testing.T) {
 	t.Parallel()
 
 	now := time.Unix(1_800_002_100, 0)
 	engine := plumtreeEngineTestNew(
 		t,
 		plumtreeEngineTestPeer(1),
-		false,
+		true,
 		&plumtreeEngineTestPeers{},
 		&plumtreeEngineTestVerifier{},
 		func() time.Time { return now },
 	)
-	message := plumtreeAnnouncementTestIHave(
-		plumtreeEngineTestID(9200),
-		plumtreeEngineTestSource(0x82),
-		bytes.Repeat([]byte{1}, ed25519.SignatureSize),
-		now,
-	)
-
-	var roles sync.WaitGroup
-	roles.Add(1)
-	go func() {
-		defer roles.Done()
-		for i := range 500 {
-			engine.SetOriginalSender(i%2 == 0)
-		}
-	}()
-
-	for i := range 500 {
-		if _, err := engine.HandleIHave(
-			t.Context(),
-			now,
-			plumtreeEngineTestPeer(byte(20+i%200)),
-			message,
-		); err != nil {
-			t.Fatalf("handle announcement %d: %v", i, err)
-		}
-	}
-	roles.Wait()
-
-	engine.SetOriginalSender(true)
+	peer := plumtreeEngineTestPeer(250)
 	if _, err := engine.HandleIHave(
 		t.Context(),
 		now,
-		plumtreeEngineTestPeer(250),
+		peer,
 		plumtreeAnnouncementTestIHave(
 			plumtreeEngineTestID(9201),
 			plumtreeEngineTestSource(0x82),
@@ -191,7 +160,7 @@ func TestPlumtreeIHaveReadsOriginalSenderUnderLock(t *testing.T) {
 
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
-	if engine.announcements[plumtreeEngineTestPeer(250)] != nil {
+	if engine.announcements[peer] != nil {
 		t.Fatal("original sender buffered an IHAVE")
 	}
 }

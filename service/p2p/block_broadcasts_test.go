@@ -113,7 +113,7 @@ func TestBlockBroadcastsCachesTrustedCandidateAsColdPayloadWithoutPublishing(t *
 
 	node.BlockBroadcasts().cacheTrustedCandidate(trusted)
 
-	key := tnstore.BlockKey(candidate.ID)
+	key := newBlockIDFullKey(candidate.ID)
 	node.blockFinalityCache.mu.Lock()
 	finalityCandidate := node.blockFinalityCache.candidates[key]
 	node.blockFinalityCache.mu.Unlock()
@@ -150,7 +150,7 @@ func TestBlockBroadcastsRejectsAbsentTrustedCandidate(t *testing.T) {
 	}
 	node.BlockBroadcasts().cacheTrustedCandidate(TrustedBlockCandidate{})
 
-	key := tnstore.BlockKey(candidate.ID)
+	key := newBlockIDFullKey(candidate.ID)
 	node.blockFinalityCache.mu.Lock()
 	finalityCandidate := node.blockFinalityCache.candidates[key]
 	node.blockFinalityCache.mu.Unlock()
@@ -178,7 +178,7 @@ func TestBlockBroadcastsRejectsInvalidRawTrustedCandidate(t *testing.T) {
 
 	node.BlockBroadcasts().cacheTrustedCandidate(trusted)
 
-	key := tnstore.BlockKey(candidate.ID)
+	key := newBlockIDFullKey(candidate.ID)
 	node.blockFinalityCache.mu.Lock()
 	_, found := node.blockFinalityCache.candidates[key]
 	node.blockFinalityCache.mu.Unlock()
@@ -252,73 +252,185 @@ func TestBlockBroadcastPublicationModesAreExplicit(t *testing.T) {
 	}
 }
 
-func TestBlockBroadcastsPlumtreeProducerLeaseTracksAllPublicShards(t *testing.T) {
-	node := newTestNode(t)
-	overlayID := testPeerID("plumtree-producer-lease")
-	sub, err := node.getOrCreateSubscription(overlaySpec{
-		Name:      "basechain",
-		Kind:      overlayKindPublicShard,
-		Workchain: 0,
-		Shard:     sharddomain.Root,
-		ShortID:   overlayID[:],
-	})
-	if err != nil {
-		t.Fatalf("create public subscription: %v", err)
-	}
-	otherOverlayID := testPeerID("plumtree-producer-lease-other-shard")
-	otherSub, err := node.getOrCreateSubscription(overlaySpec{
-		Name:      "other-basechain",
-		Kind:      overlayKindPublicShard,
-		Workchain: 1,
-		Shard:     sharddomain.Root,
-		ShortID:   otherOverlayID[:],
-	})
-	if err != nil {
-		t.Fatalf("create second public subscription: %v", err)
-	}
+// A validator is an ordinary receiver on public overlays, as in C++: a running
+// session must neither drop public broadcasts nor ignore their announcements.
+func TestBlockBroadcastsValidatorSessionKeepsPublicOverlaysReceiving(t *testing.T) {
+	for _, sessionFirst := range []bool{false, true} {
+		node := newTestNode(t)
+		signer := privateOverlayTestSigner{
+			key: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x67}, ed25519.SeedSize)),
+		}
+		issuer, err := peerIDFromED25519PublicKey(signer.PublicKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		node.SetPlumtreePolicy(NewPlumtreePolicy([]PeerID{issuer}))
 
-	first := node.BlockBroadcasts().RegisterPlumtreeProducer()
-	second := node.BlockBroadcasts().RegisterPlumtreeProducer()
-	if !sub.plumtree.engine.isOriginalSender ||
-		sub.plumtree.engine.localEagerLimit != plumtreeOriginalEagerLimit ||
-		!otherSub.plumtree.engine.isOriginalSender {
-		t.Fatal("active validator session did not mark every public overlay as original")
-	}
+		if sessionFirst {
+			lease := node.BlockBroadcasts().RegisterPlumtreeSigner(signer)
+			t.Cleanup(func() { _ = lease.Close() })
+		}
+		overlayID := testPeerID("validator-session-public-overlay")
+		sub, err := node.getOrCreateSubscription(overlaySpec{
+			Name:      "basechain",
+			Kind:      overlayKindPublicShard,
+			Workchain: 0,
+			Shard:     sharddomain.Root,
+			ShortID:   overlayID[:],
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sessionFirst {
+			lease := node.BlockBroadcasts().RegisterPlumtreeSigner(signer)
+			t.Cleanup(func() { _ = lease.Close() })
+		}
 
-	if err = first.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if !sub.plumtree.engine.isOriginalSender {
-		t.Fatal("overlapping producer lease was not reference-counted")
-	}
-	if err = second.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if sub.plumtree.engine.isOriginalSender ||
-		sub.plumtree.engine.localEagerLimit != plumtreeRegularEagerLimit ||
-		otherSub.plumtree.engine.isOriginalSender {
-		t.Fatal("last producer lease did not restore the receiver role")
+		engine := sub.plumtree.engine
+		if engine.localEagerLimit != plumtreeRegularEagerLimit {
+			t.Fatalf("session first %t: eager limit = %d, want %d",
+				sessionFirst, engine.localEagerLimit, plumtreeRegularEagerLimit)
+		}
+
+		now := time.Now()
+		peer := plumtreeEngineTestPeer(61)
+		engine.mu.Lock()
+		for i := range engine.slots {
+			engine.promoteEagerLocked(&engine.slots[i], peer, true, now)
+		}
+		engine.mu.Unlock()
+
+		origin, err := newPlumtreeSignerOrigin(signer, sub.quicEnvelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := plumtreeEngineTestNew(t, peer, true, &plumtreeEngineTestPeers{},
+			&plumtreeEngineTestVerifier{}, func() time.Time { return now })
+
+		simpleID := plumtreeEngineTestID(7001)
+		if _, err = remote.OriginateSimple(origin, 0, simpleID, []byte("finality")); err != nil {
+			t.Fatal(err)
+		}
+		var simple BroadcastPlumtreeSimple
+		simpleWire := remote.simpleStates[simpleID].part.wire
+		if _, err = tl.Parse(&simple, simpleWire.Body, true); err != nil {
+			t.Fatal(err)
+		}
+		actions, err := engine.HandleSimple(t.Context(), now, peer,
+			plumtreeSimpleEnvelope{Message: simple, Wire: simpleWire})
+		if err != nil || len(actions.Deliveries) != 1 {
+			t.Fatalf("session first %t: simple deliveries = %d, err = %v",
+				sessionFirst, len(actions.Deliveries), err)
+		}
+
+		if _, err = remote.OriginateFEC(origin, 0, []byte("candidate")); err != nil {
+			t.Fatal(err)
+		}
+		var fec BroadcastPlumtreeFEC
+		fecWire := remote.fecOldest.parts[0].wire
+		if _, err = tl.Parse(&fec, fecWire.Body, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = engine.HandleFEC(t.Context(), now, peer,
+			plumtreeFECEnvelope{Message: fec, Wire: fecWire}); err != nil {
+			t.Fatalf("session first %t: FEC part: %v", sessionFirst, err)
+		}
+
+		// The accepted part proves the broadcast, so an announcement of another
+		// part is recorded without its own signature check.
+		partHash := sha256.Sum256(fec.Data)
+		broadcastID := remote.fecOldest.broadcastID
+		if _, err = engine.HandleIHave(t.Context(), now, peer, BroadcastPlumtreeIHave{
+			BroadcastID:      broadcastID[:],
+			Timestamp:        fec.Timestamp,
+			PartIndex:        1,
+			TreeIndex:        1 + plumtreeFECTreeOffset,
+			Source:           fec.Source,
+			Certificate:      fec.Certificate,
+			PayloadTimestamp: fec.Timestamp,
+			DataSize:         int32(len(fec.Data)),
+			DataHash:         partHash[:],
+			Signature:        fec.Signature,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		engine.mu.Lock()
+		announced := engine.hasAnnouncementLocked(plumtreePartKey{
+			broadcastID: broadcastID,
+			partIndex:   1,
+			treeIndex:   1 + plumtreeFECTreeOffset,
+		}, peer)
+		engine.mu.Unlock()
+		if !announced {
+			t.Fatalf("session first %t: announcement was ignored", sessionFirst)
+		}
 	}
 }
 
-func TestBlockBroadcastsProducerAppliesToSubscriptionCreatedLater(t *testing.T) {
-	node := newTestNode(t)
-	lease := node.BlockBroadcasts().RegisterPlumtreeProducer()
-	t.Cleanup(func() { _ = lease.Close() })
-
-	overlayID := testPeerID("plumtree-producer-late-subscription")
-	sub, err := node.getOrCreateSubscription(overlaySpec{
-		Name:      "basechain-late",
-		Kind:      overlayKindPublicShard,
-		Workchain: 0,
-		Shard:     sharddomain.Root,
-		ShortID:   overlayID[:],
-	})
+// The receiver role on public overlays must not stop a validator's own
+// candidate and finality from reaching every overlay they are addressed to.
+func TestBlockBroadcastsValidatorSessionPublishesToEveryRoute(t *testing.T) {
+	node := newPrivateOverlayTestNode(t)
+	signer := privateOverlayTestSigner{
+		key: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x68}, ed25519.SeedSize)),
+	}
+	issuer, err := peerIDFromED25519PublicKey(signer.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sub.plumtree.engine.isOriginalSender {
-		t.Fatal("new public subscription missed the active producer role")
+	node.SetPlumtreePolicy(NewPlumtreePolicy([]PeerID{issuer}))
+	lease := node.BlockBroadcasts().RegisterPlumtreeSigner(signer)
+	t.Cleanup(func() { _ = lease.Close() })
+
+	root := blockPublicationTestRoot(t)
+	blockBOC := mustBlockFileBOC(root)
+	block := blockPublicationTestID(root, blockBOC)
+	custom, peer := blockPublicationTestCustomOverlay(t, node, "validator-session")
+	node.zeroStateFileHash = make([]byte, sha256.Size)
+	fastSync := blockPublicationTestFastSyncOverlay(t, node, block)
+	public, err := node.subscriptionForBlock(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fastSync.plumtree.engine.isOriginalSender || public.plumtree.engine.isOriginalSender {
+		t.Fatal("only the FastSync overlay must treat a validator as an original sender")
+	}
+
+	const routes = BlockBroadcastModeCustom | BlockBroadcastModeFastSync | BlockBroadcastModePublic
+	node.BlockBroadcasts().publishCandidate(BlockCandidatePublication{
+		Block:             block,
+		BlockBOC:          blockBOC,
+		CatchainSeqno:     11,
+		ValidatorSetHash:  12,
+		Mode:              routes,
+		Plumtree:          true,
+		CertificateSigner: signer,
+	})
+	accepted := blockPublicationTestAcceptedForBlock(t, block, root, blockBOC, true)
+	accepted.BlockMode = 0
+	accepted.FinalityMode = routes
+	accepted.Plumtree = true
+	accepted.CertificateSigner = signer
+	node.BlockBroadcasts().publishAccepted(accepted)
+
+	queue := blockPublicationTestLegacyFECQueue(t, custom, peer)
+	for _, kind := range []string{blockCandidateBroadcastCompressedV2Kind, blockFinalityBroadcastKind} {
+		request, ok := queue.TryPop()
+		if !ok || request.kind != kind {
+			t.Fatalf("custom publication = %q, ok=%v, want %q", request.kind, ok, kind)
+		}
+	}
+	finalityID, err := finalityPlumtreeBroadcastID(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []*overlaySubscription{fastSync, public} {
+		if plumtreeFECStateCount(sub) != 1 {
+			t.Fatalf("overlay %s did not originate the candidate", sub.spec.Name)
+		}
+		if !plumtreeHasSimpleState(sub, finalityID) {
+			t.Fatalf("overlay %s did not originate the finality", sub.spec.Name)
+		}
 	}
 }
 
@@ -1226,10 +1338,6 @@ func blockPublicationTestLegacyFastSyncOverlay(
 	if sub == nil {
 		t.Fatal("legacy FastSync publication overlay is missing")
 	}
-	if sub.plumtree != nil {
-		t.Fatal("legacy FastSync publication overlay has a Plumtree runtime")
-	}
-
 	peer := &overlayPeer{
 		id:          remoteID,
 		fixedMember: true,
@@ -1263,8 +1371,6 @@ func blockPublicationTestFastSyncOverlay(
 			Workchain: block.Workchain,
 			Shard:     block.Shard,
 		}},
-		MasterchainPlumtreeEnabled: true,
-		ShardPlumtreeEnabled:       true,
 	}); err != nil {
 		t.Fatalf("create FastSync publication overlay: %v", err)
 	}

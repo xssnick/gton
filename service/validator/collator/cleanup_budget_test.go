@@ -458,7 +458,7 @@ func staleOwnQueueRequestWithClaim(t *testing.T, stale int, withClaim bool) Shar
 	// local predecessor inside normalizeTrivialNeighbors, so the effective set —
 	// and therefore everything cleanup does — is the same one either way.
 	attachFullCollatedTestNeighbors(t, &req)
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return startLT }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return startLT, nil }
 	bindZerostatePredecessor(t, &req)
 
 	return req
@@ -744,8 +744,8 @@ func TestMandatoryDequeueOverflowFailsTheCollation(t *testing.T) {
 		}
 	}
 	if errors.Is(err, ErrSizeLimit) {
-		t.Fatal("the overflow must not be a size-limit error: retryUnderSizeLimit would narrow the byte " +
-			"budget and burn two more attempts reaching the identical verdict")
+		t.Fatal("the overflow must not be a size-limit error: retryCollation would narrow the byte " +
+			"budget, which this drain does not answer to")
 	}
 	t.Logf("collation refused to ship: %v", err)
 }
@@ -805,6 +805,29 @@ func TestClaimedLocalCleanupStopsAtTheClaimedPrefix(t *testing.T) {
 	wantQueue := uint64(stale + 1 - inside)
 	if c.queueSize != wantQueue {
 		t.Fatalf("claimed-prefix cleanup left %d entries, want %d", c.queueSize, wantQueue)
+	}
+}
+
+// The entries a block must dequeue are the same in every attempt, so an attempt
+// that divides the admission limits must still have room for them.
+func TestMandatoryDequeueFitsEveryAttempt(t *testing.T) {
+	const stale = 6
+	measured := claimedDrainFixture(t, stale)
+	if err := measured.cleanupClaimedLocalDequeues(); err != nil {
+		t.Fatal(err)
+	}
+	hard := measured.limits.estimatedBytes() + 1
+
+	for index := range maxCollationAttempts {
+		c := claimedDrainFixture(t, stale)
+		c.limits.limits.bytes = limitThresholds{hard / 4, hard / 3, hard / 2, hard}
+		c.limits.applyAttempt(collationAttempt{index: index})
+		if err := c.cleanupClaimedLocalDequeues(); err != nil {
+			t.Fatalf("attempt %d: %v", index, err)
+		}
+		if c.stats.QueueCleaned != stale {
+			t.Fatalf("attempt %d dequeued %d entries, want %d", index, c.stats.QueueCleaned, stale)
+		}
 	}
 }
 

@@ -32,8 +32,6 @@ func TestSetFastSyncOverlaysReconcilesValidatorShards(t *testing.T) {
 			Workchain: 0,
 			Shard:     topShard,
 		}},
-		MasterchainPlumtreeEnabled: true,
-		ShardPlumtreeEnabled:       true,
 	}
 
 	if err := node.SetFastSyncOverlays(state); err != nil {
@@ -109,8 +107,6 @@ func TestSetFastSyncOverlaysReconcilesValidatorShards(t *testing.T) {
 			Workchain: 1,
 			Shard:     topShard,
 		}),
-		MasterchainPlumtreeEnabled: true,
-		ShardPlumtreeEnabled:       true,
 	}); err == nil {
 		t.Fatal("invalid zero-state file hash was accepted")
 	}
@@ -137,33 +133,6 @@ func TestSetFastSyncOverlaysReconcilesValidatorShards(t *testing.T) {
 			"unauthorized local node retained %d FastSync subscriptions",
 			len(node.fastSyncSubscriptions),
 		)
-	}
-}
-
-func TestSetFastSyncOverlaysOmitsDisabledPlumtreeRuntime(t *testing.T) {
-	node := newTestNode(t)
-	node.zeroStateFileHash = make([]byte, PeerIDSize)
-
-	local := fastSyncOverlayTestValidator(0x31, node.localID)
-	state := FastSyncState{
-		Roster: NewFastSyncValidatorRoster(
-			nil,
-			[]FastSyncValidator{local},
-			nil,
-		),
-		Shards: []FastSyncShard{{
-			Workchain: 0,
-			Shard:     topShard,
-		}},
-	}
-
-	if err := node.SetFastSyncOverlays(state); err != nil {
-		t.Fatalf("set FastSync overlays: %v", err)
-	}
-	for shard, sub := range node.fastSyncSubscriptions {
-		if sub.plumtree != nil {
-			t.Fatalf("disabled FastSync overlay %v has a Plumtree runtime", shard)
-		}
 	}
 }
 
@@ -204,6 +173,7 @@ func TestFastSyncWarmupPromotesLearnedPeerBeforeExchange(t *testing.T) {
 	var queryOrder []string
 	peer := testReadyQueryPeer("fast-sync-learned-peer")
 	peer.id = remoteID
+	peer.markPending()
 	adnlOverlay, _ := newTestOverlayWrapper()
 	t.Cleanup(adnlOverlay.Close)
 	peer.overlay = adnlOverlay
@@ -252,13 +222,16 @@ func TestFastSyncWarmupPromotesLearnedPeerBeforeExchange(t *testing.T) {
 		},
 	}
 
-	sub := &overlaySubscription{
+	sub := testOverlaySubscription(&overlaySubscription{
 		node:         &Node{},
-		spec:         overlaySpec{Kind: overlayKindFastSync},
+		spec:         overlaySpec{Kind: overlayKindFastSync, UseQUIC: true},
 		log:          discardLogger(),
 		peers:        map[PeerID]*overlayPeer{remoteID: peer},
 		fastSync:     runtime,
 		quicEnvelope: testFastSyncQueryEnvelope(t),
+	})
+	if sub.isAliveKnownOverlayPeer(peer, time.Now()) {
+		t.Fatal("pending registered peer was eligible before the capabilities probe")
 	}
 
 	sub.warmupFastSyncPeer(context.Background(), peer)
@@ -280,6 +253,29 @@ func TestFastSyncWarmupPromotesLearnedPeerBeforeExchange(t *testing.T) {
 	}
 	if got := peerRuntimeTestNodeID(t, response.Nodes[1]); got != remoteID {
 		t.Fatalf("propagated peer = %v, want %v", got, remoteID)
+	}
+
+	if got := sub.PlumtreeActivePeers(0); len(got) != 1 || got[0] != remoteID {
+		t.Fatalf("Plumtree targets after warmup = %v, want registered peer %v", got, remoteID)
+	}
+	if !sub.isAliveKnownOverlayPeer(peer, time.Now()) {
+		t.Fatal("probed registered peer with a fresh descriptor is missing from alive known peers")
+	}
+	expiredAt := time.Now().Add(overlayPeerTTL + time.Second)
+	if sub.isAliveKnownOverlayPeer(peer, expiredAt) {
+		t.Fatal("registered peer stayed eligible after its descriptor expired")
+	}
+	peers.Prune(expiredAt)
+	if got := sub.buildBroadcastTargetsSnapshot().plumtree; len(got) != 0 {
+		t.Fatalf("pruned registered neighbour remains a Plumtree target: %v", got)
+	}
+
+	sub.advertisedPeerLearning.Store(true)
+	renewed := peerRuntimeTestNode(t, peerRuntimeTestKey(0xe2), peerRuntimeTestOverlayID(0xe1), 0,
+		int32(expiredAt.Unix()), overlay.EmptyMemberCertificate{})
+	sub.learnFastSyncNodes([]overlay.NodeV2{renewed}, expiredAt)
+	if !sub.isAliveKnownOverlayPeer(peer, expiredAt) {
+		t.Fatal("gossip did not renew the attached registered peer's descriptor")
 	}
 }
 

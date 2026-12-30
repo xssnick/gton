@@ -6280,7 +6280,12 @@ func TestRuntimeStaleEmitErrorDoesNotRelaunch(t *testing.T) {
 	}
 }
 
-func TestRuntimePermanentBuildErrorsDoNotHotRetry(t *testing.T) {
+// A build that fails for good costs the slot it failed in. With a parent the
+// slot ships an empty candidate; the first block of a session cannot be empty,
+// so its slot is built again, and never in a hot loop.
+func TestRuntimePermanentBuildErrorsKeepTheWindow(t *testing.T) {
+	const slots = uint32(3)
+
 	for _, buildErr := range []error{
 		ErrInvalidInput,
 		ErrUnsupported,
@@ -6288,13 +6293,32 @@ func TestRuntimePermanentBuildErrorsDoNotHotRetry(t *testing.T) {
 		ErrCollatedRootNotFound,
 	} {
 		t.Run(buildErr.Error(), func(t *testing.T) {
+			// Slot 0 fails once and slot 1 fails always.
+			var mu sync.Mutex
+			var firstSlotBuilds []time.Time
 			pipeline := &runtimeTestPipeline{}
-			pipeline.build = func(context.Context, BuildRequest) (*Candidate, error) {
-				return nil, fmt.Errorf("deterministic build failure: %w", buildErr)
+			pipeline.build = func(_ context.Context, request BuildRequest) (*Candidate, error) {
+				failed := request.Slot == 1
+				if request.Slot == 0 {
+					mu.Lock()
+					firstSlotBuilds = append(firstSlotBuilds, time.Now())
+					failed = len(firstSlotBuilds) == 1
+					mu.Unlock()
+				}
+				if failed {
+					return nil, fmt.Errorf("deterministic build failure: %w", buildErr)
+				}
+
+				return runtimeBuiltCandidate(request), nil
 			}
-			fixture := newRuntimeFixture(t, 1, 1, pipeline, nil, nil)
+			emitted := make(chan CandidateArtifact, 2*slots)
+			fixture := newRuntimeFixture(t, 1, 1, pipeline, nil, func(_ context.Context, artifact CandidateArtifact) error {
+				emitted <- artifact
+
+				return nil
+			})
 			defer fixture.close(t)
-			session, update := fixture.session(45, 1, 0, time.Now())
+			session, update := fixture.session(45, slots, 0, time.Now())
 			fixture.prepare(t, session, update)
 			if err := fixture.service.CommitDelegation(
 				context.Background(),
@@ -6302,12 +6326,32 @@ func TestRuntimePermanentBuildErrorsDoNotHotRetry(t *testing.T) {
 			); err != nil {
 				t.Fatal(err)
 			}
+
+			for slot := range slots {
+				artifact := runtimeAwaitArtifact(t, emitted)
+				if artifact.Candidate.ID.Slot != slot || artifact.Candidate.Empty != (slot == 1) {
+					t.Fatalf("candidate for slot %d (empty=%t), want slot %d with only slot 1 empty",
+						artifact.Candidate.ID.Slot, artifact.Candidate.Empty, slot)
+				}
+			}
 			runtimeAwait(t, func() bool {
 				status, _ := fixture.service.Status(context.Background())
-				return status.FailedWindows == 1
+				return status.CompletedWindows == 1 && status.ActiveWindows == 0
 			})
-			if pipeline.buildCount() != 1 {
-				t.Fatalf("build attempts = %d, want 1", pipeline.buildCount())
+			status, err := fixture.service.Status(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status.FailedWindows != 0 || !strings.Contains(status.LastError, buildErr.Error()) {
+				t.Fatalf("window status = %+v, want no failed window and the build error on record", status)
+			}
+			if len(emitted) != 0 {
+				t.Fatal("a candidate was emitted twice")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(firstSlotBuilds) != 2 || firstSlotBuilds[1].Sub(firstSlotBuilds[0]) < slotRebuildDelay {
+				t.Fatalf("slot 0 was built at %v, want two builds at least %v apart", firstSlotBuilds, slotRebuildDelay)
 			}
 		})
 	}

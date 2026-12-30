@@ -164,6 +164,14 @@ func (s *Store) putBlockLocked(key storage.BlockRootHash, block *liveBlock, stat
 	retainAccepted := state != nil && s.acceptedStateWinsLocked(key, stateKey, block.acceptedOwner)
 
 	if existing := s.blocks[key]; existing != nil {
+		// The apply pipeline can publish a block before this node's own acceptance
+		// or the non-final path does. It keeps the ownership: passing it on would
+		// hide an applied block from the lookups and let the release delete it.
+		if !existing.acceptedOwner && !existing.nonfinalOwner {
+			block.acceptedOwner = false
+			block.nonfinalOwner = false
+		}
+
 		existingEvictable := s.liveBlockEvictableLocked(existing)
 		if block.root == nil {
 			block.root = existing.root
@@ -357,7 +365,12 @@ func (s *Store) refreshBlockIndexLocked(block ton.BlockIDExt) {
 		s.removeMetaHistoryIndexLocked(old)
 	}
 	delete(s.metas, key)
-	delete(s.seqIndex, liveSeqKey{workchain: block.Workchain, shard: block.Shard, seqno: block.SeqNo})
+	// One height can hold an applied block and a notarized sibling whose slot was
+	// skipped, so the entry goes only when it names this very block.
+	seqKey := liveSeqKey{workchain: block.Workchain, shard: block.Shard, seqno: block.SeqNo}
+	if listed, ok := s.seqIndex[seqKey]; ok && blockIDEqual(listed, block) {
+		delete(s.seqIndex, seqKey)
+	}
 
 	var meta *storage.BlockMeta
 	indexed := false
@@ -370,7 +383,8 @@ func (s *Store) refreshBlockIndexLocked(block ton.BlockIDExt) {
 			}
 		}
 	}
-	if cached := s.blocks[key]; cached != nil {
+	cached := s.blocks[key]
+	if cached != nil {
 		if cached.meta != nil {
 			meta = storage.MergeBlockMeta(meta, cached.meta)
 			indexed = true
@@ -378,15 +392,21 @@ func (s *Store) refreshBlockIndexLocked(block ton.BlockIDExt) {
 			indexed = true
 		}
 	}
-	if indexed {
-		s.seqIndex[liveSeqKey{workchain: block.Workchain, shard: block.Shard, seqno: block.SeqNo}] = block
+
+	// A block published ahead of its apply is readable by its exact id only:
+	// lookups by seqno, lt and utime answer from applied history.
+	speculative := cached != nil && (cached.acceptedOwner || cached.nonfinalOwner) && !s.coveredByCurrentStateLocked(block)
+	if indexed && !speculative {
+		s.seqIndex[seqKey] = block
 	}
 	if meta == nil {
 		return
 	}
 
 	s.metas[key] = meta
-	s.addMetaHistoryIndexLocked(meta)
+	if !speculative {
+		s.addMetaHistoryIndexLocked(meta)
+	}
 }
 
 func (s *Store) addMetaHistoryIndexLocked(meta *storage.BlockMeta) {

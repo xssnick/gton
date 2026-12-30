@@ -1646,8 +1646,12 @@ func (r *sessionRuntime) handleWindow(ctx context.Context, window simplex.Window
 
 	base, err := r.resolveWindowBase(windowCtx, window)
 	if err != nil {
-		if windowCtx.Err() == nil {
-			r.fail(fmt.Errorf("validator runtime: resolve leader window base: %w", err))
+		if windowCtx.Err() == nil && r.log != nil {
+			r.log.Warn().
+				Err(err).
+				Hex("session_id", r.config.SessionID[:]).
+				Uint32("window_start", window.StartSlot).
+				Msg("leader window base is not resolvable; skipping window")
 		}
 
 		return
@@ -1699,7 +1703,13 @@ func (r *sessionRuntime) handleWindow(ctx context.Context, window simplex.Window
 
 						return
 					}
-					r.fail(fmt.Errorf("validator runtime: resolve consensus lineage: %w", lineageErr))
+					if r.log != nil {
+						r.log.Warn().
+							Err(lineageErr).
+							Hex("session_id", r.config.SessionID[:]).
+							Uint32("window_start", window.StartSlot).
+							Msg("consensus lineage is not resolvable; skipping window")
+					}
 
 					return
 				}
@@ -1879,7 +1889,7 @@ func (r *sessionRuntime) resolveWindowBase(
 ) (ResolvedState, error) {
 	for {
 		base, err := r.states.resolve(ctx, window.Base)
-		if err == nil || !errors.Is(err, ErrBlockNotReady) {
+		if err == nil || ctx.Err() != nil || !isUnfinishedResolution(err) {
 			return base, err
 		}
 		r.markWindowProgressRetrying(window.StartSlot)
@@ -1898,6 +1908,14 @@ func (r *sessionRuntime) markWindowProgressRetrying(startSlot uint32) {
 		}
 	}
 	r.progressMu.Unlock()
+}
+
+// isUnfinishedResolution reports a candidate or state resolution that may still
+// succeed when asked again. A flight's deadline counts from the caller that
+// started it, so a window that joins an old flight sees it expire while its own
+// deadline is still ahead.
+func isUnfinishedResolution(err error) bool {
+	return errors.Is(err, ErrBlockNotReady) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func isTransientProgressError(err error) bool {
@@ -1937,7 +1955,7 @@ func (r *sessionRuntime) verifyWindowAncestry(
 
 			return nil
 		}
-		if !errors.Is(err, ErrBlockNotReady) {
+		if !isUnfinishedResolution(err) {
 			r.observeLineageWalk(LineageWalkFailure, walk, started)
 
 			return err

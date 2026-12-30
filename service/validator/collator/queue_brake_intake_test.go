@@ -2,43 +2,40 @@ package collator
 
 import (
 	"context"
-	"sync"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xssnick/tonutils-go/tlb"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 
 	"github.com/xssnick/gton/service/validator/msgpool"
 )
 
-// countingExternalSource wraps the real stream and counts how often the
-// collation reaches into it. The count is the test's whole point: a closed
-// intake must not touch the pool at all, and every observable the skip path
-// used to produce — snapshots, parses, prewarms — started with one of these
-// calls.
+// countingExternalSource wraps the real stream and counts the messages the
+// collation takes out of it. The count is the test's whole point: a closed
+// intake must not take an ordinary message at all, and every observable the skip
+// path used to produce — snapshots, parses, prewarms — started with one.
 type countingExternalSource struct {
 	inner readyExternalSource
-	mu    sync.Mutex
-	take  int
-	next  int
+	taken atomic.Int64
+}
+
+func (s *countingExternalSource) SetHighPriorityOnly(only bool) {
+	s.inner.SetHighPriorityOnly(only)
 }
 
 func (s *countingExternalSource) TakeReady(limit int) []msgpool.ExternalSnapshot {
-	s.mu.Lock()
-	s.take++
-	s.mu.Unlock()
-	return s.inner.TakeReady(limit)
+	batch := s.inner.TakeReady(limit)
+	s.taken.Add(int64(len(batch)))
+	return batch
 }
 
 func (s *countingExternalSource) Next(ctx context.Context, limit int) ([]msgpool.ExternalSnapshot, error) {
-	s.mu.Lock()
-	s.next++
-	s.mu.Unlock()
-	return s.inner.Next(ctx, limit)
-}
-
-func (s *countingExternalSource) calls() (int, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.take, s.next
+	batch, err := s.inner.Next(ctx, limit)
+	s.taken.Add(int64(len(batch)))
+	return batch, err
 }
 
 // brakeClosedFixture is a deep-queue request beside a real pool holding ready
@@ -93,7 +90,7 @@ func TestClosedIntakeSkipsPreAdmittedBatchWithoutPrewarm(t *testing.T) {
 // period, and every zero-external block was still snapshotting, parsing and
 // account-prewarming the entire pool — thousands of messages — only to record
 // a skip verdict for each and leave them pooled for the next block to pay
-// again. A closed intake now takes nothing: no TakeReady call, no consumed
+// again. A closed intake now takes none of them: no snapshot, no consumed
 // generation, no feedback, and the stop reason says why the phase carried
 // nothing instead of reporting an ordinary drain.
 func TestClosedIntakeLeavesThePoolUntouched(t *testing.T) {
@@ -111,8 +108,8 @@ func TestClosedIntakeLeavesThePoolUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if take, _ := source.calls(); take != 0 {
-		t.Fatalf("a closed intake called TakeReady %d times; the pool must stay untouched", take)
+	if taken := source.taken.Load(); taken != 0 {
+		t.Fatalf("a closed intake took %d messages; the pool must stay untouched", taken)
 	}
 	if candidate.Stats.ExternalStop != ExternalStopQueueBrake {
 		t.Fatalf("external stop = %v, want queue_brake", candidate.Stats.ExternalStop)
@@ -135,11 +132,10 @@ func TestClosedIntakeLeavesThePoolUntouched(t *testing.T) {
 	}
 }
 
-// TestClosedIntakeSkipsWaitedAdmissionsWithoutPreparingThem covers the wait
-// branch: a message admitted during the slot still reaches the build through
-// Next, and the closed intake answers it with a skip recorded from the
-// snapshot's reference alone — no parse, no prewarm, no consumed batch.
-func TestClosedIntakeSkipsWaitedAdmissionsWithoutPreparingThem(t *testing.T) {
+// TestClosedIntakeLeavesWaitedAdmissionsPooled covers the wait branch: an
+// ordinary message admitted during the slot does not reach a build whose intake
+// is closed — no parse, no prewarm, no consumed batch — and stays pooled.
+func TestClosedIntakeLeavesWaitedAdmissionsPooled(t *testing.T) {
 	req, pool, source := brakeClosedFixture(t, 0)
 	preAdmitted := uint32(len(req.Externals))
 	waitUntil := time.Now().Add(250 * time.Millisecond)
@@ -168,16 +164,72 @@ func TestClosedIntakeSkipsWaitedAdmissionsWithoutPreparingThem(t *testing.T) {
 			t.Fatalf("external stop = %v, want queue_brake", built.candidate.Stats.ExternalStop)
 		}
 		// The pre-admitted batch counts as before; the waited admission must
-		// not — it was skipped from its snapshot without entering processing.
+		// not — it never entered processing.
 		if built.candidate.Stats.ExternalBatches != 1 {
 			t.Fatalf("batches = %d, want only the pre-admitted one", built.candidate.Stats.ExternalBatches)
 		}
-		if built.candidate.Stats.ExternalSkippedLimit != preAdmitted+1 {
-			t.Fatalf("skips = %d, want pre-admitted %d plus the one waited admission",
+		if built.candidate.Stats.ExternalSkippedLimit != preAdmitted {
+			t.Fatalf("skips = %d, want only the pre-admitted %d",
 				built.candidate.Stats.ExternalSkippedLimit, preAdmitted)
+		}
+		if taken, pooled := source.taken.Load(), pool.Stats().Pooled; taken != 0 || pooled != 1 {
+			t.Fatalf("taken %d messages with %d still pooled, want the admission left alone", taken, pooled)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("closed-intake collation did not finish")
+	}
+}
+
+// TestClosedIntakeTakesHighPriorityExternals covers the exemption: a message
+// from a high-priority custom-overlay sender is collated over a queue past the
+// brake, whether it was ready before the build or arrives while it waits, and the
+// ordinary messages beside it stay in the pool.
+func TestClosedIntakeTakesHighPriorityExternals(t *testing.T) {
+	for _, waited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("waited=%v", waited), func(t *testing.T) {
+			const ordinary = 3
+			req, pool, source := brakeClosedFixture(t, ordinary)
+			req.Externals = nil
+			message, err := tlb.ToCell(&tlb.ExternalMessage{
+				DstAddr: predecessorAddress(0x11),
+				Body:    cell.BeginCell().MustStoreUInt(0x9400, 64).EndCell(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			admit := func() {
+				if _, addErr := pool.AddExternal(
+					len(message.ToBOC()), message, nil, msgpool.ExternalPriorityHigh,
+				); addErr != nil {
+					t.Error(addErr)
+				}
+			}
+
+			var waitUntil time.Time
+			if waited {
+				waitUntil = time.Now().Add(250 * time.Millisecond)
+				timer := time.AfterFunc(40*time.Millisecond, admit)
+				defer timer.Stop()
+			} else {
+				admit()
+			}
+			candidate, _, err := testBuilder().buildShardWithReadyExternals(
+				t.Context(), req, source, waitUntil, waitUntil, 4, time.Time{}, time.Time{},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if candidate.Stats.ExternalIncluded != 1 || candidate.Stats.ExternalSkippedLimit != 0 {
+				t.Fatalf("closed intake stats = %+v, want the high-priority message included", candidate.Stats)
+			}
+			if taken := source.taken.Load(); taken != 1 {
+				t.Fatalf("took %d messages, want only the high-priority one", taken)
+			}
+			if ready := pool.SelectForBlock(targetShardIdent(req.Shard), 0); len(ready) != ordinary+1 {
+				t.Fatalf("pool offers %d messages, want the %d ordinary ones and the unreported one", len(ready), ordinary)
+			}
+		})
 	}
 }
 
@@ -196,8 +248,8 @@ func TestOpenIntakeStillConsumesReadyExternals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if take, _ := source.calls(); take == 0 {
-		t.Fatal("an open intake never called TakeReady")
+	if source.taken.Load() == 0 {
+		t.Fatal("an open intake took nothing")
 	}
 	if candidate.Stats.ExternalIncluded != 1 {
 		t.Fatalf("open intake included %d externals, want 1", candidate.Stats.ExternalIncluded)

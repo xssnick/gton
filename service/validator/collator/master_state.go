@@ -409,13 +409,20 @@ func deriveMasterConfigTransition(
 		return masterConfigTransition{}, fmt.Errorf("%w: configuration parameter 0 is malformed", ErrInvalidInput)
 	}
 	if addressErr == nil && !bytes.Equal(requestedAddr, currentAddr) {
-		candidateRoot, fetchErr := masterConfigRootFromAccounts(accounts, requestedAddr)
-		// The current valid configuration is retained when the newly requested
-		// contract is absent or does not hold a valid config.
-		if fetchErr == nil && validateMasterConfigData(candidateRoot, requestedAddr, oldRoot, false) == nil {
-			root = candidateRoot
-			nextAddr = requestedAddr
+		// Installing the current contract's config instead would leave parameter 0
+		// different from the state's config address, which the reference rejects
+		// (ValidateQuery::check_config_update, relax_par0=false).
+		root, err = masterConfigRootFromAccounts(accounts, requestedAddr)
+		if isMissingKey(err) {
+			return masterConfigTransition{}, fmt.Errorf("%w: requested configuration contract %x is absent", ErrInvalidInput, requestedAddr)
 		}
+		if err != nil {
+			return masterConfigTransition{}, fmt.Errorf("requested configuration contract: %w", err)
+		}
+		if err = validateMasterConfigData(root, requestedAddr, oldRoot, false); err != nil {
+			return masterConfigTransition{}, fmt.Errorf("requested configuration contract: %w", err)
+		}
+		nextAddr = requestedAddr
 	}
 
 	// The gate is deliberately narrow: same root cell and same contract address.

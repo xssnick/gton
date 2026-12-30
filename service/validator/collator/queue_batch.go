@@ -384,7 +384,7 @@ func traceQueuedMessageClosure(msg *cell.Slice) error {
 	// the parse, so a stray pruned branch there would fail this collation over an
 	// entry every other node takes.
 	if extraRoot != nil {
-		if err = validateQueuedExtraCurrencies(extraRoot.AsDict(32)); err != nil {
+		if err = validateExtraCurrencies(extraRoot.AsDict(32)); err != nil {
 			return fmt.Errorf("%w: walk queued message extra currencies: %v", ErrInvalidInput, err)
 		}
 	}

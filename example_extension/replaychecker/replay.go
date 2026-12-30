@@ -544,11 +544,15 @@ func (v *replayValidator) validateAccountBlock(masterSeqno uint32, previous []*s
 
 	// Seed the storage stat from the cross-block LRU only when the cached entry
 	// matches this account's PRE-state hash exactly (so a stale entry is simply
-	// ignored). SAFETY: tvm only validates a supplied stat against the account's
-	// StorageExtra dict hash for global version >= 11 non-masterchain large
-	// accounts; for masterchain/small accounts it does not, so the exact
-	// pre-state-hash gate is what keeps the seed sound.
+	// ignored). The cache holds only dictionaries whose hash the account stores,
+	// and tvm checks the seed against it. Within the block NextAccount carries
+	// the stat.
 	accountStorageStat := v.storageStats.get(block.ID.Workchain, account.Account, preStateHash)
+	if accountStorageStat != nil {
+		if err = execCtx.block.BindAccountStorageStat(current, accountStorageStat); err != nil {
+			return 0, 0, fmt.Errorf("bind storage stat of account %s: %w", addr.StringRaw(), err)
+		}
+	}
 
 	var total time.Duration
 	var txCount int
@@ -557,8 +561,7 @@ func (v *replayValidator) validateAccountBlock(masterSeqno uint32, previous []*s
 	for _, tx := range account.Txs {
 		txCount++
 		opts := tvm.TransactionOptions{
-			LogicalTime:        int64(tx.Parsed.LT),
-			AccountStorageStat: accountStorageStat,
+			LogicalTime: int64(tx.Parsed.LT),
 		}
 
 		var (

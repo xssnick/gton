@@ -35,9 +35,8 @@ func TestHandleQUICMessageRewrapsCertifiedPlumtreeRelay(t *testing.T) {
 		int32(now.Add(time.Hour).Unix()),
 	)
 	if err := node.SetFastSyncOverlays(FastSyncState{
-		Roster:                     roster,
-		Registry:                   &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{relayID: {}, node.localID: {}}},
-		MasterchainPlumtreeEnabled: true,
+		Roster:   roster,
+		Registry: &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{relayID: {}, node.localID: {}}},
 	}); err != nil {
 		t.Fatalf("create FastSync overlay: %v", err)
 	}

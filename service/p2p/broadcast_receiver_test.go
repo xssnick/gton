@@ -395,6 +395,7 @@ func TestReceivedBroadcastMetricsUseCommonDirection(t *testing.T) {
 		ImmediatePeerID: rosterPeer.id[:],
 		BroadcastID:     testPeerID("metric-roster-broadcast").Bytes(),
 		Delivery:        overlay.BroadcastDeliverySimple,
+		Trusted:         true,
 		Payload:         payload,
 	}); disposition != overlay.BroadcastDispositionAcceptAndRelay {
 		t.Fatalf("handle roster broadcast disposition: %v", disposition)
@@ -405,6 +406,7 @@ func TestReceivedBroadcastMetricsUseCommonDirection(t *testing.T) {
 		ImmediatePeerID: unlistedPeerID[:],
 		BroadcastID:     testPeerID("metric-unlisted-broadcast").Bytes(),
 		Delivery:        overlay.BroadcastDeliverySimple,
+		Trusted:         true,
 		Payload:         payload,
 	}); disposition != overlay.BroadcastDispositionAcceptAndRelay {
 		t.Fatalf("handle unlisted broadcast disposition: %v", disposition)
@@ -463,6 +465,7 @@ func TestReceivedPublicSimpleBroadcastDoesNotEnterAppQueue(t *testing.T) {
 		ImmediatePeerID: testPeerID("raw-payload-unlisted-peer").Bytes(),
 		BroadcastID:     testPeerID("raw-payload-broadcast").Bytes(),
 		Delivery:        overlay.BroadcastDeliverySimple,
+		Trusted:         true,
 		Payload:         payload,
 	})
 	if disposition != overlay.BroadcastDispositionAcceptAndRelay {

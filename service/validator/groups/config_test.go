@@ -3,7 +3,6 @@ package groups
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"math"
 	"math/big"
 	"reflect"
@@ -101,6 +100,9 @@ func TestParseConfigDefaultsAndValidatorSetFallbacks(t *testing.T) {
 
 func TestParseConfigConsensusCandidateLimits(t *testing.T) {
 	tests := []testConsensusLimitsCase{
+		{name: "v1", constructor: 0xd6, wantBlock: 101, wantCollated: 201},
+		{name: "v2", constructor: 0xd7, wantBlock: 102, wantCollated: 202},
+		{name: "v3", constructor: 0xd8, wantBlock: 103, wantCollated: 203},
 		{name: "v4", constructor: 0xd9, wantBlock: 104, wantCollated: 204},
 	}
 	current := buildTestValidatorSet(t, []testValidatorWire{{
@@ -142,26 +144,6 @@ func TestParseConfigFullCollatedCapability(t *testing.T) {
 		if err != nil || cfg.FullCollatedData != (caps&(1<<9) != 0) {
 			t.Fatalf("capabilities %#x: cfg %v, err %v", caps, cfg, err)
 		}
-	}
-}
-
-// Parameter 29 survives only as the carrier of the two candidate size limits;
-// the catchain-era constructors that preceded consensus_config_v4 are refused
-// outright rather than parsed for their limits, so a chain this node cannot
-// validate fails at the config rather than somewhere further in.
-func TestParseConfigRejectsPreV4ConsensusConstructors(t *testing.T) {
-	current := buildTestValidatorSet(t, []testValidatorWire{{index: 0, key: groupTestBytes(1), weight: 1}}, false, 0)
-	for _, constructor := range []uint64{0xd6, 0xd7, 0xd8} {
-		t.Run(fmt.Sprintf("%02x", constructor), func(t *testing.T) {
-			_, err := ParseConfig(buildTestConfig(t, map[uint32]*cell.Cell{
-				configParamConsensus:         buildTestConsensusLimits(constructor, 101, 201),
-				configParamCurrentValidators: current,
-			}))
-			want := fmt.Sprintf("unsupported constructor #%02x", constructor)
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("ParseConfig error = %v, want substring %q", err, want)
-			}
-		})
 	}
 }
 
@@ -582,13 +564,13 @@ func TestParseConfig30SimplexVersions(t *testing.T) {
 }
 
 // The #21 constructor is a different schema and is not interpreted as #22.
-func TestParseConfig30RejectsLegacySimplexV1(t *testing.T) {
+func TestParseConfig30UsesDefaultsForLegacySimplexV1(t *testing.T) {
 	legacy := cell.BeginCell().
 		MustStoreUInt(0x21, 8).
 		MustStoreUInt(0x55, 7).
-		MustStoreBoolBit(true).
+		MustStoreBoolBit(false).
 		MustStoreUInt(100, 32).
-		MustStoreUInt(4, 32).
+		MustStoreUInt(9, 32).
 		MustStoreUInt(500, 32).
 		MustStoreUInt(6, 32).
 		EndCell()
@@ -599,12 +581,33 @@ func TestParseConfig30RejectsLegacySimplexV1(t *testing.T) {
 		EndCell()
 	current := buildTestValidatorSet(t, []testValidatorWire{{index: 0, key: groupTestBytes(1), weight: 1}}, false, 0)
 
+	config, err := ParseConfig(buildTestConfig(t, map[uint32]*cell.Cell{
+		configParamNewConsensus:      config30,
+		configParamCurrentValidators: current,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The v1 record must act exactly like the absent shard entry next to it.
+	if masterchain, shard := config.NewConsensus.ForWorkchain(-1), config.NewConsensus.ForWorkchain(0); !reflect.DeepEqual(masterchain, shard) {
+		t.Fatalf("simplex v1 config = %+v, want defaults %+v", masterchain, shard)
+	}
+}
+
+func TestParseConfig30RejectsUnknownSimplexConstructor(t *testing.T) {
+	config30 := cell.BeginCell().
+		MustStoreUInt(0x10, 8).
+		MustStoreMaybeRef(cell.BeginCell().MustStoreUInt(0x23, 8).EndCell()).
+		MustStoreMaybeRef(nil).
+		EndCell()
+	current := buildTestValidatorSet(t, []testValidatorWire{{index: 0, key: groupTestBytes(1), weight: 1}}, false, 0)
+
 	_, err := ParseConfig(buildTestConfig(t, map[uint32]*cell.Cell{
 		configParamNewConsensus:      config30,
 		configParamCurrentValidators: current,
 	}))
-	if err == nil || !strings.Contains(err.Error(), "unsupported constructor #21") {
-		t.Fatalf("ParseConfig error = %v, want unsupported constructor #21", err)
+	if err == nil || !strings.Contains(err.Error(), "unsupported constructor #23") {
+		t.Fatalf("ParseConfig error = %v, want unsupported constructor #23", err)
 	}
 }
 

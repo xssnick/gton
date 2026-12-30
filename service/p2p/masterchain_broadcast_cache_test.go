@@ -116,8 +116,8 @@ func TestDownloadNextBlockFullUsesMasterchainBroadcastCacheBeforeOverlay(t *test
 	if err != nil {
 		t.Fatalf("next block description: %v", err)
 	}
-	if !desc.Equals(&broadcast.ID) {
-		t.Fatalf("description = %s, want %s", storage.FormatBlockRef(desc), storage.FormatBlockRef(broadcast.ID))
+	if !desc.ID.Equals(&broadcast.ID) {
+		t.Fatalf("description = %s, want %s", storage.FormatBlockRef(desc.ID), storage.FormatBlockRef(broadcast.ID))
 	}
 }
 

@@ -69,17 +69,10 @@ func (b *Builder) BuildMaster(ctx context.Context, req MasterRequest) (*Candidat
 	if err := validateCollationRequest(&common); err != nil {
 		return nil, err
 	}
-	if req.Config.globalVersion >= 17 {
-		if req.GlobalBalance == nil {
-			return nil, fmt.Errorf("%w: GV17 requires a global balance calculator", ErrInvalidInput)
-		}
-		var err error
-		req.previousGlobalBalance, err = req.GlobalBalance.CalculateGlobalBalance(ctx, req.Previous, req.Config.globalVersion)
-		if err != nil {
-			return nil, fmt.Errorf("calculate previous global balance: %w", err)
-		}
+	if err := req.loadPreviousGlobalBalance(ctx); err != nil {
+		return nil, err
 	}
-	candidate, err := retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	candidate, err := retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		return b.buildMasterAttempt(ctx, req, attempt)
 	})
 	if err != nil {
@@ -90,6 +83,26 @@ func (b *Builder) BuildMaster(ctx context.Context, req MasterRequest) (*Candidat
 	}
 
 	return candidate, nil
+}
+
+// loadPreviousGlobalBalance computes the balance the new masterchain state
+// continues from. Every master build entry point calls it once, before its
+// attempts: the value depends on the predecessor alone.
+func (r *MasterRequest) loadPreviousGlobalBalance(ctx context.Context) error {
+	if r.Config.globalVersion < 17 {
+		return nil
+	}
+	if r.GlobalBalance == nil {
+		return fmt.Errorf("%w: GV17 requires a global balance calculator", ErrInvalidInput)
+	}
+
+	var err error
+	r.previousGlobalBalance, err = r.GlobalBalance.CalculateGlobalBalance(ctx, r.Previous, r.Config.globalVersion)
+	if err != nil {
+		return fmt.Errorf("calculate previous global balance: %w", err)
+	}
+
+	return nil
 }
 
 func (b *Builder) buildMasterAttempt(ctx context.Context, req MasterRequest, attempt collationAttempt) (*Candidate, error) {
@@ -105,7 +118,7 @@ func (b *Builder) buildMasterAttempt(ctx context.Context, req MasterRequest, att
 	defer func() {
 		timer.stop()
 	}()
-	if !attempt.skipExternals() {
+	if !attempt.skipExternals() && !req.SkipExternals {
 		if err = c.processExternals(); err != nil {
 			return nil, err
 		}
@@ -128,7 +141,7 @@ func (b *Builder) prepareMasterPhases(
 	req.Dispatch.AttemptIndex = uint32(attempt.index)
 	c, err := b.prepareMaster(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, collationPrepareError{err: err}
 	}
 	c.limits.applyAttempt(attempt)
 	if err = c.limits.addProof(c.outQueue.RootCell()); err != nil {
@@ -368,7 +381,6 @@ func (b *Builder) prepareMaster(ctx context.Context, req MasterRequest) (*collat
 		BlockLT:       int64(header.StartLt),
 		RandSeed:      req.RandSeed[:],
 		PrevBlocks:    prevBlocks,
-		GlobalID:      oldState.GlobalID,
 		Libraries:     executionLibraries,
 	})
 	if err != nil {
@@ -424,7 +436,6 @@ func (b *Builder) prepareMaster(ctx context.Context, req MasterRequest) (*collat
 		dispatchSourceCount: 1,
 		blockCtx:            blockCtx,
 		limits:              newBlockLimitStatus(limits, header.StartLt, usage, storageCells, storageProofCells, compactUpdate),
-		hardLTDelta:         limits.ltDelta[3],
 		queueInfo:           queueInfo,
 		queueSize:           queueSize,
 		dispatchQueue:       dispatchQueue,
@@ -1001,9 +1012,8 @@ func (c *collation) processMasterTickTock(tock bool) error {
 		}
 
 		result, emulateErr := c.builder.machine.EmulateTickTockTransaction(c.blockCtx, lane.current, tock, tvm.TransactionOptions{
-			LogicalTime:        int64(transactionLT),
-			AccountStorageStat: lane.storageStat,
-			OnCellLoad:         c.recordExecutionRead,
+			LogicalTime: int64(transactionLT),
+			OnCellLoad:  c.recordExecutionRead,
 		})
 		if emulateErr != nil {
 			return fmt.Errorf("execute %s transaction for %x: %w", tickTockName(tock), accountID, emulateErr)
@@ -1108,9 +1118,8 @@ func (c *collation) processMasterSpecial(amount tlb.CurrencyCollection, destinat
 		return nil, fmt.Errorf("%w: special transaction logical time overflow", ErrInvalidInput)
 	}
 	result, err := c.builder.machine.EmulateTransaction(c.blockCtx, lane.current, prepared, tvm.TransactionOptions{
-		LogicalTime:        int64(transactionLT),
-		AccountStorageStat: lane.storageStat,
-		OnCellLoad:         c.recordExecutionRead,
+		LogicalTime: int64(transactionLT),
+		OnCellLoad:  c.recordExecutionRead,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("execute system message: %w", err)

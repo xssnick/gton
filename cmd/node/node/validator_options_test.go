@@ -3,12 +3,24 @@ package node
 import (
 	"bytes"
 	"crypto/ed25519"
+	"slices"
 	"testing"
 	"time"
 
 	nodeconfig "github.com/xssnick/gton/cmd/node/config"
+	"github.com/xssnick/gton/service/validator"
+	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/keyring"
+	"github.com/xssnick/gton/service/validator/msgpool"
 )
+
+func TestConfigureCollatorIDsRejectsZeroID(t *testing.T) {
+	for _, field := range []string{"validator.collators", "validator.register_collators"} {
+		if _, err := configureCollatorIDs(field, [][]byte{bytes.Repeat([]byte{1}, 32), make([]byte, 32)}); err == nil {
+			t.Fatalf("%s accepted a zero ADNL ID", field)
+		}
+	}
+}
 
 func TestValidateValidatorADNL(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
@@ -50,7 +62,7 @@ func TestValidateValidatorADNL(t *testing.T) {
 func TestConfigureValidatorDisabled(t *testing.T) {
 	t.Parallel()
 
-	opts, err := configureValidator(nodeconfig.Validator{}, 3)
+	opts, err := configureValidator(nodeconfig.Validator{}, validator.SharedRuntimeOptions{Groups: groups.TrackerOptions{MaximalVerticalSeqno: 3}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,6 +79,7 @@ func TestConfigureValidatorControl(t *testing.T) {
 
 	serverSeed := bytes.Repeat([]byte{0x31}, ed25519.SeedSize)
 	clientID := bytes.Repeat([]byte{0x32}, 32)
+	rotations := []groups.UnsafeRotationRule{{FromMasterchainSeqno: 100, CatchainSeqno: 7, ID: 1}}
 	opts, err := configureValidator(nodeconfig.Validator{
 		Enabled: true,
 		Control: nodeconfig.ValidatorControl{
@@ -77,7 +90,10 @@ func TestConfigureValidatorControl(t *testing.T) {
 				Permissions: 15,
 			}},
 		},
-	}, 3)
+	}, validator.SharedRuntimeOptions{
+		Groups:   groups.TrackerOptions{MaximalVerticalSeqno: 3, UnsafeRotations: rotations},
+		Messages: msgpool.Config{MempoolLimit: 20000},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +102,12 @@ func TestConfigureValidatorControl(t *testing.T) {
 	}
 	if opts.Runtime.Groups.MaximalVerticalSeqno != 3 {
 		t.Fatalf("maximal vertical seqno = %d, want 3", opts.Runtime.Groups.MaximalVerticalSeqno)
+	}
+	if !slices.Equal(opts.Runtime.Groups.UnsafeRotations, rotations) {
+		t.Fatalf("unsafe rotations = %+v, want %+v", opts.Runtime.Groups.UnsafeRotations, rotations)
+	}
+	if opts.Runtime.Messages.MempoolLimit != 20000 {
+		t.Fatalf("mempool limit = %d, want 20000", opts.Runtime.Messages.MempoolLimit)
 	}
 	if opts.Extension.Keys != nil {
 		t.Fatal("validator signing keys must be loaded from storage after it is opened")
@@ -119,7 +141,7 @@ func TestConfigureValidatorRejectsInvalidControl(t *testing.T) {
 	}
 
 	for i := range tests {
-		if _, err := configureValidator(tests[i], 3); err == nil {
+		if _, err := configureValidator(tests[i], validator.SharedRuntimeOptions{Groups: groups.TrackerOptions{MaximalVerticalSeqno: 3}}); err == nil {
 			t.Fatalf("invalid validator control config %d was accepted", i)
 		}
 	}

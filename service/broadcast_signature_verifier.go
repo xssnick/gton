@@ -63,6 +63,8 @@ type broadcastValidatorCache struct {
 	entries          map[broadcastValidatorCacheKey]*blockproof.PreparedValidatorSet
 	verifiedFinality map[broadcastFinalityCacheKey]struct{}
 	shardTopView     *shardTopValidationView
+	// shardTopViewAdvanced wakes the shard description processor.
+	shardTopViewAdvanced chan struct{}
 }
 
 func (c *broadcastValidatorCache) getConfig() (broadcastValidatorConfig, error) {

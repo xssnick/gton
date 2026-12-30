@@ -25,11 +25,10 @@ func TestProtectedRegistryReconcilesRolesAndValidatorsInPlace(t *testing.T) {
 	client := testPeerID("registry client")
 	root := fastSyncOverlayTestValidator(0x31, testPeerID("registry validator"))
 	state := FastSyncState{
-		Roster:                     NewFastSyncValidatorRoster(nil, []FastSyncValidator{root}, nil),
-		MasterchainUnixTime:        uint32(now.Unix()),
-		PublicWarmupPeriod:         10 * time.Minute,
-		Registry:                   &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{n.localID: {}, client: {}}, Addresses: addresses},
-		MasterchainPlumtreeEnabled: true,
+		Roster:              NewFastSyncValidatorRoster(nil, []FastSyncValidator{root}, nil),
+		MasterchainUnixTime: uint32(now.Unix()),
+		PublicWarmupPeriod:  10 * time.Minute,
+		Registry:            &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{n.localID: {}, client: {}}, Addresses: addresses},
 	}
 	if err := n.SetFastSyncOverlays(state); err != nil {
 		t.Fatal(err)
@@ -283,6 +282,39 @@ func TestProtectedRegistryPrimaryIdentityWithDedicatedValidatorNetwork(t *testin
 	}
 	if len(n.privateNetwork.fastSyncSubscriptions) != 0 {
 		t.Fatal("a registry role for the primary identity authorized the dedicated validator key")
+	}
+}
+
+func TestProtectedPlumtreeUsesLocalCollatorIdentity(t *testing.T) {
+	n, err := New(privateNetworkTestOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.EnterOffline("test complete"); waitForNodeStop(t, n) })
+	n.zeroStateFileHash = make([]byte, PeerIDSize)
+	n.collatorADNLID = n.privateNetwork.localID
+	state := FastSyncState{
+		Registry: &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{
+			n.localID: {}, n.collatorADNLID: {},
+		}},
+	}
+	if err = n.SetFastSyncOverlays(state); err != nil {
+		t.Fatal(err)
+	}
+	for _, network := range []*Node{n, n.privateNetwork} {
+		sub := network.fastSyncSubscriptions[FastSyncShard{Workchain: -1, Shard: topShard}]
+		if sub == nil || sub.fastSync.spec.localValidator {
+			t.Fatal("expected a protected overlay for each non-validator identity")
+		}
+		node, err := sub.fastSync.peers.LocalNode(time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		collator := network.localID == n.collatorADNLID
+		if (node.Flags&overlayMemberDoNotReceivePlumtreeBroadcasts != 0) != collator ||
+			sub.fastSync.declinesPlumtreeBroadcasts() != collator {
+			t.Fatalf("collator=%t: announced flags=%d, declines=%t", collator, node.Flags, sub.fastSync.declinesPlumtreeBroadcasts())
+		}
 	}
 }
 

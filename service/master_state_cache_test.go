@@ -453,12 +453,25 @@ func testMonitorMasterStateWithoutWorkchainConfig(t *testing.T, block ton.BlockI
 	}
 }
 
-func testMonitorMasterInfo(t testing.TB, keyBlock ton.BlockIDExt, afterKeyBlock bool) *cell.Cell {
+func testMonitorMasterInfo(t testing.TB, keyBlock ton.BlockIDExt, afterKeyBlock bool, oldBlocks ...ton.BlockIDExt) *cell.Cell {
 	t.Helper()
 
 	prevBlocks, err := cell.NewAugDict(32, testMonitorOldMcBlocksAugmentation{})
 	if err != nil {
 		t.Fatalf("create old mc blocks dict: %v", err)
+	}
+	for _, block := range oldBlocks {
+		ref, err := tlb.ToCell(&tlb.KeyExtBlkRef{BlkRef: tlb.ExtBlkRef{
+			SeqNo:    block.SeqNo,
+			RootHash: block.RootHash,
+			FileHash: block.FileHash,
+		}})
+		if err != nil {
+			t.Fatalf("build old mc block ref: %v", err)
+		}
+		if err = prevBlocks.SetIntKey(new(big.Int).SetUint64(uint64(block.SeqNo)), ref); err != nil {
+			t.Fatalf("store old mc block: %v", err)
+		}
 	}
 	prevBlocksCell, err := prevBlocks.ToCell()
 	if err != nil {

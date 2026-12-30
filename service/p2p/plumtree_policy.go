@@ -30,8 +30,21 @@ func NewPlumtreePolicy(authorizedKeys []PeerID) PlumtreePolicy {
 	}
 }
 
+// SetPlumtreePolicy installs the validator keys on every public overlay. Their
+// ordinary receivers trust the same sources, as the reference update_validators
+// sets one rule for all broadcast kinds.
 func (n *Node) SetPlumtreePolicy(policy PlumtreePolicy) {
+	keys := policy.receiverKeys()
+
+	// Subscriptions are created under this lock, so none can keep older keys.
+	n.subscriptionsMx.Lock()
 	n.plumtreePolicy.Store(&policy)
+	for _, sub := range n.subscriptions {
+		if sub.spec.servesPublicIngress() {
+			sub.broadcastReceiver.SetAuthorizedKeys(keys)
+		}
+	}
+	n.subscriptionsMx.Unlock()
 
 	if len(policy.authorizedKeys) > 0 {
 		n.plumtreePolicyLogOnce.Do(func() {
@@ -40,6 +53,14 @@ func (n *Node) SetPlumtreePolicy(policy PlumtreePolicy) {
 				Msg("loaded Plumtree broadcast policy")
 		})
 	}
+}
+
+func (p PlumtreePolicy) receiverKeys() map[string]uint32 {
+	keys := make(map[string]uint32, len(p.authorizedKeys))
+	for id := range p.authorizedKeys {
+		keys[string(id[:])] = maxOverlayPayloadSize
+	}
+	return keys
 }
 
 func (p PlumtreePolicy) authorizes(id PeerID, size uint32) bool {

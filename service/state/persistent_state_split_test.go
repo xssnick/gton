@@ -171,6 +171,26 @@ func TestSplitPersistentStateHeaderProvesEmptyPrefixes(t *testing.T) {
 	}
 }
 
+func TestSplitPersistentStateWithoutAccountsKeepsHeader(t *testing.T) {
+	block := ton.BlockIDExt{
+		Workchain: 0,
+		Shard:     int64(-1 << 63),
+		SeqNo:     42,
+	}
+	root := mustTestPersistentStateSplitRoot(t, block)
+
+	parts, err := SplitPersistentState(block, root, 2)
+	if err != nil {
+		t.Fatalf("split persistent state: %v", err)
+	}
+	if len(parts) != 1 || parts[0].Kind != PersistentStatePartSplitHeader || parts[0].EffectiveShard != block.Shard {
+		t.Fatalf("parts = %+v, want the header only", parts)
+	}
+	if _, err = cell.UnwrapProofVirtualized(parts[0].Root, root.Hash()); err != nil {
+		t.Fatalf("unwrap split header proof: %v", err)
+	}
+}
+
 func mustTestPersistentStateSplitRoot(t *testing.T, block ton.BlockIDExt, accountIDs ...*big.Int) *cell.Cell {
 	t.Helper()
 

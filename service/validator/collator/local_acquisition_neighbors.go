@@ -20,7 +20,7 @@ import (
 type localAcquiredMessages struct {
 	cut        *msgpool.Cut
 	neighbors  []Neighbor
-	shardEndLT tlb.ShardEndLTFunc
+	shardEndLT ShardEndLTSource
 	proofs     FullCollatedProofProvider
 }
 
@@ -320,6 +320,8 @@ func prepareShardNeighborQueues(
 // the inbound view for our own shard must come from the exact predecessor. The
 // masterchain can additionally keep both child descriptors after the first
 // merged block; those message views are replaced by the merged predecessor.
+// After a split it can keep the parent while our chain is already past its first
+// child block. The parent view then stays, for the sibling half of its queue.
 func effectiveShardMessageViews(
 	target msgpool.ShardIdent,
 	previous []PreviousBlock,
@@ -330,14 +332,20 @@ func effectiveShardMessageViews(
 	}
 
 	children := 0
+	hasRegisteredParent := false
 	for source := range registered {
-		if source.Workchain == target.Workchain &&
-			sharddomain.IsDirectChild(int64(target.Shard), int64(source.Shard)) {
+		if source.Workchain != target.Workchain {
+			continue
+		}
+		if sharddomain.IsDirectChild(int64(target.Shard), int64(source.Shard)) {
 			children++
+		}
+		if sharddomain.IsDirectChild(int64(source.Shard), int64(target.Shard)) {
+			hasRegisteredParent = true
 		}
 	}
 	_, hasRegisteredTarget := registered[target]
-	if !hasRegisteredTarget && children != 2 {
+	if !hasRegisteredTarget && !hasRegisteredParent && children != 2 {
 		return registered
 	}
 
@@ -884,6 +892,7 @@ func (a *LocalAcquisition) cutViews(
 			candidateSources = append(candidateSources, source)
 		}
 	}
+	_, destinationViewed := views[destination]
 	sources := make(map[msgpool.ShardIdent]msgpool.CutSource, len(views))
 	for source, view := range views {
 		if _, skipped := omit[source]; skipped {
@@ -929,7 +938,13 @@ func (a *LocalAcquisition) cutViews(
 				return nil, fmt.Errorf("pin seeded internal-message source: %w", err)
 			}
 		}
-		sources[source] = msgpool.CutSource{Visible: ref}
+		selection := msgpool.CutSource{Visible: ref}
+		if view.siblingCut != nil && destinationViewed {
+			// Our own predecessor already carries what is left of our half of the
+			// ancestor queue, so the ancestor contributes only the sibling half.
+			selection.CurrentIn = &view.siblingCut.sibling
+		}
+		sources[source] = selection
 	}
 	limit := internalCutPageSize
 	if a.accountPrewarmer != nil {
@@ -1098,11 +1113,12 @@ func (p *localFullProofProvider) BuildFullCollatedProofs(
 	ctx context.Context,
 	request FullCollatedProofRequest,
 ) (FullCollatedProofs, error) {
-	// Every call after the first is a size-limit retry of the same block, and a
+	// Every call after the first is another attempt at the same block, and a
 	// read set only grows: walked again, these views would also prove the
-	// earlier attempt's deeper queue walk, the collated bytes the retry exists
-	// to shed. The reference repeats with a new Collator (collator.cpp:359-364)
-	// whose neighbour proof builders start empty (collator.cpp:1052).
+	// earlier attempt's deeper queue walk, the collated bytes a retry after an
+	// overflow exists to shed. The reference repeats with a new Collator
+	// (collator.cpp:359-364) whose neighbour proof builders start empty
+	// (collator.cpp:1052).
 	if p.traced {
 		if err := p.rebuildTracedViews(); err != nil {
 			return FullCollatedProofs{}, err
@@ -1213,7 +1229,7 @@ func (a *LocalAcquisition) historicalShardEndLT(
 	collated *verifiedCollatedData,
 	nextRegistry *ShardRegistry,
 	mode acquisitionReadMode,
-) (tlb.ShardEndLTFunc, error) {
+) (ShardEndLTSource, error) {
 	seqnos := map[uint32]struct{}{current.context.ID.SeqNo: {}}
 	nextSeqno := current.context.ID.SeqNo + 1
 	if nextRegistry != nil {
@@ -1304,21 +1320,22 @@ func (a *LocalAcquisition) historicalShardEndLT(
 		history[seqno] = historicalView{genLT: genLT, shards: shardEndLTs(registry)}
 	}
 
-	return func(mcSeqno uint32, workchain int32, prefix uint64) uint64 {
+	return func(mcSeqno uint32, workchain int32, prefix uint64) (uint64, error) {
 		view, exists := history[frontierSeqno(mcSeqno)]
 		if !exists {
-			return 0
+			return 0, fmt.Errorf("%w: masterchain block %d is not loaded for the end lt of shard %d:%016x",
+				ErrInvalidInput, mcSeqno, workchain, prefix)
 		}
 		if workchain == masterchainWorkchainID {
-			return view.genLT
+			return view.genLT, nil
 		}
 		for i := range view.shards {
 			if view.shards[i].shard.Contains(workchain, prefix) {
-				return view.shards[i].endLT
+				return view.shards[i].endLT, nil
 			}
 		}
 
-		return 0
+		return 0, nil
 	}, nil
 }
 

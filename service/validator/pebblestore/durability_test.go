@@ -20,11 +20,11 @@ import (
 
 // THE CLASSIFICATION, enumerated. Own votes, delegation authorizations and key
 // material constrain what this node may sign after restart and remain synced.
-// Network-recoverable data and progress cursors use NoSync; losing their latest
-// WAL or candidate-pack tail costs replay or re-fetching. The collator
-// candidate marker is the one explicit exception: losing it can permit a
-// second candidate for an expired slot, a risk accepted to remove fsync from
-// the block path.
+// Network-recoverable data uses NoSync; losing its latest WAL or candidate-pack
+// tail costs replay or re-fetching. The pool cursor and the collator candidate
+// marker are not fsynced either, but survive a killed process: losing them in a
+// machine failure can permit a second candidate for an expired slot, a risk
+// accepted to remove fsync from the block path.
 //
 // This test is the gate on that line. The zero value of durabilityClass is already
 // the strict one, so nothing becomes unsynced by omission; what this adds is that
@@ -37,15 +37,17 @@ func TestDurabilityClassificationIsExplicit(t *testing.T) {
 	relaxed := map[string]string{
 		"ValidatorStore.SaveCandidate": "the candidate wire: broadcast before it is stored, and held by the " +
 			"2/3 of weight whose votes notarization requires",
-		"CollatorStore.SaveCandidate": "the accepted risk that an abrupt failure may lose the latest " +
-			"expired-slot anti-equivocation marker",
 		"CollatorStore.SaveSession":         "session configuration and progress are reconstructed by the controller",
 		"ValidatorStore.MarkFinalized":      "the authenticated final certificate is replayed or re-fetched",
 		"ValidatorStore.RecordLeaderWindow": "leader-window history is telemetry only",
 		"ValidatorStore.submitSessionAndWait": "an empty session descriptor is recreated before bootstrap; " +
 			"later synced consensus records also flush it",
-		"journal.SaveCertificate":             "a quorum certificate is authenticated network evidence and is re-fetched",
-		"journal.SaveFirstNonAnnouncedWindow": "the pool cursor only suppresses duplicate window notification",
+		"journal.SaveCertificate": "a quorum certificate is authenticated network evidence and is re-fetched",
+	}
+	killSafe := map[string]string{
+		"CollatorStore.SaveCandidate": "the accepted risk that a machine failure may lose the latest " +
+			"expired-slot anti-equivocation marker",
+		"journal.SaveFirstNonAnnouncedWindow": "the pool cursor keeps a restart from announcing a window twice",
 	}
 
 	named := namedDurabilitySites(t)
@@ -66,8 +68,17 @@ func TestDurabilityClassificationIsExplicit(t *testing.T) {
 					site,
 				)
 			}
+		case "processKillSafe":
+			if _, allowed := killSafe[site]; !allowed {
+				t.Errorf("%s commits without waiting for an fsync and is not in this test's list", site)
+			}
 		default:
-			t.Errorf("%s names durability %q, which is not one of the two classes", site, named[site])
+			t.Errorf("%s names durability %q, which is not one of the classes", site, named[site])
+		}
+	}
+	for site := range killSafe {
+		if class := named[site]; class != "processKillSafe" {
+			t.Errorf("%s = %q, want processKillSafe: a killed process would propose or announce twice", site, class)
 		}
 	}
 	for site := range relaxed {
@@ -584,8 +595,8 @@ func TestDurabilitySitesAreReceiverQualified(t *testing.T) {
 		t.Fatalf("ValidatorStore.SaveCandidate = %q (found=%v), want restartRecoverable: the "+
 			"receiver-qualified key is not reaching the site the allowlist exempts", class, found)
 	}
-	if class, found := named["CollatorStore.SaveCandidate"]; !found || class != "restartRecoverable" {
-		t.Fatalf("CollatorStore.SaveCandidate = %q (found=%v), want restartRecoverable: the "+
+	if class, found := named["CollatorStore.SaveCandidate"]; !found || class != "processKillSafe" {
+		t.Fatalf("CollatorStore.SaveCandidate = %q (found=%v), want processKillSafe: the "+
 			"accepted marker-loss policy is no longer explicit", class, found)
 	}
 	if _, found := named["SaveCandidate"]; found {

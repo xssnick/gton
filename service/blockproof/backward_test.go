@@ -125,6 +125,52 @@ func TestMasterStateInfoLastKeyBlockUsesCurrentBlockAfterKeyBlock(t *testing.T) 
 	}
 }
 
+func TestKeyBlockIDsFrom(t *testing.T) {
+	keySeqnos := map[uint32]bool{0: true, 3: true, 8: true, 9: true}
+	var old []testOldMasterBlock
+	for seqno := uint32(0); seqno < 12; seqno++ {
+		old = append(old, testOldMasterBlock{id: testBlockID(-1, seqno), isKey: keySeqnos[seqno]})
+	}
+	master := testBlockID(-1, 12)
+
+	for _, tc := range []struct {
+		name     string
+		keyState bool
+		from     uint32
+		limit    int
+		want     []uint32
+	}{
+		{name: "from start", from: 1, limit: 8, want: []uint32{3, 8, 9}},
+		{name: "inclusive", from: 8, limit: 8, want: []uint32{8, 9}},
+		{name: "limited", from: 1, limit: 2, want: []uint32{3, 8}},
+		{name: "head is key", keyState: true, from: 9, limit: 8, want: []uint32{9, 12}},
+		{name: "head over limit", keyState: true, from: 9, limit: 1, want: []uint32{9}},
+		{name: "after last", from: 10, limit: 8},
+		{name: "after head", keyState: true, from: 13, limit: 8},
+		{name: "maximum seqno", keyState: true, from: ^uint32(0), limit: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info, err := LoadMasterStateInfo(testMasterStateInfoCell(t, tc.keyState, nil, old))
+			if err != nil {
+				t.Fatalf("load master state info: %v", err)
+			}
+
+			blocks, err := info.KeyBlockIDsFrom(master, tc.from, tc.limit)
+			if err != nil {
+				t.Fatalf("list key blocks: %v", err)
+			}
+			if len(blocks) != len(tc.want) {
+				t.Fatalf("key blocks = %v, want seqnos %v", blocks, tc.want)
+			}
+			for i, seqno := range tc.want {
+				if !BlockIDEqual(blocks[i], testBlockID(-1, seqno)) {
+					t.Fatalf("key block %d = %v, want seqno %d", i, blocks[i], seqno)
+				}
+			}
+		})
+	}
+}
+
 func testMasterStateInfoCell(
 	t testing.TB,
 	afterKeyBlock bool,

@@ -345,14 +345,23 @@ func TestMasterchainInfoUsesStoreAndZeroState(t *testing.T) {
 }
 
 func TestSendBocReturnHashChecksAndSendsExternalMessage(t *testing.T) {
-	root := cell.BeginCell().MustStoreUInt(7, 8).EndCell()
 	addr := address.MustParseRawAddr("0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe")
-	network := &testNetwork{
-		root: root,
-		msg:  &tlb.ExternalMessage{DstAddr: addr},
+	msg := &tlb.ExternalMessage{
+		DstAddr:   addr,
+		ImportFee: tlb.MustFromTON("0.1"),
+		Body:      cell.BeginCell().MustStoreUInt(7, 8).EndCell(),
 	}
+	msgRoot, err := tlb.ToCell(msg)
+	if err != nil {
+		t.Fatalf("build external message: %v", err)
+	}
+	normHash := msg.NormalizedHash()
+	if bytes.Equal(msgRoot.Hash(), normHash) {
+		t.Fatal("fixture message is already normalized")
+	}
+
+	network := &testNetwork{root: msgRoot, msg: msg}
 	server := newTestServer()
-	var err error
 	server.messageSender, err = externalmsg.NewSender(externalmsg.SenderOptions{
 		Check:     network.CheckExternalMessage,
 		Broadcast: network.SendCheckedExternalMessage,
@@ -362,14 +371,6 @@ func TestSendBocReturnHashChecksAndSendsExternalMessage(t *testing.T) {
 		t.Fatalf("new sender: %v", err)
 	}
 
-	msgRoot, err := tlb.ToCell(&tlb.ExternalMessage{
-		DstAddr:   addr,
-		ImportFee: tlb.ZeroCoins,
-		Body:      cell.BeginCell().EndCell(),
-	})
-	if err != nil {
-		t.Fatalf("build external message: %v", err)
-	}
 	msgBOC := msgRoot.ToBOC()
 
 	rec := httptest.NewRecorder()
@@ -392,14 +393,13 @@ func TestSendBocReturnHashChecksAndSendsExternalMessage(t *testing.T) {
 	}
 
 	result := resultMap(t, decodeResponse(t, rec.Body.Bytes()))
-	hash := root.Hash()
 	if result["@type"] != extMessageInfoType {
 		t.Fatalf("unexpected @type %v", result["@type"])
 	}
-	if result["hash"] != tonHash(hash[:]) {
+	if result["hash"] != tonHash(msgRoot.Hash()) {
 		t.Fatalf("unexpected hash %v", result["hash"])
 	}
-	if result["hash_norm"] != tonHash(hash[:]) {
+	if result["hash_norm"] != tonHash(normHash) {
 		t.Fatalf("unexpected hash_norm %v", result["hash_norm"])
 	}
 }

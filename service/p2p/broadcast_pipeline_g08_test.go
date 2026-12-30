@@ -65,7 +65,7 @@ func deliverTestBlockBroadcast(t *testing.T, sub *overlaySubscription, msg any, 
 	if err != nil {
 		t.Fatalf("serialize broadcast: %v", err)
 	}
-	if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, sub.fastSync != nil, testPeerID(source)); disposition != overlay.BroadcastDispositionAcceptAndRelay {
+	if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID(source)); disposition != overlay.BroadcastDispositionAcceptAndRelay {
 		t.Fatalf("broadcast from %s disposition = %v, want accept-and-relay", source, disposition)
 	}
 	return payload
@@ -289,7 +289,7 @@ func TestExternalMessageDedupSurvivesCRC64Collision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize forged external broadcast: %v", err)
 	}
-	if accepted := sub.classifyBroadcast(nil, forgedMsg, forgedPayload, DeliveryFEC, false, testPeerID("attacker")); accepted != nil {
+	if accepted := sub.classifyBroadcast(nil, forgedMsg, forgedPayload, DeliveryFEC, true, testPeerID("attacker")); accepted != nil {
 		t.Fatalf("forged external broadcast was accepted: %+v", accepted)
 	}
 
@@ -305,7 +305,7 @@ func TestExternalMessageDedupSurvivesCRC64Collision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize honest external broadcast: %v", err)
 	}
-	if accepted := sub.classifyBroadcast(nil, honestMsg, honestPayload, DeliveryFEC, false, testPeerID("peer")); accepted == nil {
+	if accepted := sub.classifyBroadcast(nil, honestMsg, honestPayload, DeliveryFEC, true, testPeerID("peer")); accepted == nil {
 		t.Fatal("honest external broadcast was dropped behind a colliding forgery")
 	}
 	if len(admission.events) != 2 {

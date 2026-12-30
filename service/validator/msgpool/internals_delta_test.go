@@ -195,7 +195,7 @@ func referenceInternalFromEnvelope(t testing.TB, envCell *cell.Cell) *InternalMe
 		t.Fatal(err)
 	}
 
-	var hop AccountPrefix
+	var hop, current AccountPrefix
 	switch env.NextAddr.Type {
 	case tlb.IntermediateAddressRegular:
 		src, srcErr := AccountPrefixFromAddress(msg.SrcAddr)
@@ -207,6 +207,7 @@ func referenceInternalFromEnvelope(t testing.TB, envCell *cell.Cell) *InternalMe
 			t.Fatal(dstErr)
 		}
 		hop = InterpolatePrefix(src, dst, int(env.NextAddr.UseDestBits))
+		current = InterpolatePrefix(src, dst, int(env.CurAddr.UseDestBits))
 	case tlb.IntermediateAddressSimple, tlb.IntermediateAddressExt:
 		hop = AccountPrefix{Workchain: env.NextAddr.Workchain, Prefix: env.NextAddr.AddrPfx}
 	default:
@@ -219,6 +220,7 @@ func referenceInternalFromEnvelope(t testing.TB, envCell *cell.Cell) *InternalMe
 	}
 	return &InternalMessage{
 		Key:        MakeQueueKey(hop, env.Msg.HashKey()),
+		Current:    current,
 		EnqueuedLT: enqueuedLT,
 		QueueLT:    msg.CreatedLT,
 		EnvHash:    envCell.HashKey(),
@@ -289,6 +291,9 @@ func TestInternalFromEnvelopeMatchesFullDecode(t *testing.T) {
 			}
 			if got.Key != want.Key {
 				t.Fatalf("queue key = %x, want %x", got.Key, want.Key)
+			}
+			if got.Current != want.Current {
+				t.Fatalf("current prefix = %+v, want %+v", got.Current, want.Current)
 			}
 			if got.EnqueuedLT != want.EnqueuedLT {
 				t.Fatalf("enqueued lt = %d, want %d", got.EnqueuedLT, want.EnqueuedLT)

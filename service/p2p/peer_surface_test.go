@@ -836,24 +836,12 @@ func TestKnownPeerCountIgnoresInboundOnlyPeers(t *testing.T) {
 	if got := len(sub.peers); got != 2 {
 		t.Fatalf("unexpected total peer count: got %d want 2", got)
 	}
-	if got := countKnownPeers(sub.peers); got != 1 {
+	if got := len(sub.knownPeersSnapshot()); got != 1 {
 		t.Fatalf("unexpected known peer count: got %d want 1", got)
 	}
 	if got := sub.aliveKnownPeerCount(); got != 1 {
 		t.Fatalf("unexpected alive known peer count: got %d want 1", got)
 	}
-}
-
-func countKnownPeers(peers map[PeerID]*overlayPeer) int {
-	count := 0
-	now := time.Now()
-	for _, peer := range peers {
-		if peer == nil || !peer.isKnownOverlayPeer(now) {
-			continue
-		}
-		count++
-	}
-	return count
 }
 
 func testRebroadcastQueuePeer(id string) *overlayPeer {

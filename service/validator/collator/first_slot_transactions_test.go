@@ -17,6 +17,7 @@ func TestTransactionCapCountsAsFullBelowHard(t *testing.T) {
 		gas:          limitThresholds{1 << 29, 1 << 30, 1 << 31, 1 << 32},
 		ltDelta:      limitThresholds{1 << 29, 1 << 30, 1 << 31, 1 << 32},
 		collatedData: limitThresholds{1 << 29, 1 << 30, 1 << 31, 1 << 32},
+		hardLTDelta:  1 << 32,
 	}
 	status := newBlockLimitStatus(roomy, 0, nil, 0, 0, false)
 	status.transactions = 2

@@ -107,6 +107,50 @@ func TestExternalStreamCapacityRefillsWithoutDroppingReadyMessages(t *testing.T)
 	}
 }
 
+func TestExternalStreamHighPriorityOnly(t *testing.T) {
+	env := newPoolEnv(t)
+	low := make([]testMsg, 3)
+	for i := range low {
+		low[i] = buildExtMsg(t, 0, testAddr(byte(i+1)), bodyWithTag(uint64(i+1)), msgOpts{})
+		env.mustAdd(low[i], ExternalPriorityBroadcast)
+	}
+	stream, err := env.pool.OpenExternalStream(allShard, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	// The buffer is full of ordinary messages when the urgent one arrives.
+	high := env.mustAdd(buildExtMsg(t, 0, testAddr(0x11), bodyWithTag(11), msgOpts{}), ExternalPriorityHigh)
+	stream.SetHighPriorityOnly(true)
+	batch := stream.TakeReady(8)
+	requireEqual(t, len(batch), 1, "high priority batch size")
+	requireEqual(t, batch[0].Hash, high.Hash, "high priority message")
+	requireEqual(t, batch[0].Priority(), ExternalPriorityHigh, "high priority")
+
+	// A repeat from an urgent sender lifts a message the stream has held back.
+	if _, err = env.pool.AddExternal(len(low[0].raw), low[0].root, nil, ExternalPriorityHigh+5); err != nil {
+		t.Fatal(err)
+	}
+	batch, err = stream.Next(t.Context(), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireEqual(t, len(batch), 1, "raised batch size")
+	requireEqual(t, batch[0].Hash, low[0].root.HashKey(), "raised message")
+	requireEqual(t, batch[0].Priority(), ExternalPriorityHigh+5, "raised priority")
+
+	env.mustAdd(buildExtMsg(t, 0, testAddr(0x12), bodyWithTag(12), msgOpts{}), ExternalPriorityLocal)
+	if batch = stream.TakeReady(8); len(batch) != 0 {
+		t.Fatalf("limited stream returned %d ordinary messages", len(batch))
+	}
+
+	stream.SetHighPriorityOnly(false)
+	batch = stream.TakeReady(8)
+	requireEqual(t, len(batch), 3, "messages offered again after the limit")
+	requireEqual(t, batch[0].Priority(), ExternalPriorityLocal, "first message after the limit")
+}
+
 func TestExternalSnapshotDrainsFrozenReadySetWithoutFollowingAdmissions(t *testing.T) {
 	env := newPoolEnv(t)
 	want := make(map[[32]byte]struct{}, 7)

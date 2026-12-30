@@ -67,7 +67,7 @@ type blockCreateStatsInput struct {
 	masterchainCreator [32]byte
 	// scanStart is where the stale-entry sweep begins. The reference draws it
 	// from a real PRNG; ours has to be a function of the candidate, because a
-	// re-collation of the same slot — the size-limit retry, the speculative
+	// re-collation of the same slot — another collation attempt, the speculative
 	// self-window handoff, the goldens — must reproduce the block byte for
 	// byte. See creatorStatsScanStart.
 	scanStart [32]byte
@@ -586,7 +586,7 @@ const creatorStatsScanKeys = 100
 //
 // The sweep is producer-local — a validator accepts a block whether or not it
 // deletes anything — but the block BYTES are not: a re-collation of the same
-// slot must reproduce them exactly, or the size-limit retry, the speculative
+// slot must reproduce them exactly, or another collation attempt, the speculative
 // self-window handoff and the full-collated goldens all start comparing blocks
 // that legitimately differ. So the entropy comes from data that is fixed for
 // the slot before collation starts and travels inside the block itself: the

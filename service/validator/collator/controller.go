@@ -1067,6 +1067,16 @@ func (c *Controller) reconcileSession(
 	if current.hasProjection && !current.projection.session.Equal(next.session) {
 		return controllerReconcileResult{err: ErrSessionConflict}
 	}
+	// Group::reconcile keeps the overlay roster established by make_group,
+	// including when a tentative actor starts. A recovered session has no
+	// in-memory projection until the first successful observer preparation.
+	if current.hasProjection && current.projection.overlay.Role == next.overlay.Role {
+		overlay := &current.projection.overlay
+		next.overlay.AllOverlayNodes = overlay.AllOverlayNodes
+		next.overlay.AllCurrentValidators = overlay.AllCurrentValidators
+		next.overlay.AllCollators = overlay.AllCollators
+		next.overlay.CollatorsByValidator = overlay.CollatorsByValidator
+	}
 	wasActive := current.hasProjection && current.projection.active()
 
 	if next.hasBackend() {

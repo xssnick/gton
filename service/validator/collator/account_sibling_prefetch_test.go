@@ -206,7 +206,7 @@ func TestAccountSiblingPrefetchHandoffIsResident(t *testing.T) {
 }
 
 // An abandoned collation must leave nothing behind. prepareShardPhases can fail
-// after the lanes have been opened, and retryUnderSizeLimit builds a fresh
+// after the lanes have been opened, and retryCollation builds a fresh
 // collation per attempt, so a prefetch nobody joins is a normal outcome rather
 // than an exceptional one. Every worker must therefore run itself out without
 // anything waiting on it — which is what makes the fire-and-forget shape safe

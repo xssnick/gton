@@ -3,6 +3,7 @@ package collator
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -259,6 +260,30 @@ func applyBeforeSplitWindow(
 	return true, nil
 }
 
+// overdueMasterSkips decides whether an overdue masterchain block leaves out new
+// shard tops and external messages. One of them may be what makes every
+// candidate fail, so a stalled chain needs leaders that sometimes go without it
+// (Collator::init_utime, collator.cpp:2246-2276).
+//
+// draw is fresh for every acquisition, as the reference draws in every Collator:
+// a rebuild of a slot whose candidate failed must be able to decide otherwise.
+func overdueMasterSkips(draw [4]byte, previousUtime, utime, lifetime uint32) (skipTops, skipExternals bool) {
+	previous, now, period := uint64(previousUtime), uint64(utime), uint64(lifetime)
+
+	var threshold uint16 // of 1024
+	switch {
+	case now/period > previous/period && now > (previous/period+1)*period+20:
+		threshold = 256
+	case now > previous+60:
+		threshold = 128
+	default:
+		return false, false
+	}
+
+	return binary.BigEndian.Uint16(draw[:2])%1024 < threshold,
+		binary.BigEndian.Uint16(draw[2:])%1024 < threshold
+}
+
 func (a *LocalAcquisition) AcquireMaster(ctx context.Context, request BuildRequest) (MasterRequest, error) {
 	var hints prewarmHints
 	defer a.issuePrewarmHints(&hints)
@@ -320,17 +345,39 @@ func (a *LocalAcquisition) AcquireMaster(ctx context.Context, request BuildReque
 		ltLimit += masterMaxLTGrowth
 	}
 	provider := newLocalShardTopProvider(a, master)
-	tops, err := a.shardTops.Select(ctx, ShardTopSelection{
-		Masterchain:   cloneBlockID(master.context.ID),
-		VertSeqno:     master.context.VertSeqno,
-		GenUtime:      header.GenUtime,
-		GlobalVersion: master.context.Config.globalVersion,
-		LTLimit:       ltLimit,
-		Registry:      master.registry,
-		Provider:      provider,
-	})
-	if err != nil {
-		return MasterRequest{}, fmt.Errorf("select masterchain shard tops: %w", err)
+	var draw [4]byte
+	if err = a.readRandom(draw[:]); err != nil {
+		return MasterRequest{}, fmt.Errorf("draw overdue masterchain skips: %w", err)
+	}
+	skipTops, skipExternals := overdueMasterSkips(
+		draw,
+		master.state.GenUTime,
+		header.GenUtime,
+		master.context.Groups.Config.Catchain.MasterchainLifetime,
+	)
+	if skipTops || skipExternals {
+		a.log.Warn().
+			Hex("session_id", request.Session.ID[:]).
+			Uint32("slot", request.Slot).
+			Uint32("since_previous_block", header.GenUtime-master.state.GenUTime).
+			Bool("skip_shard_tops", skipTops).
+			Bool("skip_externals", skipExternals).
+			Msg("masterchain block is overdue; randomly leaving inputs out of the candidate")
+	}
+	var tops []ShardTop
+	if !skipTops {
+		tops, err = a.shardTops.Select(ctx, ShardTopSelection{
+			Masterchain:   cloneBlockID(master.context.ID),
+			VertSeqno:     master.context.VertSeqno,
+			GenUtime:      header.GenUtime,
+			GlobalVersion: master.context.Config.globalVersion,
+			LTLimit:       ltLimit,
+			Registry:      master.registry,
+			Provider:      provider,
+		})
+		if err != nil {
+			return MasterRequest{}, fmt.Errorf("select masterchain shard tops: %w", err)
+		}
 	}
 
 	messages, err := a.acquireMasterMessages(
@@ -363,6 +410,7 @@ func (a *LocalAcquisition) AcquireMaster(ctx context.Context, request BuildReque
 		Neighbors:           messages.neighbors,
 		NeighborShardEndLT:  messages.shardEndLT,
 		ShardTops:           tops,
+		SkipExternals:       skipExternals,
 		accountPrewarmer:    a.accountPrewarmer,
 	}
 	if master.context.Config.capabilities&capFullCollatedData != 0 {
@@ -1887,7 +1935,7 @@ func externalFailurePhase(external readyExternalStats, buildErr error) string {
 	}
 	if external.failedAt == "" {
 		// Reached only if the error came from outside the wave loop, e.g. the
-		// size-limit retry gave up. Naming that is still better than "unknown".
+		// last rebuild failed. Naming that is still better than "unknown".
 		return "outside_wave_loop"
 	}
 	return external.failedAt
@@ -1958,10 +2006,11 @@ func candidateProcessedScanTraceError(candidate *Candidate) string {
 //
 // A size-limit retry is the third shape: a block that did fit, eventually, after
 // the collator threw a finished build away because its own size estimate was
-// wrong. It is the only one of the three that can end well, so it is logged at
+// wrong. A rebuild is the only one of the three that can end well, so it is logged at
 // Warn rather than Error when the rebuild produced a block — but it still moves
 // the counter, because a producer that spends part of every slot rebuilding is
-// running on a broken estimate whether or not the blocks come out.
+// running on a broken estimate whether or not the blocks come out. A rebuild
+// after any other fault is reported beside it, under its own alarm.
 //
 // All of them move a counter, so a node in any of these states can be found from
 // :8085 without reading anyone else's logs. See gton_collator_alarms_total in
@@ -1985,7 +2034,7 @@ func (a *LocalAcquisition) reportCollationAlarms(
 					"the block was produced and will very likely be rejected as a pruned branch")
 		}
 	}
-	a.reportSizeLimitRetry(chain, request, candidate, buildErr)
+	a.reportCollationRebuild(chain, request, candidate, buildErr)
 	if !errors.Is(buildErr, ErrMandatoryDequeueOverflow) {
 		return
 	}
@@ -2009,61 +2058,86 @@ func (a *LocalAcquisition) observeCollationAlarm(chain MetricChain, alarm Collat
 	a.collationObserver.ObserveCollationAlarm(chain, alarm)
 }
 
-// reportSizeLimitRetry names what the collator gave up to make the block fit.
-// The concessions are a pure function of the attempt index (retryUnderSizeLimit
-// and collationAttempt), so the count on the candidate reconstructs them
-// exactly, and an operator reading the line learns whether this slot merely
-// admitted fewer messages or shipped a block with no external messages in it at
-// all.
-func (a *LocalAcquisition) reportSizeLimitRetry(
+// reportCollationRebuild names what failed and what the collator gave up to get
+// past it. The concessions are a pure function of the attempt index
+// (retryCollation and collationAttempt), so the count reconstructs them exactly,
+// and an operator reading the line learns whether this slot merely admitted
+// fewer messages or shipped a block with no external messages in it at all.
+//
+// An overflow and any other fault are counted apart: the first is a wrong size
+// estimate, the second can be anything, and the concessions that carried the
+// slot past it would otherwise hide it.
+func (a *LocalAcquisition) reportCollationRebuild(
 	chain MetricChain,
 	request BuildRequest,
 	candidate *Candidate,
 	buildErr error,
 ) {
-	attempts := uint32(0)
-	if candidate != nil {
-		attempts = candidate.Stats.CollationAttempts
+	var failures []error
+	var spent collationAttemptsError
+	lost := errors.As(buildErr, &spent)
+	if lost {
+		failures = spent.failures
+	} else if candidate != nil {
+		failures = candidate.failedAttempts
 	}
-	spent, counted := collationAttemptsSpent(buildErr)
-	if counted {
-		attempts = uint32(spent)
-	}
-	if attempts <= 1 && !counted {
+	if len(failures) == 0 {
 		return
 	}
-	a.observeCollationAlarm(chain, CollationAlarmSizeLimitRetry)
+
+	overflowed := false
+	var fault error
+	for _, failure := range failures {
+		if errors.Is(failure, ErrSizeLimit) {
+			overflowed = true
+		} else if fault == nil {
+			fault = failure
+		}
+	}
+	if overflowed {
+		a.observeCollationAlarm(chain, CollationAlarmSizeLimitRetry)
+	}
+	if fault != nil {
+		a.observeCollationAlarm(chain, CollationAlarmFaultRetry)
+	}
 
 	// The last attempt is the one that decided the outcome, and its index is
 	// taken from the count rather than from the bound: a collation abandoned on
-	// the deadline after one overflow made none of the concessions the last
+	// the deadline after one failure made none of the concessions the last
 	// attempt would have made, and saying it did points the operator at the
 	// wrong thing entirely.
-	last := collationAttempt{index: int(attempts) - 1}
+	last := collationAttempt{index: len(failures)}
 	event := a.log.Warn()
-	if counted {
+	if lost {
+		last.index = spent.attempts - 1
 		event = a.log.Error()
 	}
 	if event == nil {
 		return
 	}
 	event.
-		Uint32("attempts", attempts).
+		Int("attempts", last.index+1).
 		Bool("dispatch_tail_dropped", last.skipDispatchTail()).
 		Bool("externals_dropped", last.skipExternals()).
 		Uint64("limit_divisor", last.limitDivisor()).
+		AnErr("first_fault", fault).
 		Hex("session_id", request.Session.ID[:]).
 		Int32("workchain", request.Session.Shard.Workchain).
 		Int64("shard", request.Session.Shard.Shard).
 		Uint32("slot", request.Slot)
-	if counted {
+	switch {
+	case lost && (fault == nil || errors.Is(buildErr, ErrSizeLimit)):
 		event.Err(buildErr).Msg("collation lost the slot: the block did not fit the consensus size limit " +
-			"and no further rebuild was allowed, which means the size estimate admission runs against " +
+			"and no rebuild replaced it, which means the size estimate admission runs against " +
 			"is wrong")
-		return
+	case lost:
+		event.Err(buildErr).Msg("collation lost the slot: an attempt failed and no rebuild replaced it")
+	case fault != nil:
+		event.Msg("collation failed and was rebuilt with less work; the slot paid for every attempt")
+	default:
+		event.Msg("collation threw a finished block away and rebuilt it to fit the consensus size limit; " +
+			"the slot paid for every attempt and the size estimate admission runs against is wrong")
 	}
-	event.Msg("collation threw a finished block away and rebuilt it to fit the consensus size limit; " +
-		"the slot paid for every attempt and the size estimate admission runs against is wrong")
 }
 
 // candidateOverloadReason separates a shard that split because a block-limit

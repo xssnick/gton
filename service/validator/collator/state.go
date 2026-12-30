@@ -25,9 +25,8 @@ const (
 	//
 	// Collator brakes at the same count (SKIP_EXTERNALS_QUEUE_SIZE,
 	// collator.cpp:54) and skips per message rather than ending the phase, so a
-	// queue that drains mid-collation reopens intake. It exempts messages from
-	// high-priority senders; this pool has no priority notion, so the brake
-	// applies to all of them.
+	// queue that drains mid-collation reopens intake. Messages from
+	// high-priority senders are exempt, here as there: see brakesExternal.
 	skipExternalsQueueSize = uint64(8000)
 )
 

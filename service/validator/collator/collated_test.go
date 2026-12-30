@@ -283,7 +283,7 @@ func TestBuildShardRequiresAndValidatesNeighborProofProvider(t *testing.T) {
 	req.Masterchain.Config.capabilities |= capFullCollatedData
 	parentNeighbor := fullCollatedTestNeighbor(t, parent)
 	req.Neighbors = append([]Neighbor{parentNeighbor}, masterchainNeighbor(req)...)
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return parentNeighbor.EndLT }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return parentNeighbor.EndLT, nil }
 
 	blockProof, err := cell.CreateMerkleProof(parent.Block)
 	if err != nil {

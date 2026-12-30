@@ -284,7 +284,7 @@ func (c *collation) planExternalWave(externals []ExternalInput) ([]*externalPlan
 // executes a message, in the same order. Everything here is a pure function of
 // the message and of collation state the wave does not move.
 func (c *collation) planExternalInto(plan *externalPlan) {
-	if c.externalIntakeClosed() {
+	if c.brakesExternal(plan.input) {
 		plan.verdict = msgpool.ExternalSkippedLimit
 		return
 	}
@@ -405,7 +405,7 @@ func (c *collation) runExternalWave(
 			return externalBatchResult{stop: ExternalStopAttemptLimit, consumed: at}, true, nil
 		}
 		if err = c.retireExternal(plan, lastProcLT); err != nil {
-			return externalBatchResult{}, false, err
+			return externalBatchResult{}, false, externalFaultError{external: plan.input.normalizedHash, err: err}
 		}
 		retired++
 		c.updatePeakLoad()

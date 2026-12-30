@@ -130,7 +130,13 @@ type liveBlock struct {
 	// It is deliberately NOT merged with the previous value in putBlockLocked: an
 	// ordinary publication of a block that had one clears it, which is exactly the
 	// transfer of ownership being recorded.
+	// The reverse never happens: an accepted publication over an entry another
+	// producer installed leaves that producer the owner.
 	acceptedOwner bool
+	// stateUpdate is the state update of an accepted publication, a subtree of
+	// root. A non-final successor takes the cells this block created from it, see
+	// recordAcceptedPredecessorCells.
+	stateUpdate *cell.Cell
 	// nonfinalOwner is the same ownership for the non-final cache: set only by a
 	// non-final publication and cleared by any other one, so releasing a pending
 	// non-final entry takes the live block with it only while that entry is what
@@ -163,6 +169,8 @@ type livePreparedBlockArtifacts struct {
 	// committed anywhere. It becomes liveBlock.acceptedOwner, which is what the
 	// accepted-state bookkeeping is allowed to release.
 	accepted bool
+	// stateUpdate becomes liveBlock.stateUpdate, set for accepted publications only.
+	stateUpdate *cell.Cell
 	// nonfinal marks a publication of the non-final cache. It becomes
 	// liveBlock.nonfinalOwner.
 	nonfinal bool

@@ -1,8 +1,11 @@
 package p2p
 
 import (
+	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/rs/zerolog"
 )
 
 func TestBuildCustomOverlaySpecsSkipsNonMember(t *testing.T) {
@@ -79,5 +82,27 @@ func TestBuildCustomOverlaySpecUsesOverlayTransportAndLocalQueryPolicy(t *testin
 	}
 	if len(spec.QueryAcceptors) != 2 {
 		t.Fatalf("query acceptors = %d, want local and remote", len(spec.QueryAcceptors))
+	}
+}
+
+func TestConsensusOnlyCustomOverlayIsReported(t *testing.T) {
+	node, err := New(privateNetworkTestOptions(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	node.log = zerolog.New(&logs)
+
+	ordinary := CustomOverlayNodeConfig{ADNLID: node.localID}
+	consensus := CustomOverlayNodeConfig{ADNLID: node.privateNetwork.localID}
+	node.customOverlays = []CustomOverlayConfig{
+		{Name: "both", Nodes: []CustomOverlayNodeConfig{consensus, ordinary}},
+		{Name: "foreign", Nodes: []CustomOverlayNodeConfig{{ADNLID: testPeerID("other")}}},
+		{Name: "consensus-only", Nodes: []CustomOverlayNodeConfig{consensus}},
+	}
+	node.warnConsensusOnlyCustomOverlays()
+
+	if got := strings.Count(logs.String(), "\n"); got != 1 || !strings.Contains(logs.String(), `"overlay":"consensus-only"`) {
+		t.Fatalf("custom overlay warnings = %s", logs.String())
 	}
 }

@@ -338,13 +338,13 @@ func TestLearnAdvertisedPeerRefreshesLivePeerAnnouncement(t *testing.T) {
 
 	// Two minutes on, the attach-time announcement has aged past overlayPeerTTL.
 	checkAt := now.Add(2 * time.Minute)
-	if peer.isKnownOverlayPeer(checkAt) {
+	if sub.isKnownOverlayPeer(peer, checkAt) {
 		t.Fatal("test setup: the stale announcement is still fresh at the check time")
 	}
 
 	sub.learnAdvertisedPeer(context.Background(), signedOverlayNode(t, private, overlayID, now))
 
-	if !peer.isKnownOverlayPeer(checkAt) {
+	if !sub.isKnownOverlayPeer(peer, checkAt) {
 		t.Fatal("gossip did not refresh the live peer's announcement, so it drops out of the known set")
 	}
 }

@@ -102,6 +102,10 @@ type semanticOutDescriptor struct {
 	importBlockLT uint64
 }
 
+// queuedEnvelopeTLBLimit is default_validate_max_cells, the TL-B budget the
+// reference gives each queued message.
+const queuedEnvelopeTLBLimit = 1024
+
 type semanticQueueSource struct {
 	neighbor *Neighbor
 	owner    msgpool.ShardIdent
@@ -204,11 +208,8 @@ func (v *semanticQueueValidation) precheckOutQueueUpdate() error {
 		if err != nil {
 			return err
 		}
-		// EnqueuedMsg's generated validator opens an indirect Anything body
-		// root. Its descendants remain opaque.
-		var body cell.Slice
-		if err = entry.envelope.internal.Body.BeginParseInto(&body); err != nil {
-			return fmt.Errorf("%w: open outbound queue message body: %v", ErrInvalidInput, err)
+		if err = v.verifyQueuedEnvelopeCells(entry.enqueued.Msg); err != nil {
+			return err
 		}
 		return v.verifyOutQueueChange(key, &entry, view.HasNew)
 	}, cell.DictDiffCheckNewCanonicalLabels)
@@ -217,6 +218,19 @@ func (v *semanticQueueValidation) precheckOutQueueUpdate() error {
 			return err
 		}
 		return fmt.Errorf("%w: invalid OutMsgQueue dictionary difference: %v", ErrInvalidInput, err)
+	}
+	return nil
+}
+
+// verifyQueuedEnvelopeCells mirrors MsgEnvelope.validate_ref on the cells of the
+// state itself: a StateInit or body the proof prunes must reject the candidate.
+// It takes the raw reference of the queue entry, because a cached envelope may
+// come from the block's complete copy of a cell the proof prunes.
+func (v *semanticQueueValidation) verifyQueuedEnvelopeCells(envelope *cell.Cell) error {
+	check := candidateTLB{ctx: v.replay.ctx, left: queuedEnvelopeTLBLimit, stored: true}
+	if !check.check(envelope, shapeEnvelope, 0) {
+		return fmt.Errorf("queued envelope %x is malformed or not covered by the proof: %w",
+			envelope.Hash(), check.failure("queued envelope"))
 	}
 	return nil
 }

@@ -2,7 +2,6 @@ package collator
 
 import (
 	"bytes"
-	"sync/atomic"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/address"
@@ -37,17 +36,9 @@ func TestIncidentCachedSharedStorageProofClosure(t *testing.T) {
 			verification := shardVerificationRequest(req, candidate)
 			verification.Neighbors = collatedNeighborQueues(t, req, candidate)
 			verification.NeighborShardEndLT = req.NeighborShardEndLT
-			semantics := NewSemanticVerifier(tvm.NewTVM())
-			var recomputed atomic.Int64
-			semantics.SetStorageStatRecomputeObserver(func(MetricChain, [32]byte) {
-				recomputed.Add(1)
-			})
-			verification.Semantics = semantics
+			verification.Semantics = NewSemanticVerifier(tvm.NewTVM())
 			if err = verifyShardCandidateForTest(t.Context(), verification); err != nil {
 				t.Fatalf("verify round %d: %v", round, err)
-			}
-			if got := recomputed.Load(); got != 0 {
-				t.Fatalf("round %d recomputed %d storage stats", round, got)
 			}
 		}
 		blockRoot, err := cell.FromBOC(candidate.BlockBOC)

@@ -6161,14 +6161,14 @@ func testMasterStateWithActiveAccount(t *testing.T, block ton.BlockIDExt, accoun
 }
 
 func testMasterStateWithActiveAccountAndLibraries(t *testing.T, block ton.BlockIDExt, accountID []byte, code, data *cell.Cell, libs []*cell.Cell) (*cell.Cell, *cell.Cell) {
-	return testMasterStateWithActiveAccountLibrarySets(t, block, accountID, code, data, libs, nil)
+	return testMasterStateWithActiveAccountLibrarySets(t, block, accountID, code, data, libs, nil, 13)
 }
 
 func testMasterStateWithActiveAccountStateLibraries(t *testing.T, block ton.BlockIDExt, accountID []byte, code, data *cell.Cell, libs []*cell.Cell) (*cell.Cell, *cell.Cell) {
-	return testMasterStateWithActiveAccountLibrarySets(t, block, accountID, code, data, nil, libs)
+	return testMasterStateWithActiveAccountLibrarySets(t, block, accountID, code, data, nil, libs, 13)
 }
 
-func testMasterStateWithActiveAccountLibrarySets(t *testing.T, block ton.BlockIDExt, accountID []byte, code, data *cell.Cell, globalLibs []*cell.Cell, accountLibs []*cell.Cell) (*cell.Cell, *cell.Cell) {
+func testMasterStateWithActiveAccountLibrarySets(t *testing.T, block ton.BlockIDExt, accountID []byte, code, data *cell.Cell, globalLibs []*cell.Cell, accountLibs []*cell.Cell, version uint32) (*cell.Cell, *cell.Cell) {
 	t.Helper()
 
 	accounts, err := cell.NewAugDict(256, testShardAccountsAugmentation{})
@@ -6190,7 +6190,9 @@ func testMasterStateWithActiveAccountLibrarySets(t *testing.T, block ton.BlockID
 	}
 
 	params := cell.NewDict(32)
-	for id, value := range testStrictConfigParams(t, nil) {
+	for id, value := range testStrictConfigParams(t, map[int32]*cell.Cell{
+		int32(tlb.ConfigParamGlobalVersion): testGlobalVersionCell(t, version),
+	}) {
 		if err = params.SetIntKey(big.NewInt(int64(id)), cell.BeginCell().MustStoreRef(value).EndCell()); err != nil {
 			t.Fatalf("set config param %d: %v", id, err)
 		}

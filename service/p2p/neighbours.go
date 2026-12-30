@@ -13,9 +13,14 @@ func (s *overlaySubscription) neighbourPeerSnapshots() []*overlayPeer {
 	defer s.mx.Unlock()
 
 	peers := make([]*overlayPeer, 0, len(s.neighbours))
+	now := time.Now()
 	for _, id := range s.neighbours {
 		peer := s.peers[id]
 		if peer == nil || s.queryConnectionClosed(peer, nil) {
+			continue
+		}
+		// A protected descriptor can expire between neighbour rotations.
+		if s.fastSync != nil && !s.isKnownOverlayPeer(peer, now) {
 			continue
 		}
 		peers = append(peers, peer)

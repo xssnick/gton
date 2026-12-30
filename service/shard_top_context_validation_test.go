@@ -117,15 +117,39 @@ func BenchmarkValidateShardTopDescriptionContext(b *testing.B) {
 func testShardTopContextView(t testing.TB) (*shardTopValidationView, *p2p.ShardBlockDescription) {
 	t.Helper()
 
-	masterchain := testBlockID(-1, topShard, 100)
 	oldShard := testBlockID(0, topShard, 10)
+	view := testShardTopRegistryView(t, testBlockID(-1, topShard, 100), 3, oldShard)
+	block := testBlockID(0, topShard, 11)
+	description := &p2p.ShardBlockDescription{
+		Block:         block,
+		CatchainSeqno: 7,
+		Chain: []p2p.ShardDescriptionLink{{
+			Block:          block,
+			PrevRefs:       []ton.BlockIDExt{oldShard},
+			MasterchainRef: view.masterchain.Block.Copy(),
+			VertSeqno:      3,
+		}},
+	}
+
+	return view, description
+}
+
+// testShardTopRegistryView is a masterchain view with one registered shard.
+func testShardTopRegistryView(
+	t testing.TB,
+	masterchain ton.BlockIDExt,
+	vertSeqno uint32,
+	registered ton.BlockIDExt,
+) *shardTopValidationView {
+	t.Helper()
+
 	tree := cell.BeginCell().
 		MustStoreUInt(0, 1).
-		MustStoreBuilder(testShardTopContextDescriptor(t, oldShard, 7).ToBuilder()).
+		MustStoreBuilder(testShardTopContextDescriptor(t, registered, 7).ToBuilder()).
 		EndCell()
 	shardHashes := cell.NewDict(32)
 	if err := shardHashes.SetIntKey(
-		big.NewInt(0),
+		big.NewInt(int64(registered.Workchain)),
 		cell.BeginCell().MustStoreRef(tree).EndCell(),
 	); err != nil {
 		t.Fatal(err)
@@ -148,7 +172,7 @@ func testShardTopContextView(t testing.TB) (*shardTopValidationView, *p2p.ShardB
 		Cell:  cell.BeginCell().EndCell(),
 		Parsed: &tlb.ShardStateUnsplit{
 			Seqno:        masterchain.SeqNo,
-			VertSeqno:    3,
+			VertSeqno:    vertSeqno,
 			McStateExtra: extra,
 		},
 	}
@@ -156,22 +180,11 @@ func testShardTopContextView(t testing.TB) (*shardTopValidationView, *p2p.ShardB
 	if err != nil {
 		t.Fatal(err)
 	}
-	block := testBlockID(0, topShard, 11)
-	description := &p2p.ShardBlockDescription{
-		Block:         block,
-		CatchainSeqno: 7,
-		Chain: []p2p.ShardDescriptionLink{{
-			Block:          block,
-			PrevRefs:       []ton.BlockIDExt{oldShard},
-			MasterchainRef: masterchain.Copy(),
-			VertSeqno:      3,
-		}},
-	}
 
 	return &shardTopValidationView{
 		masterchain:      state,
 		validatorContext: validatorContext,
-	}, description
+	}
 }
 
 func testShardTopContextDescriptor(t testing.TB, block ton.BlockIDExt, catchainSeqno uint32) *cell.Cell {

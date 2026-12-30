@@ -70,6 +70,28 @@ func (n *Node) beginStart() (<-chan struct{}, bool, error) {
 	}
 }
 
+// warnConsensusOnlyCustomOverlays names the custom overlays this node stays out
+// of because their config lists its consensus identity and not its ordinary one,
+// which is the only identity custom overlays are joined with.
+func (n *Node) warnConsensusOnlyCustomOverlays() {
+	for _, cfg := range n.customOverlays {
+		ordinary, consensus := false, false
+		for _, node := range cfg.Nodes {
+			ordinary = ordinary || node.ADNLID == n.localID
+			consensus = consensus || node.ADNLID == n.privateNetwork.localID
+		}
+		if ordinary || !consensus {
+			continue
+		}
+
+		n.log.Warn().
+			Str("overlay", cfg.Name).
+			Str("adnl_id", n.localID.String()).
+			Str("consensus_adnl_id", n.privateNetwork.localID.String()).
+			Msg("custom overlay is not joined: its config lists only the consensus ADNL id")
+	}
+}
+
 func (n *Node) start(ctx context.Context) (bool, error) {
 	cfg := n.globalConfig
 	if cfg == nil {
@@ -127,6 +149,9 @@ func (n *Node) start(ctx context.Context) (bool, error) {
 			Int("configured", len(n.customOverlays)).
 			Int("local", len(customSpecs)).
 			Msg("loaded custom overlay config")
+	}
+	if n.privateNetwork != nil {
+		n.warnConsensusOnlyCustomOverlays()
 	}
 	n.customQUICEndpoints = map[PeerID]netip.AddrPort{}
 	for _, spec := range customSpecs {

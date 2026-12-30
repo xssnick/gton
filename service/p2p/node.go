@@ -92,6 +92,9 @@ type Node struct {
 	// relayEgress meters the FEC parts this node forwards on public overlays;
 	// nil disables the metering. See relay_budget.go.
 	relayEgress *relayEgressBudget
+	// queryLimiters belong to the chain node: overlays of a dedicated network
+	// spend from the budgets of the node whose chain they serve.
+	queryLimiters queryLimiters
 
 	onceStop sync.Once
 	stopped  chan struct{}
@@ -154,6 +157,7 @@ type Node struct {
 	broadcastAdmission              BroadcastAdmission
 	externalMessageAdmission        ExternalMessageAdmission
 	blockReceivedObserver           BlockReceivedObserver
+	masterState                     MasterStateReader
 	broadcastPipelineObserver       BroadcastPipelineObserver
 	runtimeCallbacksMu              sync.Mutex
 	runtimeCallbacksBound           bool
@@ -418,6 +422,7 @@ func New(opts Options) (*Node, error) {
 		stateSplitPartDecodeSlot:      make(chan struct{}, 1),
 		customOverlays:                append([]CustomOverlayConfig(nil), opts.CustomOverlays...),
 	}
+	node.queryLimiters.configure(opts.QueryLimits)
 	node.SetPlumtreePolicy(PlumtreePolicy{})
 	node.privateOverlays = newPrivateOverlayRegistry(node)
 	if err := node.loadPublicRelayCertificates(opts.PublicRebroadcastCertificates); err != nil {

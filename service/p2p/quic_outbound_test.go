@@ -562,6 +562,164 @@ func TestResolveQUICRouteUsesCachedAddressWithoutDHT(t *testing.T) {
 	}
 }
 
+func TestIsolatedQUICRouteRequiresCurrentRegistryOrCustomEndpoint(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := peerIDForQUICOutboundTest(t, pub)
+	parent := &Node{}
+	parent.publicPaused.Store(true)
+	backend := &outboundRouteDHT{}
+	node := &Node{primaryNetwork: parent, dht: backend}
+	route := newTestPeerRoute("192.0.2.1:4000")
+	register := func(port int32) {
+		parent.protectedRegistry.Store(&ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{
+			id: {PublicKey: pub, Addresses: &adnladdr.List{Addresses: []adnladdr.Address{
+				adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 2), Port: port},
+			}}},
+		}})
+	}
+	check := func(want string) {
+		t.Helper()
+		got, err := resolveQUICRoute(t.Context(), node, id, pub, route)
+		if want == "" {
+			if got != "" || !errors.Is(err, adnl.ErrNetworkDisabled) {
+				t.Fatalf("isolated route without an endpoint = %q, %v", got, err)
+			}
+		} else if err != nil || got != want {
+			t.Fatalf("isolated route = %q, %v, want %q", got, err, want)
+		}
+	}
+
+	check("")
+	register(4001)
+	check("192.0.2.2:4001")
+	register(4002)
+	check("192.0.2.2:4002")
+	parent.protectedRegistry.Store(nil)
+	check("")
+	register(0)
+	check("")
+	node.customQUICEndpoints = map[PeerID]netip.AddrPort{id: netip.MustParseAddrPort("192.0.2.3:4003")}
+	check("192.0.2.3:4003")
+	register(4004)
+	check("192.0.2.2:4004")
+	if got := backend.calls.Load(); got != 0 {
+		t.Fatalf("isolated DHT lookups = %d", got)
+	}
+}
+
+func TestQUICRouteOfRegisteredPeerWithoutEndpointUsesDHT(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := peerIDForQUICOutboundTest(t, pub)
+
+	tests := []struct {
+		name       string
+		registered []adnladdr.Address
+	}{
+		{name: "no address"},
+		{name: "unspecified UDP address", registered: []adnladdr.Address{adnladdr.UDP{IP: net.IPv4zero, Port: 30303}}},
+		{name: "QUIC port zero", registered: []adnladdr.Address{adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 9)}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &outboundRouteDHT{pub: pub, addresses: &adnladdr.List{
+				Version:   2,
+				Addresses: []adnladdr.Address{adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 7), Port: 4007}},
+			}}
+			node := &Node{dht: backend}
+			node.protectedRegistry.Store(&ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{
+				id: {PublicKey: pub, Addresses: &adnladdr.List{Version: 1, Addresses: tt.registered}},
+			}})
+
+			got, err := resolveQUICRoute(t.Context(), node, id, pub, newTestPeerRoute(""))
+			if err != nil || got != "192.0.2.7:4007" {
+				t.Fatalf("registered peer route = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCachedDiscoveryErrorYieldsOnlyToDialableRegistryAddress(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := peerIDForQUICOutboundTest(t, pub)
+	now := time.Now()
+	lookupErr := errors.New("DHT lookup failed")
+
+	tests := []struct {
+		name       string
+		registered []adnladdr.Address
+		want       error
+	}{
+		{name: "no address", want: lookupErr},
+		{name: "QUIC port zero", registered: []adnladdr.Address{adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 9)}}, want: lookupErr},
+		{name: "IPv4", registered: []adnladdr.Address{adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 9), Port: 4009}}},
+		{name: "IPv6", registered: []adnladdr.Address{adnladdr.UDP6{IP: net.ParseIP("2001:db8::9"), Port: 3009}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := &Node{}
+			node.peerAddresses.cache = map[PeerID]peerAddressCacheEntry{id: {
+				result: peerAddressResult{err: lookupErr}, cachedAt: now, expiresAt: now.Add(time.Minute),
+			}}
+			node.protectedRegistry.Store(&ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{
+				id: {PublicKey: pub, Addresses: &adnladdr.List{Addresses: tt.registered}},
+			}})
+
+			path := quicPeerPath{node: node, id: id, publicKey: pub, route: newTestPeerRoute("")}
+			if err := path.cachedDiscoveryError(now); !errors.Is(err, tt.want) {
+				t.Fatalf("cached discovery error = %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsolatedQUICRouteRevalidatesEndpointAfterDiscovery(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := peerIDForQUICOutboundTest(t, pub)
+	backend := &blockingOutboundRouteDHT{
+		pub: pub,
+		addresses: &adnladdr.List{Addresses: []adnladdr.Address{
+			adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 1), Port: 4000},
+		}},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	node := &Node{dht: backend}
+	route := newTestPeerRoute("")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-backend.started:
+		}
+		node.protectedRegistry.Store(&ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{
+			id: {PublicKey: pub, Addresses: &adnladdr.List{Addresses: []adnladdr.Address{
+				adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 2), Port: 0},
+			}}},
+		}})
+		node.publicPaused.Store(true)
+		close(backend.release)
+	}()
+
+	got, err := resolveQUICRoute(ctx, node, id, pub, route)
+	if !errors.Is(err, adnl.ErrNetworkDisabled) || got != "" || route.QUICAddress() != "" {
+		t.Fatalf("isolated route = %q, cached = %q, err = %v", got, route.QUICAddress(), err)
+	}
+}
+
 func TestResolveQUICRouteRejectsDifferentPeerIdentity(t *testing.T) {
 	remotePub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

@@ -748,6 +748,73 @@ func TestSessionSupervisorDoesNotRecoverTentativeGroupWithoutGenesis(t *testing.
 	}
 }
 
+func TestSessionSupervisorPinsCollatorsPerGroupIdentity(t *testing.T) {
+	local := supervisorTestID(0x61)
+	oldCollator := supervisorTestID(0x62)
+	newCollator := supervisorTestID(0x63)
+	preparer := newSupervisorTestPreparer()
+	supervisor := newSessionSupervisor(zerolog.Nop(), &supervisorTestKeys{ids: [][32]byte{local}},
+		newValidatorTestStorage(), preparer.prepare, oldCollator)
+	supervisor.Start(t.Context())
+	defer supervisor.Close()
+
+	active := supervisorTestGroup(0x64, supervisorTestShard(), local)
+	future := supervisorTestGroup(0x65, supervisorTestShard(), local)
+	next := supervisorTestGroup(0x66, supervisorTestShard(), local)
+	setCollator := func(snapshot *groups.Snapshot, id [32]byte) {
+		snapshot.CollatorIDs = [][32]byte{id}
+		snapshot.CollatorsByValidator = []groups.CollatorRegistryEntry{{
+			ValidatorKeyID: local, CollatorADNLIDs: snapshot.CollatorIDs,
+		}}
+		snapshot.PersistentOverlay = []groups.PersistentOverlayMember{{ADNL: local}, {ADNL: id}}
+	}
+	first := supervisorTestSnapshot(30, []groups.Session{active}, []groups.Session{future})
+	setCollator(first, oldCollator)
+	supervisor.Reconcile(first)
+	waitFor(t, func() bool {
+		return preparer.sessionCount(active.ID) == 1 && preparer.session(active.ID, 0).runCount() == 1 &&
+			preparer.sessionCount(future.ID) == 1
+	}, "initial validator sessions were not prepared")
+	running := preparer.session(active.ID, 0)
+	tentative := preparer.session(future.ID, 0)
+
+	second := supervisorTestSnapshot(31, []groups.Session{active, future}, []groups.Session{next})
+	setCollator(second, newCollator)
+	// A newly available observer shares the session ID with the validator.
+	second.PersistentOverlay = append(second.PersistentOverlay, groups.PersistentOverlayMember{
+		ADNL: oldCollator, ValidatorKeyIDs: [][32]byte{local},
+	})
+	supervisor.Reconcile(second)
+	waitFor(t, func() bool {
+		return running.isClosed() || (running.updateCount() == 1 && tentative.runCount() == 1 &&
+			preparer.sessionCount(active.ID) == 2 && preparer.sessionCount(future.ID) == 2 &&
+			preparer.sessionCount(next.ID) == 2)
+	}, "registry change did not advance the sessions and prepare the new identities")
+	for _, session := range []*supervisorTestSession{running, tentative} {
+		if session.isClosed() || session.isRetired() || session.runCount() != 1 {
+			t.Fatal("a collator change replaced the existing validator runtime")
+		}
+		if state, ok := session.latestState(); !ok || state.MasterchainBlock.SeqNo != 31 {
+			t.Fatal("existing validator runtime missed the masterchain update")
+		}
+	}
+	for _, group := range []groups.Session{active, future, next} {
+		for _, session := range preparer.sessionsFor(group.ID) {
+			config := session.config
+			want := newCollator
+			if session == running || session == tentative {
+				want = oldCollator
+			}
+			if !slices.Equal(config.AllCollators, [][32]byte{want}) ||
+				len(config.CollatorsByValidator) != 1 ||
+				!slices.Equal(config.CollatorsByValidator[0].CollatorADNLIDs, config.AllCollators) ||
+				!slices.Contains(config.OverlayMembers, want) {
+				t.Fatalf("session %x identity %x has inconsistent collators, want %x", group.ID, config.Identity.ADNLID, want)
+			}
+		}
+	}
+}
+
 func TestSessionSupervisorUpdatesParamsAndPinsCriticalRuntime(t *testing.T) {
 	localKey := supervisorTestID(0x61)
 	keys := &supervisorTestKeys{ids: [][32]byte{localKey}}
@@ -803,10 +870,20 @@ func TestSessionSupervisorUpdatesParamsAndPinsCriticalRuntime(t *testing.T) {
 	overlayChanged := supervisorTestSnapshot(33, []groups.Session{group}, nil)
 	overlayChanged.Config.NewConsensus.Shard.SlotsPerLeaderWindow++
 	overlayChanged.PersistentOverlay = []groups.PersistentOverlayMember{{ADNL: supervisorTestID(0x99)}}
+	overlayChanged.Config.AllCurrentValidators = [][32]byte{supervisorTestID(0x99)}
 	supervisor.Reconcile(overlayChanged)
+	waitFor(t, func() bool { return initial.updateCount() == 3 }, "overlay change prevented the state update")
+	if initial.isClosed() || preparer.sessionCount(group.ID) != 1 {
+		t.Fatal("overlay change recreated the existing group identity")
+	}
+
+	limitsChanged := supervisorTestSnapshot(34, []groups.Session{group}, nil)
+	limitsChanged.Config.NewConsensus.Shard.SlotsPerLeaderWindow++
+	limitsChanged.Config.MaxBlockSize++
+	supervisor.Reconcile(limitsChanged)
 	waitFor(t, func() bool {
 		return initial.isClosed() && preparer.sessionCount(group.ID) == 2
-	}, "overlay membership change did not recreate the runtime")
+	}, "candidate limit change did not recreate the runtime")
 	second := preparer.latestSession(group.ID)
 	if !initial.config.RequireFullCollatedData || !second.config.RequireFullCollatedData {
 		t.Fatal("session lost its full collated data policy across masterchain updates")
@@ -1076,6 +1153,8 @@ func TestSessionSupervisorUpdatesStateChangedDuringPreparation(t *testing.T) {
 
 	updated := supervisorTestSnapshot(57, []groups.Session{group}, []groups.Session{marker})
 	updated.Config.NewConsensus.Shard.NoncriticalParams = []groups.NoncriticalParam{{ID: 0, Value: 200}}
+	updated.CollatorIDs = [][32]byte{supervisorTestID(0x97)}
+	updated.PersistentOverlay = []groups.PersistentOverlayMember{{ADNL: updated.CollatorIDs[0]}}
 	supervisor.Reconcile(updated)
 	select {
 	case <-updateObserved:
@@ -1231,7 +1310,7 @@ func TestSessionSupervisorRetriesFailedRuntimeCloseBeforeReplacement(t *testing.
 	}
 
 	rotated := supervisorTestSnapshot(83, []groups.Session{group}, nil)
-	rotated.PersistentOverlay = []groups.PersistentOverlayMember{{ADNL: supervisorTestID(0xd3)}}
+	rotated.Config.MaxBlockSize++
 	supervisor.Reconcile(rotated)
 	select {
 	case <-failedClose.firstClose:

@@ -57,7 +57,7 @@ func TestVerifyShardCandidateDequeueCapability(t *testing.T) {
 	}
 	req.Neighbors = masterchainNeighbor(req, record)
 	req.Neighbors[0].OutMsgQueueInfo = req.Masterchain.OutMsgQueueInfo
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return start }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return start, nil }
 
 	short, err := testBuilder().BuildShard(t.Context(), req)
 	if err != nil {

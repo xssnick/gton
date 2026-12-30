@@ -35,6 +35,9 @@ func (s *Syncer) SyncZeroStateCurrent(ctx context.Context) (*storage.CurrentStat
 	if err != nil {
 		return nil, fmt.Errorf("load shard zero states from masterchain zero state %s: %w", storage.FormatBlockRef(zeroBlock), err)
 	}
+	if peers, ok := s.source.(RegistryAddressSource); ok {
+		peers.InitRegistryAddresses(masterState)
+	}
 
 	current := &storage.CurrentState{
 		SyncedAt:         time.Now(),

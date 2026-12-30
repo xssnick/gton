@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xssnick/gton/service/blockproof"
 	"github.com/xssnick/gton/service/p2p"
 	"github.com/xssnick/gton/service/storage"
 
@@ -66,6 +67,55 @@ func (s *SyncCoordinator) ensureCurrentState(ctx context.Context) error {
 	s.publishCommittedCurrentState(snapshot)
 
 	return s.catchUpCurrentState(ctx)
+}
+
+// CheckStoredHardforks fails when the stored masterchain has passed a configured
+// hardfork on another branch, which happens when the hardfork is added to the
+// global config after its height was applied. Such a node cannot follow the
+// network: no block of the new branch links to its head. It must be called after
+// the node has loaded the global config and before the stored state is used.
+func (s *SyncCoordinator) CheckStoredHardforks(ctx context.Context) error {
+	hardforks := s.node.Hardforks()
+	if len(hardforks) == 0 {
+		return nil
+	}
+
+	current, err := s.storage.CurrentState(ctx)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load current state: %w", err)
+	}
+
+	head := current.Masterchain.Block
+	if head.SeqNo < hardforks[0].SeqNo {
+		return nil
+	}
+	master, err := s.loadBlockStateForApply(ctx, current.Masterchain)
+	if err != nil {
+		return fmt.Errorf("load current masterchain state %s: %w", storage.FormatBlockRef(head), err)
+	}
+
+	for _, hardfork := range hardforks {
+		if hardfork.SeqNo > head.SeqNo {
+			break
+		}
+
+		stored := head
+		if hardfork.SeqNo < head.SeqNo {
+			// The state lists every earlier masterchain block, so the check does
+			// not depend on how much block history is still stored.
+			stored, err = blockproof.OldMasterBlockIDFromState(master.Cell, hardfork.SeqNo)
+			if err != nil {
+				return fmt.Errorf("find masterchain block at hardfork seqno %d in state %s: %w", hardfork.SeqNo, storage.FormatBlockRef(head), err)
+			}
+		}
+		if !stored.Equals(&hardfork) {
+			return fmt.Errorf("stored masterchain (head seqno=%d) is on a branch abandoned by configured hardfork seqno=%d: stored root hash %x, hardfork root hash %x; remove the node database and sync again", head.SeqNo, hardfork.SeqNo, stored.RootHash, hardfork.RootHash)
+		}
+	}
+	return nil
 }
 
 func (s *SyncCoordinator) catchUpCurrentState(ctx context.Context) error {

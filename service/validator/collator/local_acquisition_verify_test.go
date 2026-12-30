@@ -3,6 +3,8 @@ package collator
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"math"
 	"strings"
@@ -1050,5 +1052,67 @@ func TestLocalMasterViewCacheStoreLeavesResidentAlone(t *testing.T) {
 	cache.store(masterViewCacheTestView(20, 0x44))
 	if len(cache.entries) != 1 {
 		t.Fatalf("entries = %d, want only the non-resident view", len(cache.entries))
+	}
+}
+
+// The reference accepts a proof link that prunes BlockExtra and names a zero
+// creator for it, so a masterchain candidate built on such a descriptor is
+// valid.
+func TestValidationTopProofChainAcceptsPrunedBlockExtra(t *testing.T) {
+	blockBOC, err := base64.StdEncoding.DecodeString(loadBenchMainnetFixture(t).BlockBOCBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := cell.FromBOC(blockBOC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := benchMainnetBlock(t)
+	info := &block.BlockInfo
+	fileHash := sha256.Sum256(blockBOC)
+	id := ton.BlockIDExt{
+		Workchain: 0,
+		Shard:     math.MinInt64,
+		SeqNo:     info.SeqNo,
+		RootHash:  root.Hash(),
+		FileHash:  fileHash[:],
+	}
+	master := &localMasterView{context: MasterchainContext{
+		ID:        validationMasterchainBlockID(info.MasterRef),
+		VertSeqno: info.VertSeqNo,
+	}}
+	signatures := blockproof.NewSimplexValidatorSignatureSet(
+		info.GenCatchainSeqno,
+		info.GenValidatorListHashShort,
+		nil,
+		true,
+		nil,
+		0,
+		nil,
+	)
+
+	// The header, the state update and the value flow, without the extra.
+	pruned, err := blockproof.BlockHeaderProof(root, id, 1|2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err := validateValidationTopProofChain(master, id, signatures, []*cell.Cell{pruned})
+	if err != nil {
+		t.Fatalf("proof with a pruned block extra: %v", err)
+	}
+	if links[0].CreatedBy != ([32]byte{}) {
+		t.Fatalf("creator of a pruned block extra = %x, want zero", links[0].CreatedBy)
+	}
+
+	full, err := blockproof.BroadcastProofRoot(id, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err = validateValidationTopProofChain(master, id, signatures, []*cell.Cell{full})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(links[0].CreatedBy[:], block.Extra.CreatedBy) {
+		t.Fatalf("creator = %x, want %x", links[0].CreatedBy, block.Extra.CreatedBy)
 	}
 }

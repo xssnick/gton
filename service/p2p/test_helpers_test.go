@@ -79,6 +79,9 @@ func testOverlaySubscription(sub *overlaySubscription) *overlaySubscription {
 		sub.quicEnvelope = envelope
 	}
 	for _, peer := range sub.peers {
+		if sub.fastSync != nil && sub.fastSync.membership != nil {
+			peer.fixedMember = sub.fastSync.permanent(peer.id)
+		}
 		if peer.route == nil {
 			peer.route = newTestPeerRoute("")
 		}
@@ -319,6 +322,10 @@ type testExternalMessageAdmission struct {
 func (a *testExternalMessageAdmission) AcceptExternalMessage(_ context.Context, event ExternalMessageEvent) error {
 	a.events = append(a.events, event)
 	return a.err
+}
+
+func (a *testExternalMessageAdmission) CheckExternalMessage(_ context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error) {
+	return event, nil
 }
 
 func (a *testExternalMessageAdmission) AcceptCheckedExternalMessage(_ context.Context, event ExternalMessageEvent) error {

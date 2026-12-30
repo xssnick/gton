@@ -33,9 +33,9 @@ type shardBlockCandidateCache struct {
 	maxBytes int64
 	maxItems int
 
-	candidates map[tnstore.BlockRootHash]shardBlockCandidateEntry
-	proofs     map[tnstore.BlockRootHash]shardDescriptionProofEntry
-	assembled  map[tnstore.BlockRootHash]shardBlockAssembledEntry
+	candidates map[blockIDFullKey]shardBlockCandidateEntry
+	proofs     map[blockIDFullKey]shardDescriptionProofEntry
+	assembled  map[blockIDFullKey]shardBlockAssembledEntry
 	bytes      int64
 }
 
@@ -69,7 +69,7 @@ type shardBlockAssembledEntry struct {
 }
 
 type shardCandidateAssembly struct {
-	key       tnstore.BlockRootHash
+	key       blockIDFullKey
 	candidate shardBlockCandidateEntry
 	proof     shardDescriptionProofEntry
 }
@@ -79,9 +79,9 @@ func newShardBlockCandidateCache(ttl time.Duration, maxBytes int64, maxItems int
 		ttl:        ttl,
 		maxBytes:   maxBytes,
 		maxItems:   maxItems,
-		candidates: map[tnstore.BlockRootHash]shardBlockCandidateEntry{},
-		proofs:     map[tnstore.BlockRootHash]shardDescriptionProofEntry{},
-		assembled:  map[tnstore.BlockRootHash]shardBlockAssembledEntry{},
+		candidates: map[blockIDFullKey]shardBlockCandidateEntry{},
+		proofs:     map[blockIDFullKey]shardDescriptionProofEntry{},
+		assembled:  map[blockIDFullKey]shardBlockAssembledEntry{},
 	}
 }
 
@@ -90,7 +90,7 @@ func (c *shardBlockCandidateCache) StoreCandidate(downloaded DownloadedBlock, no
 		return nil, fmt.Errorf("shard block candidate cache is disabled")
 	}
 
-	key := tnstore.BlockKey(downloaded.ID)
+	key := newBlockIDFullKey(downloaded.ID)
 	entry := shardBlockCandidateEntry{
 		block:      shardBlockCandidateFrom(downloaded),
 		receivedAt: now,
@@ -158,7 +158,7 @@ func (c *shardBlockCandidateCache) StoreProofs(proofs []ShardDescriptionProof, h
 	c.mu.Lock()
 	c.pruneExpiredLocked(now)
 	for _, entry := range entries {
-		key := tnstore.BlockKey(entry.block)
+		key := newBlockIDFullKey(entry.block)
 		if _, ok := c.assembled[key]; ok {
 			continue
 		}
@@ -173,7 +173,7 @@ func (c *shardBlockCandidateCache) StoreProofs(proofs []ShardDescriptionProof, h
 	// ready pair first, then decode them independently after releasing the lock.
 	assemblies := make([]shardCandidateAssembly, 0, len(entries))
 	for _, entry := range entries {
-		key := tnstore.BlockKey(entry.block)
+		key := newBlockIDFullKey(entry.block)
 		if _, ok := c.assembled[key]; ok {
 			continue
 		}
@@ -229,7 +229,7 @@ func assembleShardCandidate(candidate shardBlockCandidateEntry, proof shardDescr
 	return []DownloadedBlock{*block}, nil
 }
 
-func (c *shardBlockCandidateCache) reserveAssemblyLocked(key tnstore.BlockRootHash, now time.Time) {
+func (c *shardBlockCandidateCache) reserveAssemblyLocked(key blockIDFullKey, now time.Time) {
 	assembled := shardBlockAssembledEntry{
 		receivedAt: now,
 		expiresAt:  now.Add(c.ttl),
@@ -240,7 +240,7 @@ func (c *shardBlockCandidateCache) reserveAssemblyLocked(key tnstore.BlockRootHa
 	c.bytes += assembled.bytes
 }
 
-func (c *shardBlockCandidateCache) completeAssembly(key tnstore.BlockRootHash, succeeded bool) {
+func (c *shardBlockCandidateCache) completeAssembly(key blockIDFullKey, succeeded bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -305,7 +305,7 @@ func (c *shardBlockCandidateCache) pruneExpiredLocked(now time.Time) {
 
 func (c *shardBlockCandidateCache) pruneOverflowLocked() {
 	for len(c.candidates)+len(c.proofs)+len(c.assembled) > c.maxItems || c.bytes > c.maxBytes {
-		var oldestKey tnstore.BlockRootHash
+		var oldestKey blockIDFullKey
 		oldestKind := ""
 		var oldestAt time.Time
 		for key, entry := range c.candidates {
@@ -358,7 +358,7 @@ func (c *shardBlockCandidateCache) pruneOverflowLocked() {
 	}
 }
 
-func (c *shardBlockCandidateCache) assemblyInProgressLocked(key tnstore.BlockRootHash) bool {
+func (c *shardBlockCandidateCache) assemblyInProgressLocked(key blockIDFullKey) bool {
 	entry, ok := c.assembled[key]
 
 	return ok && entry.assembling

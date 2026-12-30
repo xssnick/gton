@@ -787,3 +787,314 @@ func TestAcceptedStatePublicationRefusesWhatIsNotAFullOrdinaryState(t *testing.T
 		})
 	}
 }
+
+// An accepted block is ahead of the applied state, so lookups that answer from
+// history must not return it until the apply pipeline publishes it, whichever of
+// the two publications comes first.
+func TestAcceptedStateStaysOutOfHistoryLookups(t *testing.T) {
+	pipelineArtifacts := func(fixture acceptedBlockFixture) storage.LiveBlockArtifacts {
+		artifacts := fixture.artifacts()
+		// Stand-in cells, so the view build is skipped.
+		artifacts.AvailabilityOnly = true
+		return artifacts
+	}
+	checkLookups := func(t *testing.T, live *Store, block ton.BlockIDExt, visible bool) {
+		t.Helper()
+
+		ctx := context.Background()
+		key := storage.BlockHistoryKey{Workchain: block.Workchain, Shard: block.Shard}
+		bySeqno, seqnoErr := live.LookupBlockBySeqNoForPrefix(ctx, storage.BlockSeqRefFromBlock(block))
+		byLT, ltErr := live.LookupBlockByLTForPrefix(ctx, key, 150)
+		byUTime, utimeErr := live.LookupBlockByUnixTimeForPrefix(ctx, key, 1_720_000_000)
+
+		for _, lookup := range []struct {
+			name  string
+			block ton.BlockIDExt
+			err   error
+		}{{"seqno", bySeqno, seqnoErr}, {"lt", byLT, ltErr}, {"utime", byUTime, utimeErr}} {
+			if !visible {
+				if !errors.Is(lookup.err, storage.ErrNotFound) {
+					t.Errorf("%s lookup of an unapplied block: seqno=%d err=%v, want ErrNotFound", lookup.name, lookup.block.SeqNo, lookup.err)
+				}
+				continue
+			}
+			if lookup.err != nil || !blockIDEqual(lookup.block, block) {
+				t.Errorf("%s lookup of an applied block: seqno=%d err=%v", lookup.name, lookup.block.SeqNo, lookup.err)
+			}
+		}
+		if _, err := live.BlockState(ctx, block); err != nil {
+			t.Errorf("exact block state read: %v", err)
+		}
+	}
+
+	t.Run("accepted first", func(t *testing.T) {
+		live, _ := acceptedStateStore(t)
+		fixture := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+5, 0xe8)
+		if err := live.PublishAcceptedBlockState(fixture.artifacts()); err != nil {
+			t.Fatalf("publish the accepted block state: %v", err)
+		}
+		checkLookups(t, live, fixture.block, false)
+
+		if err := live.PublishLiveBlockArtifacts(pipelineArtifacts(fixture)); err != nil {
+			t.Fatalf("publish the pipeline copy of the block: %v", err)
+		}
+		checkLookups(t, live, fixture.block, true)
+	})
+
+	t.Run("pipeline first", func(t *testing.T) {
+		live, _ := acceptedStateStore(t)
+		fixture := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+5, 0xec)
+		if err := live.PublishLiveBlockArtifacts(pipelineArtifacts(fixture)); err != nil {
+			t.Fatalf("publish the pipeline copy of the block: %v", err)
+		}
+		if err := live.PublishAcceptedBlockState(fixture.artifacts()); err != nil {
+			t.Fatalf("publish the accepted block state: %v", err)
+		}
+		checkLookups(t, live, fixture.block, true)
+
+		// The applied state passes the block without naming it. The release of the
+		// accepted publication must leave the pipeline's unflushed copy in place.
+		advanceAppliedShardTop(t, live, fixture.block.SeqNo+3, 902, 0xed)
+		checkLookups(t, live, fixture.block, true)
+	})
+}
+
+// The apply pipeline can run ahead of the internal ingest of the same block. Its
+// state is already served then, so the ingest must only record the certificate
+// kind: a rebuild would replace the resident state or be thrown away while its
+// records stay pinned in the pending entry.
+func TestNonfinalIngestDoesNotRebuildThePipelinesState(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		name := "pipeline, non-final"
+		if accepted {
+			name = "pipeline, accepted, non-final"
+		}
+		t.Run(name, func(t *testing.T) {
+			live, _ := acceptedStateStore(t, Options{MasterBlockCache: 4, ShardBlockCache: 64, NonFinalEnabled: true})
+			fixture := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+2, 0xf0)
+			prev := testLiveBlockID(0, acceptedStateShardID(), acceptedStateAppliedSeqno, 0x60)
+
+			// Stand-in cells again, so the view build is skipped; see ingestArtifacts.
+			pipeline := fixture.artifacts()
+			pipeline.AvailabilityOnly = true
+			if err := live.PublishLiveBlockArtifacts(pipeline); err != nil {
+				t.Fatalf("publish the pipeline copy of the block: %v", err)
+			}
+			if accepted {
+				if err := live.PublishAcceptedBlockState(fixture.artifacts()); err != nil {
+					t.Fatalf("publish the accepted block state: %v", err)
+				}
+			}
+			ingest := fixture.ingestArtifacts(t, appliedShardTopState(0x60), prev)
+			if err := live.PublishNonfinalBlockArtifacts(ingest, storage.LiveBlockNonfinalSigned); err != nil {
+				t.Fatalf("publish the block through the ingest: %v", err)
+			}
+
+			state, err := live.BlockState(context.Background(), fixture.block)
+			if err != nil {
+				t.Fatalf("block state after the ingest: %v", err)
+			}
+			if state.Cell != fixture.state {
+				t.Error("the ingest replaced the published state with a second materialization")
+			}
+			if signed, _ := live.NonfinalPendingShardBlocks(nil); len(signed) != 1 || !blockIDEqual(signed[0], fixture.block) {
+				t.Errorf("pending non-final signed blocks = %v, want the published block", signed)
+			}
+
+			live.mu.RLock()
+			records := live.nonFinalPending[storage.BlockKey(fixture.block)].cells.Len()
+			live.mu.RUnlock()
+			if records != 0 {
+				t.Errorf("pending entry pins %d rebuilt cell records, want none", records)
+			}
+		})
+	}
+}
+
+// The state of a non-final block is a lazy tree. Cells that first appeared in an
+// accepted, not yet applied predecessor must be reachable from it, whatever order
+// the acceptance, the ingest of the accepted block and the successor come in.
+func TestNonfinalSuccessorOfAcceptedBlocksIsReadable(t *testing.T) {
+	applied := testLiveBlockID(0, acceptedStateShardID(), acceptedStateAppliedSeqno, 0x60)
+	appliedState := appliedShardTopState(0x60)
+	created := func(value uint64) *cell.Cell {
+		return cell.BeginCell().MustStoreUInt(value, 64).
+			MustStoreRef(cell.BeginCell().MustStoreUInt(value+1, 64).EndCell()).
+			EndCell()
+	}
+
+	first := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+1, 0xa1)
+	first.state = cell.BeginCell().MustStoreUInt(0xa1, 32).MustStoreRef(created(10)).EndCell()
+	second := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+2, 0xa2)
+	second.state = cell.BeginCell().MustStoreUInt(0xa2, 32).
+		MustStoreRef(first.state.MustPeekRef(0)).MustStoreRef(created(20)).EndCell()
+	// The successor keeps one subtree of each accepted block.
+	successor := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+3, 0xa3)
+	successor.state = cell.BeginCell().MustStoreUInt(0xa3, 32).
+		MustStoreRef(second.state.MustPeekRef(0)).MustStoreRef(second.state.MustPeekRef(1)).EndCell()
+
+	firstIngest := first.ingestArtifacts(t, appliedState, applied)
+	secondIngest := second.ingestArtifacts(t, first.state, first.block)
+	successorIngest := successor.ingestArtifacts(t, second.state, second.block)
+
+	accept := func(t *testing.T, live *Store, fixture acceptedBlockFixture, ingest storage.LiveBlockArtifacts) {
+		t.Helper()
+
+		artifacts := fixture.artifacts()
+		artifacts.Meta = ingest.Meta
+		artifacts.StateUpdate = ingest.StateUpdate
+		if err := live.PublishAcceptedBlockState(artifacts); err != nil {
+			t.Fatalf("publish the accepted block %d: %v", fixture.block.SeqNo, err)
+		}
+	}
+	ingest := func(t *testing.T, live *Store, artifacts storage.LiveBlockArtifacts) {
+		t.Helper()
+
+		if err := live.PublishNonfinalBlockArtifacts(artifacts, storage.LiveBlockNonfinalSigned); err != nil {
+			t.Fatalf("ingest block %d: %v", artifacts.Block.SeqNo, err)
+		}
+	}
+
+	orders := map[string]func(*testing.T, *Store){
+		"accepted, ingested, successor": func(t *testing.T, live *Store) {
+			accept(t, live, first, firstIngest)
+			ingest(t, live, firstIngest)
+			accept(t, live, second, secondIngest)
+			ingest(t, live, secondIngest)
+			ingest(t, live, successorIngest)
+		},
+		"accepted, successor, ingested": func(t *testing.T, live *Store) {
+			accept(t, live, first, firstIngest)
+			accept(t, live, second, secondIngest)
+			ingest(t, live, successorIngest)
+			ingest(t, live, firstIngest)
+			ingest(t, live, secondIngest)
+		},
+		"successor waits, accepted, ingested": func(t *testing.T, live *Store) {
+			ingest(t, live, successorIngest)
+			accept(t, live, first, firstIngest)
+			accept(t, live, second, secondIngest)
+			ingest(t, live, firstIngest)
+			ingest(t, live, secondIngest)
+		},
+	}
+	for name, publish := range orders {
+		t.Run(name, func(t *testing.T) {
+			live, _ := acceptedStateStore(t, Options{
+				MasterBlockCache:   4,
+				ShardBlockCache:    64,
+				NonFinalEnabled:    true,
+				NonFinalCellLoader: nonfinalTestCellDB(t, appliedState),
+			})
+			publish(t, live)
+
+			state, err := live.BlockState(context.Background(), successor.block)
+			if err != nil {
+				t.Fatalf("successor state: %v", err)
+			}
+			if err = nonfinalTestWalk(state.Cell); err != nil {
+				t.Fatalf("walk the successor state: %v", err)
+			}
+			for _, accepted := range []acceptedBlockFixture{first, second} {
+				state, err = live.BlockState(context.Background(), accepted.block)
+				if err != nil || state.Cell != accepted.state {
+					t.Fatalf("accepted block %d lost its resident state: %v", accepted.block.SeqNo, err)
+				}
+			}
+			if signed, _ := live.NonfinalPendingShardBlocks(nil); len(signed) != 3 {
+				t.Fatalf("listed blocks = %d, want the two accepted blocks and the successor", len(signed))
+			}
+
+			advanceAppliedShardTop(t, live, successor.block.SeqNo+1, 901, 0x70)
+			live.mu.RLock()
+			pending, indexed := len(live.nonFinalPending), len(live.nonFinalCellIndex)
+			live.mu.RUnlock()
+			if pending != 0 || indexed != 0 {
+				t.Fatalf("after the applied state passed: pending=%d indexed cells=%d, want none", pending, indexed)
+			}
+		})
+	}
+}
+
+// Accepted blocks alone need no cell records: each of them brings its own
+// resident state. Only a non-final successor pays for the encoding.
+func TestAcceptedBlocksAloneIndexNoCells(t *testing.T) {
+	live, _ := acceptedStateStore(t, Options{MasterBlockCache: 4, ShardBlockCache: 64, NonFinalEnabled: true})
+	fixture := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+1, 0xf4)
+	ingest := fixture.ingestArtifacts(t, appliedShardTopState(0x60),
+		testLiveBlockID(0, acceptedStateShardID(), acceptedStateAppliedSeqno, 0x60))
+
+	artifacts := fixture.artifacts()
+	artifacts.StateUpdate = ingest.StateUpdate
+	if err := live.PublishAcceptedBlockState(artifacts); err != nil {
+		t.Fatalf("publish the accepted block state: %v", err)
+	}
+	if err := live.PublishNonfinalBlockArtifacts(ingest, storage.LiveBlockNonfinalSigned); err != nil {
+		t.Fatalf("publish the block through the ingest: %v", err)
+	}
+
+	live.mu.RLock()
+	records := live.nonFinalPending[storage.BlockKey(fixture.block)].cells.Len()
+	live.mu.RUnlock()
+	if records != 0 {
+		t.Fatalf("pending entry holds %d cell records, want none", records)
+	}
+}
+
+// A slot can end up both notarized and skipped, so a notarized block and the
+// block that was applied instead can share a height. Neither the publication nor
+// the release of the notarized one may take the applied block out of the seqno
+// lookup.
+func TestNotarizedSiblingLeavesTheAppliedBlockInTheSeqnoLookup(t *testing.T) {
+	for _, siblingFirst := range []bool{false, true} {
+		name := "applied first"
+		if siblingFirst {
+			name = "sibling first"
+		}
+		t.Run(name, func(t *testing.T) {
+			live, _ := acceptedStateStore(t, Options{MasterBlockCache: 4, ShardBlockCache: 64, NonFinalEnabled: true})
+			applied := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+1, 0xa5)
+			sibling := newAcceptedBlockFixture(t, acceptedStateAppliedSeqno+1, 0xb5)
+			prev := testLiveBlockID(0, acceptedStateShardID(), acceptedStateAppliedSeqno, 0x60)
+
+			publishApplied := func() {
+				artifacts := applied.artifacts()
+				// Stand-in cells, so the view build is skipped.
+				artifacts.AvailabilityOnly = true
+				if err := live.PublishLiveBlockArtifacts(artifacts); err != nil {
+					t.Fatalf("publish the applied block: %v", err)
+				}
+			}
+			publishSibling := func() {
+				ingest := sibling.ingestArtifacts(t, appliedShardTopState(0x60), prev)
+				if err := live.PublishNonfinalBlockArtifacts(ingest, storage.LiveBlockNonfinalNotarized); err != nil {
+					t.Fatalf("publish the notarized sibling: %v", err)
+				}
+				if _, err := live.BlockState(context.Background(), sibling.block); err != nil {
+					t.Fatalf("notarized sibling state: %v", err)
+				}
+			}
+			checkLookup := func(stage string) {
+				found, err := live.LookupBlockBySeqNo(context.Background(), storage.BlockSeqRefFromBlock(applied.block))
+				if err != nil || !blockIDEqual(found, applied.block) {
+					t.Fatalf("%s: seqno lookup = %x, %v, want the applied block", stage, found.RootHash, err)
+				}
+			}
+
+			if siblingFirst {
+				publishSibling()
+				publishApplied()
+			} else {
+				publishApplied()
+				publishSibling()
+			}
+			checkLookup("both published")
+
+			advanceAppliedShardTop(t, live, applied.block.SeqNo+2, 901, 0x70)
+			if _, err := live.BlockState(context.Background(), sibling.block); !errors.Is(err, storage.ErrNotFound) {
+				t.Fatalf("sibling state after its release = %v, want ErrNotFound", err)
+			}
+			checkLookup("sibling released")
+		})
+	}
+}

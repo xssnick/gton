@@ -203,17 +203,13 @@ func TestSemanticVerifierRanksConcurrentLaneFailuresDeterministically(t *testing
 }
 
 // A candidate is either valid or it is not, whatever the machine it lands on:
-// the number of workers must not change the verdict, the account root, or the
-// message a rejection reports.
+// the number of workers must not change the verdict or the message a rejection
+// reports.
 func TestSemanticVerifierVerdictIsIndependentOfWorkerCount(t *testing.T) {
 	original := runtime.GOMAXPROCS(0)
 	t.Cleanup(func() { runtime.GOMAXPROCS(original) })
 
-	type outcome struct {
-		root cell.Hash
-		fail string
-	}
-	results := make([]outcome, 0, 2)
+	results := make([]string, 0, 2)
 	for _, procs := range []int{1, 8} {
 		runtime.GOMAXPROCS(procs)
 
@@ -235,22 +231,37 @@ func TestSemanticVerifierVerdictIsIndependentOfWorkerCount(t *testing.T) {
 			t.Fatalf("GOMAXPROCS=%d: a rejected lane was accepted", procs)
 		}
 
-		results = append(results, outcome{
-			root: replay.replayedAccounts.RootCell().HashKey(),
-			fail: err.Error(),
-		})
+		results = append(results, err.Error())
 	}
 	if results[0] != results[1] {
-		t.Fatalf("worker count changed the outcome: %+v vs %+v", results[0], results[1])
+		t.Fatalf("worker count changed the outcome: %q vs %q", results[0], results[1])
 	}
 }
 
-// The replay no longer walks the candidate's account dictionary; it rebuilds
-// the dictionary from the predecessor and compares roots. That comparison is
-// the only thing standing between a tampered dictionary and acceptance, so it
-// has to reject every shape of tampering on its own.
+// The dictionary scan binds every changed account to an AccountBlock and the
+// lanes bind every AccountBlock to the account stored for it. No tampering may
+// pass both.
 func TestSemanticVerifierRejectsTamperedAccountDictionary(t *testing.T) {
+	firstKey := cell.BeginCell().MustStoreSlice(bytes.Repeat([]byte{0x01}, 32), 256).EndCell()
 	tamper := map[string]func(*testing.T, *tlb.ShardAccountsAugDict){
+		"entry changed": func(t *testing.T, accounts *tlb.ShardAccountsAugDict) {
+			value, err := accounts.LoadValue(firstKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var account tlb.ShardAccount
+			if err = tlb.LoadFromCell(&account, value); err != nil {
+				t.Fatal(err)
+			}
+			account.LastTransLT++
+			changed, err := tlb.ToCell(&account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = accounts.Set(firstKey, changed); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"entry added": func(t *testing.T, accounts *tlb.ShardAccountsAugDict) {
 			extra := address.NewAddress(0, 0, bytes.Repeat([]byte{0xfe}, 32))
 			key := cell.BeginCell().MustStoreSlice(extra.Data(), 256).EndCell()
@@ -264,10 +275,7 @@ func TestSemanticVerifierRejectsTamperedAccountDictionary(t *testing.T) {
 			}
 		},
 		"entry removed": func(t *testing.T, accounts *tlb.ShardAccountsAugDict) {
-			key := cell.BeginCell().
-				MustStoreSlice(bytes.Repeat([]byte{0x01}, 32), 256).
-				EndCell()
-			if err := accounts.Delete(key); err != nil {
+			if err := accounts.Delete(firstKey); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -278,9 +286,11 @@ func TestSemanticVerifierRejectsTamperedAccountDictionary(t *testing.T) {
 			replay := semanticMultiAccountReplay(t, 4)
 			apply(t, replay.candidate.state.Accounts.ShardAccounts)
 
-			err := replay.verifyAccounts()
-			if !errors.Is(err, ErrInvalidInput) ||
-				!strings.Contains(err.Error(), "replayed account dictionary differs") {
+			err := replay.precheckAccountUpdates()
+			if err == nil {
+				err = replay.verifyAccounts()
+			}
+			if !errors.Is(err, ErrInvalidInput) {
 				t.Fatalf("tampered dictionary error = %v", err)
 			}
 		})
@@ -294,15 +304,72 @@ func TestSemanticVerifierReplayIsStableAcrossRuns(t *testing.T) {
 	if err := replay.verifyAccounts(); err != nil {
 		t.Fatalf("first replay: %v", err)
 	}
-	want := replay.replayedAccounts.RootCell().HashKey()
 
 	for i := 0; i < 8; i++ {
 		fresh, _ := semanticOrdinaryReplay(t)
 		if err := fresh.verifyAccounts(); err != nil {
 			t.Fatalf("replay %d: %v", i, err)
 		}
-		if got := fresh.replayedAccounts.RootCell().HashKey(); got != want {
-			t.Fatalf("replay %d produced account root %x, want %x", i, got, want)
-		}
+	}
+}
+
+// A lane compares its result with the account stored in the candidate state and
+// needs nothing from the predecessor: the balances a collated proof holds there
+// depend on the order of the collator's updates.
+func TestSemanticAccountLaneMergeReadsOnlyCandidateAccounts(t *testing.T) {
+	req := emptyCandidateRequest(t)
+	account := activeContract{
+		address: address.NewAddress(0, 0, bytes.Repeat([]byte{0x20}, 32)),
+		code:    externalAcceptCode(t),
+		balance: 1_000_000_000,
+	}
+	stored := new(tlb.ShardAccount)
+	if err := parseExact(stored, activeShardAccount(t, account, req.Header.GenUtime)); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := tvm.PrepareAccount(stored, account.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := semanticAccountLane{account: accountLane{current: prepared, originallyExists: true}}
+	copy(written.key[:], account.address.Data())
+	written.account.key = written.key
+
+	absent := mergeableLane(t, 0x20)
+	absent.key = written.key
+	absent.account.key = written.key
+	absent.account.originallyExists = true
+
+	other := account
+	other.balance++
+	tests := []struct {
+		name     string
+		accounts *tlb.ShardAccountsAugDict
+		lane     semanticAccountLane
+		want     string
+	}{
+		{"written", activeContracts(t, req.Header.GenUtime, account), written, ""},
+		{"written differently", activeContracts(t, req.Header.GenUtime, other), written, "differs from candidate state"},
+		{"written but absent", activeContracts(t, req.Header.GenUtime), written, "is absent from candidate state"},
+		{"destroyed", activeContracts(t, req.Header.GenUtime), absent, ""},
+		{"destroyed but stored", activeContracts(t, req.Header.GenUtime, account), absent, "left nonexistent"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			replay, _ := semanticOrdinaryReplay(t)
+			replay.previous = nil
+			replay.candidate.state.Accounts.ShardAccounts = test.accounts
+
+			err := replay.mergeAccountLanes([]semanticAccountLane{test.lane})
+			if test.want == "" {
+				if err != nil {
+					t.Fatalf("merge: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("merge error = %v, want one containing %q", err, test.want)
+			}
+		})
 	}
 }

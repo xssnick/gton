@@ -144,6 +144,76 @@ func TestRegistryUpdatesADNLNodeAndAuthenticatesDirectoryKey(t *testing.T) {
 	}
 }
 
+func TestRegistryRecordWithReverseAddressDecodes(t *testing.T) {
+	key := registryTestKey(t)
+	direct := &adnladdr.List{Addresses: []adnladdr.Address{
+		adnladdr.UDP{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 19500},
+		adnladdr.QUIC{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 20500},
+	}}
+	info := adnl.NodeInfo{
+		ID:       keys.PublicKeyED25519{Key: key.key.Public().(ed25519.PublicKey)},
+		AddrList: &adnladdr.List{Addresses: append([]adnladdr.Address{adnladdr.Reverse{}}, direct.Addresses...)},
+	}
+	data, err := tl.Serialize(info, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := cell.BeginCell().MustStoreSlice(data, uint(len(data))*8).EndCell()
+
+	decoded, err := DecodeADNLNode(key.id, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.AddrList.Addresses) != 3 || !sameEndpoints(decoded.AddrList, info.AddrList) {
+		t.Fatalf("decoded addresses = %+v", decoded.AddrList)
+	}
+	if sameEndpoints(decoded.AddrList, direct) {
+		t.Fatal("dropping the reverse address was not noticed")
+	}
+}
+
+func TestRegistryAddressDeadlinesSurviveUnrelatedNodeChange(t *testing.T) {
+	key := registryTestKey(t)
+	identity := Identity{
+		Info: adnl.NodeInfo{
+			ID: keys.PublicKeyED25519{Key: key.key.Public().(ed25519.PublicKey)},
+			AddrList: &adnladdr.List{Addresses: []adnladdr.Address{
+				adnladdr.UDP{IP: net.IPv4(127, 0, 0, 1), Port: 19500},
+			}},
+		},
+		Sign: func(p []byte) []byte { return ed25519.Sign(key.key, p) },
+	}
+
+	now := time.Unix(1000, 0)
+	for _, allowAt := range []uint32{0, 1020} {
+		network := &registryNetworkTest{local: []Identity{identity}}
+		w := NewWatcher(network, WatcherOptions{}, zerolog.Nop())
+		state := &State{Config: Config{NodeUpdatePeriod: 120}, Nodes: cell.NewDict(256)}
+		update := &watcherUpdate{registry: state}
+		node := tlb.ValidatorRegistryNode{Roles: RoleProtectedOverlay, AllowUpdateADNLNodeAt: allowAt}
+		if err := state.Nodes.Set(cell.BeginCell().MustStoreSlice(key.id[:], 256).EndCell(), registryTestCell(t, &node)); err != nil {
+			t.Fatal(err)
+		}
+
+		w.update(t.Context(), update, now)
+		sent := 0
+		if allowAt == 0 {
+			sent = 1
+		}
+		if err := state.Nodes.SetIntKey(big.NewInt(9), registryTestCell(t, &node)); err != nil {
+			t.Fatal(err)
+		}
+		w.update(t.Context(), update, now.Add(19*time.Second))
+		if len(network.sent) != sent {
+			t.Fatalf("allow_at=%d: sent %d updates before deadline, want %d", allowAt, len(network.sent), sent)
+		}
+		w.update(t.Context(), update, now.Add(20*time.Second))
+		if len(network.sent) != sent+1 {
+			t.Errorf("allow_at=%d: sent %d updates at deadline, want %d", allowAt, len(network.sent), sent+1)
+		}
+	}
+}
+
 func TestRegistryVotingAppliesOperatorMaskAndChainReceipt(t *testing.T) {
 	key := registryTestKey(t)
 	pub := key.key.Public().(ed25519.PublicKey)
@@ -211,6 +281,47 @@ func TestRegistryVotingAppliesOperatorMaskAndChainReceipt(t *testing.T) {
 	}
 	if len(network.sent) != 1 {
 		t.Fatal("submitted already recorded vote")
+	}
+}
+
+func TestRegistryVoteRetrySurvivesUnrelatedVotingChange(t *testing.T) {
+	key := registryTestKey(t)
+	state, master := maintenanceTestState(t, key)
+	state.LastValidatorSetUpdate = master.Seqno
+	state.Votings = cell.NewDict(320)
+	set, err := state.masterConfig.GetParam(tlb.ConfigParamCurrentValidators)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ballot := registryTestCell(t, &tlb.ValidatorRegistryVoting{
+		EndsAt: 1030, CreatedLT: 123, RequiredWeight: 4,
+		Votes: cell.BeginCell().MustStoreBoolBit(false).EndCell(), ValidatorSet: set,
+	})
+	addBallot := func(id [32]byte) {
+		t.Helper()
+		k := cell.BeginCell().MustStoreSlice(id[:], 256).MustStoreUInt(uint64(RoleProtectedOverlay), 32).MustStoreUInt(0, 32).EndCell()
+		if err := state.Votings.Set(k, ballot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := [32]byte{9}
+	addBallot(target)
+	policy := &VotingPolicyStore{}
+	policy.current.Store(&votingPolicy{rules: map[[32]byte]roleMask{target: {add: RoleProtectedOverlay}}})
+	network := &registryNetworkTest{}
+	w := NewWatcher(network, WatcherOptions{Keys: key, Voting: policy}, zerolog.Nop())
+	update := &watcherUpdate{master: master, registry: state}
+
+	now := time.Unix(1000, 0)
+	w.update(t.Context(), update, now)
+	addBallot([32]byte{10})
+	w.update(t.Context(), update, now.Add(19*time.Second))
+	if len(network.sent) != 1 {
+		t.Fatalf("sent %d votes before retry deadline, want 1", len(network.sent))
+	}
+	w.update(t.Context(), update, now.Add(20*time.Second))
+	if len(network.sent) != 2 {
+		t.Fatalf("sent %d votes at retry deadline, want 2", len(network.sent))
 	}
 }
 

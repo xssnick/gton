@@ -655,7 +655,6 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 	})
 
 	var warmupCalls atomic.Int32
-	firstWarmupDone := make(chan struct{})
 	retryStarted := make(chan struct{}, 1)
 	releaseRetry := make(chan struct{})
 	base.queryResponder = func(req tl.Serializable, result tl.Serializable) error {
@@ -663,14 +662,7 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 			return nil
 		}
 
-		call := warmupCalls.Add(1)
-		if call <= overlayAdmissionAttempts {
-			if call == overlayAdmissionAttempts {
-				close(firstWarmupDone)
-			}
-			return errors.New("warmup failed")
-		}
-
+		warmupCalls.Add(1)
 		select {
 		case retryStarted <- struct{}{}:
 		default:
@@ -680,26 +672,22 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 		return nil
 	}
 
+	// A peer attached while public overlays are paused gets no warmup.
 	ensureTestBroadcastReceiver(t, sub)
+	node.publicPaused.Store(true)
 	if !sub.attachPooledPeer(pooled, announced) {
 		t.Fatal("public advertised peer was not attached")
 	}
+	node.publicPaused.Store(false)
 	peer := sub.peers[peerID]
 	if peer == nil {
 		t.Fatal("attached peer missing")
 	}
-
-	select {
-	case <-firstWarmupDone:
-	case <-time.After(time.Second):
-		t.Fatal("initial public peer warmup did not run")
-	}
-	waitForTestPeerWarmupIdle(t, peer)
-	if stats := peer.statsSnapshot(); !stats.pending || stats.alive {
-		t.Fatalf("failed warmup stats = pending %v alive %v, want pending true alive false", stats.pending, stats.alive)
+	if stats := peer.statsSnapshot(); !stats.pending || stats.alive || warmupCalls.Load() != 0 {
+		t.Fatalf("unprobed peer = pending %v alive %v after %d probes, want pending true alive false after 0", stats.pending, stats.alive, warmupCalls.Load())
 	}
 	if got := sub.aliveKnownPeerCount(); got != 0 {
-		t.Fatalf("failed warmup public peer counted as alive known: %d", got)
+		t.Fatalf("pending public peer counted as alive known: %d", got)
 	}
 
 	attached, err := sub.connectOverlayNode(context.Background(), *announced)
@@ -723,14 +711,14 @@ func TestExistingPendingPublicPeerRediscoveryRetriesWarmup(t *testing.T) {
 		t.Fatal("rediscovered running pending peer should not attach a duplicate")
 	}
 	time.Sleep(50 * time.Millisecond)
-	if got := warmupCalls.Load(); got != overlayAdmissionAttempts+1 {
-		t.Fatalf("warmup calls while retry runs = %d, want %d", got, overlayAdmissionAttempts+1)
+	if got := warmupCalls.Load(); got != 1 {
+		t.Fatalf("warmup calls while retry runs = %d, want 1", got)
 	}
 
 	close(releaseRetry)
 	waitForTestAliveKnownPeerCount(t, sub, 1)
-	if got := warmupCalls.Load(); got != overlayAdmissionAttempts+1 {
-		t.Fatalf("warmup calls after retry = %d, want %d", got, overlayAdmissionAttempts+1)
+	if got := warmupCalls.Load(); got != 1 {
+		t.Fatalf("warmup calls after retry = %d, want 1", got)
 	}
 	if stats := peer.statsSnapshot(); stats.pending || !stats.alive {
 		t.Fatalf("retried warmup stats = pending %v alive %v, want pending false alive true", stats.pending, stats.alive)

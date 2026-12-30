@@ -586,7 +586,7 @@ func (e *plumtreeEngine) precheckSimpleLocked(
 		return actions, err
 	}
 
-	if _, ok := e.simpleStates[key.broadcastID]; !ok && e.delivered.contains(key.broadcastID) {
+	if e.isSettledBroadcastLocked(key.broadcastID) {
 		return plumtreeActions{}, fmt.Errorf("known Plumtree simple broadcast")
 	}
 	return e.checkDuplicateSimpleLocked(now, payloadContext.from, key)
@@ -612,7 +612,8 @@ func (e *plumtreeEngine) checkDuplicateSimpleLocked(
 	from PeerID,
 	key plumtreePartKey,
 ) (plumtreeActions, error) {
-	if _, ok := e.simpleStates[key.broadcastID]; ok {
+	// The sender chooses a simple broadcast's id, so it may name an FEC broadcast.
+	if e.hasStateLocked(key.broadcastID) {
 		e.removeEagerLocked(&e.slots[key.treeIndex], from)
 		return e.pruneActions(now, from, key),
 			fmt.Errorf("duplicate Plumtree simple payload")
@@ -682,6 +683,10 @@ func (e *plumtreeEngine) recheckFECLocked(
 		}
 		state.retainedWireBytes += wireBytes
 		return state, plumtreeActions{}, nil
+	}
+	// The delivered cache is bounded and may have forgotten a live simple state.
+	if _, collides := e.simpleStates[prepared.key.broadcastID]; collides {
+		return nil, plumtreeActions{}, fmt.Errorf("Plumtree broadcast id collision")
 	}
 
 	wireBytes := e.retainedPartBytes(prepared.wire.Message)

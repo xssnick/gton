@@ -10,7 +10,7 @@ require (
 	github.com/prometheus/client_model v0.6.3
 	github.com/rs/zerolog v1.35.1
 	github.com/xssnick/raptorq v1.7.0
-	github.com/xssnick/tonutils-go v1.20.1-0.20261228125120-1a071dd39023
+	github.com/xssnick/tonutils-go v1.20.1-0.20261230115031-a3abf890862c
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0
 )
@@ -31,6 +31,7 @@ require (
 	github.com/cockroachdb/redact v1.1.8 // indirect
 	github.com/cockroachdb/swiss v0.0.0-20260820225851-333444432258 // indirect
 	github.com/cockroachdb/tokenbucket v0.0.0-20250429170803-42689b6311bb // indirect
+	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.3.0 // indirect
 	github.com/getsentry/sentry-go v0.46.0 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
 	github.com/golang/snappy v0.0.5-0.20231225225746-43d5d4cd4e0e // indirect

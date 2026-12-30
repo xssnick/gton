@@ -26,9 +26,9 @@ var (
 	ErrCollatedRootNotFound = errors.New("collator: collated proof root not found")
 	// ErrMandatoryDequeueOverflow ends a collation whose predecessor left more
 	// already-processed own-shard queue entries than one block can dequeue. It
-	// is deliberately not an ErrSizeLimit: that one is answered by admitting
-	// less, and this drain is not admission — there is nothing optional in it to
-	// give up. See cleanupMandatoryDrain.
+	// is deliberately not an ErrSizeLimit: that one is answered by a lower byte
+	// ceiling, and this drain is not admission — there is nothing optional in it
+	// to give up. See cleanupMandatoryDrain.
 	ErrMandatoryDequeueOverflow = errors.New("collator: mandatory own-shard dequeue exceeds the block limits")
 )
 
@@ -275,7 +275,7 @@ type ShardRequest struct {
 	// Required for Neighbors and whenever a parent ProcessedUpto
 	// record may cover a message generated outside that record's shard,
 	// without it the coverage check cannot decide those messages.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	// QueueCleanupUntil is the wall-clock instant out-queue cleanup stops at,
 	// the port of C++ Collator::queue_cleanup_timeout_. Zero disables the
 	// budget, which is what every deterministic entry point wants: BuildShard,
@@ -335,13 +335,16 @@ type MasterRequest struct {
 	Externals           []ExternalInput
 	processedExternals  [][32]byte
 	MaxExternalAttempts int
-	StorageStats        AccountStorageStats
-	Dispatch            DispatchPolicy
+	// SkipExternals builds the block without external messages, whatever the
+	// pool offers. See overdueMasterSkips.
+	SkipExternals bool
+	StorageStats  AccountStorageStats
+	Dispatch      DispatchPolicy
 	// Internals follows ShardRequest.Internals' completeness and single-owner
 	// paging contract. BuildMaster may materialize its continuation in place.
 	Internals          *msgpool.Cut
 	Neighbors          []Neighbor
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	// FullCollatedProofs supplies the post-transition shard-neighbor block and
 	// state proofs when capFullCollatedData is active. The masterchain
 	// predecessor state is already authenticated by Previous.
@@ -398,7 +401,7 @@ type CandidateTransition struct {
 	// NeighborShardEndLT is the state-acquisition implementation of the
 	// shard end lt query. It is required whenever a
 	// ProcessedUpto record covers a message generated outside its owner shard.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 
 	// prepared is populated only by the structural verifier. It lets the
 	// production semantic verifier reuse the already decoded candidate and
@@ -428,7 +431,7 @@ type ShardVerificationRequest struct {
 	Neighbors   []Neighbor
 	// NeighborShardEndLT must be derived from the authenticated masterchain
 	// history used to acquire Neighbors.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	Semantics          CandidateTransitionVerifier
 	Candidate          *Candidate
 }
@@ -446,7 +449,7 @@ type MasterVerificationRequest struct {
 	ShardTops []ShardTop
 	Neighbors []Neighbor
 	// NeighborShardEndLT must be derived from authenticated masterchain state.
-	NeighborShardEndLT tlb.ShardEndLTFunc
+	NeighborShardEndLT ShardEndLTSource
 	Semantics          CandidateTransitionVerifier
 	Candidate          *Candidate
 }
@@ -484,7 +487,7 @@ type collationRequest struct {
 	dispatch            DispatchPolicy
 	internals           *msgpool.Cut
 	neighbors           []Neighbor
-	neighborShardEndLT  tlb.ShardEndLTFunc
+	neighborShardEndLT  ShardEndLTSource
 	fullCollatedProofs  FullCollatedProofProvider
 	// queueCleanupUntil bounds out-queue cleanup in wall-clock time. Zero
 	// leaves the budget inert, which is what every deterministic entry point
@@ -576,6 +579,7 @@ type ExternalInput struct {
 	Ref            msgpool.ExternalRef
 	message        *tvm.PreparedMessage
 	normalizedHash [32]byte
+	priority       int
 }
 
 // NewExternalInput prepares one immutable pool snapshot for collation.
@@ -585,7 +589,12 @@ func NewExternalInput(snapshot msgpool.ExternalSnapshot) (ExternalInput, error) 
 		return ExternalInput{}, err
 	}
 
-	return ExternalInput{Ref: snapshot.Reference(), message: prepared, normalizedHash: snapshot.NormalizedHash()}, nil
+	return ExternalInput{
+		Ref:            snapshot.Reference(),
+		message:        prepared,
+		normalizedHash: snapshot.NormalizedHash(),
+		priority:       snapshot.Priority(),
+	}, nil
 }
 
 type LoadClass uint8
@@ -641,11 +650,9 @@ type Stats struct {
 	InternalsChained uint32
 	// CollationAttempts is how many passes through the collator this block took,
 	// counting the one that produced it: 1 for a block that fit at once, more
-	// for one rebuilt after ErrSizeLimit under retryUnderSizeLimit's escalating
-	// concessions. It is the only trace a successful retry leaves — the block
-	// itself is indistinguishable from one that never overflowed — and every
-	// value above 1 means the size estimate was wrong by enough to cost the slot
-	// a full rebuild.
+	// for one rebuilt after a failed attempt under retryCollation's escalating
+	// concessions. The block itself is indistinguishable from one that was built
+	// at once, and every value above 1 cost the slot a full rebuild.
 	CollationAttempts  uint32
 	ImmediateDelivered uint32
 	NewMessages        uint32
@@ -753,16 +760,20 @@ const (
 	// ExternalStopQueueBrake is a phase that ended while the outbound-queue
 	// brake (skipExternalsQueueSize) was closed. The stop the phase would
 	// otherwise report — drained or deadline — is true but useless then: the
-	// intake was refusing every message whatever arrived. This reason is what
-	// makes a load period where blocks carry zero externals attributable from
-	// the stop metric alone, instead of reading as ordinary slot-boundary
-	// deadlines the way it did on the test stand.
+	// intake was refusing every ordinary message, and only high-priority ones
+	// could enter the block. This reason is what makes a load period where
+	// blocks carry few or no externals attributable from the stop metric alone,
+	// instead of reading as ordinary slot-boundary deadlines the way it did on
+	// the test stand.
 	ExternalStopQueueBrake
 	// ExternalStopLoaded is a phase that did not wait for the slot boundary
 	// because the block was already past the soft limit — full, in the
 	// reference's sense: it had work to ship and shipped it. See
 	// buildShardReadyAttempt.
 	ExternalStopLoaded
+	// ExternalStopSkipped is a phase that never started because an overdue
+	// masterchain block was drawn to go without external messages.
+	ExternalStopSkipped
 )
 
 func (r ExternalStopReason) String() string {
@@ -777,6 +788,8 @@ func (r ExternalStopReason) String() string {
 		return "attempt_limit"
 	case ExternalStopQueueBrake:
 		return "queue_brake"
+	case ExternalStopSkipped:
+		return "skipped"
 	case ExternalStopLoaded:
 		return "loaded"
 	default:
@@ -797,6 +810,11 @@ type Candidate struct {
 	Externals          []msgpool.ExternalFeedback
 	processedExternals [][32]byte
 	Stats              Stats
+
+	// failedAttempts is what ended each collation attempt before the one that
+	// produced this block. The reports read it; nothing about the block depends
+	// on it.
+	failedAttempts []error
 
 	// prepared is the broadcast payload of this candidate, compressed in the
 	// background from the roots the build produced. It is set only by the

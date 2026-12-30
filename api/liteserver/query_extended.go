@@ -244,7 +244,7 @@ func (s *Server) handleShardInfo(ctx context.Context, query ton.GetShardInfo) an
 
 	shardBlock, leaf, err := blockproof.ShardInfoFromHashes(extra.ShardHashes, query.Workchain, query.Shard, query.Exact)
 	if errors.Is(err, storage.ErrNotFound) {
-		shardBlock = ton.BlockIDExt{}
+		shardBlock = ton.BlockIDExt{Workchain: workchainInvalid}
 		leaf = nil
 	} else if err != nil {
 		return errorResponse(err, "cannot load shard info")

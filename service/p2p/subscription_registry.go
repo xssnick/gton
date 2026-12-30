@@ -65,7 +65,6 @@ func (n *Node) getOrCreateSubscription(spec overlaySpec) (*overlaySubscription, 
 	n.publishPublicBroadcastReceiversLocked()
 	n.subscriptionsMx.Unlock()
 
-	n.blockBroadcasts.applyProducerRole(sub)
 	n.attachSubscriptionPeers(sub)
 	return sub, nil
 }

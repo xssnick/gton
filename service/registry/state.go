@@ -158,10 +158,38 @@ func (s *State) ForEachNode(visit func(id [32]byte, node tlb.ValidatorRegistryNo
 }
 
 func (s *State) lastKeyBlock(seqno uint32) (uint32, error) {
-	var info tlb.McStateExtraBlockInfo
-	if err := decodeCell(s.masterInfo, &info); err != nil {
+	var loader cell.Slice
+	if err := s.masterInfo.BeginParseInto(&loader); err != nil {
 		return 0, err
 	}
+
+	var info tlb.McStateExtraBlockInfo
+	if err := info.LoadFromCell(&loader); err != nil {
+		return 0, err
+	}
+	// McStateExtraBlockInfo leaves the inline BlockCreateStats in the slice.
+	// Both variants have an optional root, #34 also stores a uint32 augmentation.
+	if info.Flags&1 != 0 {
+		tag, err := loader.LoadUInt(8)
+		if err != nil {
+			return 0, err
+		}
+		if tag != 0x17 && tag != 0x34 {
+			return 0, fmt.Errorf("unknown block creator statistics tag %x", tag)
+		}
+		if _, err = loader.LoadDict(256); err != nil {
+			return 0, err
+		}
+		if tag == 0x34 {
+			if err = loader.SkipBits(32); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if loader.BitsLeft() != 0 || loader.RefsNum() != 0 {
+		return 0, errors.New("trailing data in masterchain state info")
+	}
+
 	if info.AfterKeyBlock {
 		return seqno, nil
 	}

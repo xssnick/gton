@@ -53,6 +53,10 @@ func (*runtimeExternalMessageAdmission) AcceptExternalMessage(context.Context, E
 	return nil
 }
 
+func (*runtimeExternalMessageAdmission) CheckExternalMessage(_ context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error) {
+	return event, nil
+}
+
 func (*runtimeExternalMessageAdmission) AcceptCheckedExternalMessage(context.Context, ExternalMessageEvent) error {
 	return nil
 }
@@ -75,6 +79,7 @@ func TestBindRuntimeCallbacksKeepsComponentOwnership(t *testing.T) {
 	broadcastAdmission := &runtimeBroadcastAdmission{}
 	externalMessages := &runtimeExternalMessageAdmission{}
 	blocks := &runtimeBlockReceivedObserver{}
+	masterState := &testMasterState{}
 
 	node := &Node{}
 	err := node.BindRuntimeCallbacks(RuntimeCallbacks{
@@ -84,6 +89,7 @@ func TestBindRuntimeCallbacksKeepsComponentOwnership(t *testing.T) {
 		BroadcastAdmission:       broadcastAdmission,
 		ExternalMessageAdmission: externalMessages,
 		BlockReceivedObserver:    blocks,
+		MasterState:              masterState,
 	})
 	if err != nil {
 		t.Fatalf("bind runtime callbacks: %v", err)
@@ -91,7 +97,8 @@ func TestBindRuntimeCallbacksKeepsComponentOwnership(t *testing.T) {
 
 	if node.compressedState != compressedState || node.syncLag != syncLag ||
 		node.signatureVerifier != signatureVerifier || node.broadcastAdmission != broadcastAdmission ||
-		node.externalMessageAdmission != externalMessages || node.blockReceivedObserver != blocks {
+		node.externalMessageAdmission != externalMessages || node.blockReceivedObserver != blocks ||
+		node.masterState != masterState {
 		t.Fatal("runtime callbacks were not bound to their individual owners")
 	}
 	if err := node.BindRuntimeCallbacks(RuntimeCallbacks{}); !errors.Is(err, ErrRuntimeCallbacksBound) {

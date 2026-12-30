@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"strings"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/address"
@@ -271,12 +270,13 @@ func processedValue(lastLT uint64) *cell.Builder {
 	return cell.BeginCell().MustStoreUInt(lastLT, 64).MustStoreSlice(make([]byte, 32), 256)
 }
 
-// A shard that holds a queued message has produced a block, so a zero end lt
-// means the historical shard configuration could not answer. Neither verdict is
-// safe there: reporting "not processed" leaves queue cleanup incomplete, while
-// reporting "processed" would skip a message ValidateQuery expects us to
-// import. The resolver must therefore fail the collation.
-func TestShardEndLTResolverFailsClosedOnUnknownShard(t *testing.T) {
+// The end lt is looked up in the masterchain block a record names, where the
+// shard may be absent or still at its zerostate, so zero is an answer: not
+// processed. Only a masterchain block that was never loaded has no safe answer.
+// Reporting "not processed" there leaves queue cleanup incomplete, and reporting
+// "processed" skips a message ValidateQuery expects us to import, so the resolver
+// must fail the collation.
+func TestShardEndLTResolverSeparatesZeroFromUnloadedBlock(t *testing.T) {
 	rootShard := uint64(1) << 63
 	records := []tlb.ProcessedUptoRecord{{
 		ShardPrefix: rootShard,
@@ -296,7 +296,7 @@ func TestShardEndLTResolverFailsClosedOnUnknownShard(t *testing.T) {
 		Hash:          [32]byte{0x01},
 	}
 
-	resolved := newShardEndLTResolver(func(uint32, int32, uint64) uint64 { return 900 })
+	resolved := newShardEndLTResolver(func(uint32, int32, uint64) (uint64, error) { return 900, nil })
 	processed, err := resolved.alreadyProcessed(records, 0, rootShard, descr)
 	if err != nil {
 		t.Fatalf("resolvable shard end lt was rejected: %v", err)
@@ -305,16 +305,25 @@ func TestShardEndLTResolverFailsClosedOnUnknownShard(t *testing.T) {
 		t.Fatal("message enqueued before the registered end lt was not reported as processed")
 	}
 
-	unknown := newShardEndLTResolver(func(uint32, int32, uint64) uint64 { return 0 })
-	if _, err = unknown.alreadyProcessed(records, 0, rootShard, descr); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("unknown shard end lt error = %v, want ErrInvalidInput", err)
-	} else if !strings.Contains(err.Error(), "masterchain block 5") {
-		t.Fatalf("unknown shard end lt error = %v, want the unresolved masterchain block", err)
+	// A shard the named masterchain block registers at its zerostate, or not at
+	// all, has end lt zero there: the message is simply not processed yet.
+	unregistered := newShardEndLTResolver(func(uint32, int32, uint64) (uint64, error) { return 0, nil })
+	processed, err = unregistered.alreadyProcessed(records, 0, rootShard, descr)
+	if err != nil {
+		t.Fatalf("zero registered end lt was rejected: %v", err)
+	}
+	if processed {
+		t.Fatal("message from a shard with a zero registered end lt was reported as processed")
 	}
 
-	// A latched miss must not survive into the next check.
-	unknown.resolve = func(uint32, int32, uint64) uint64 { return 900 }
-	if _, err = unknown.alreadyProcessed(records, 0, rootShard, descr); err != nil {
+	unloaded := newShardEndLTResolver(func(uint32, int32, uint64) (uint64, error) { return 0, ErrInvalidInput })
+	if _, err = unloaded.alreadyProcessed(records, 0, rootShard, descr); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("unloaded masterchain block error = %v, want ErrInvalidInput", err)
+	}
+
+	// A latched failure must not survive into the next check.
+	unloaded.resolve = func(uint32, int32, uint64) (uint64, error) { return 900, nil }
+	if _, err = unloaded.alreadyProcessed(records, 0, rootShard, descr); err != nil {
 		t.Fatalf("resolver stayed failed after a miss: %v", err)
 	}
 
@@ -323,6 +332,6 @@ func TestShardEndLTResolverFailsClosedOnUnknownShard(t *testing.T) {
 	if _, err = absent.alreadyProcessed(records, 0, rootShard, descr); err == nil {
 		t.Fatal("missing resolver was accepted")
 	} else if errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("missing resolver reported as an unresolved shard: %v", err)
+		t.Fatalf("missing resolver reported as an unloaded block: %v", err)
 	}
 }

@@ -121,7 +121,7 @@ func finishBoundFixture(t *testing.T, req *ShardRequest) {
 
 	attachFullCollatedTestNeighbors(t, req)
 	startLT := requestStartLT(t, *req)
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return startLT }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return startLT, nil }
 	bindZerostatePredecessor(t, req)
 }
 
@@ -185,6 +185,8 @@ type scriptedExternalWaves struct {
 	takeReadys int
 	nexts      int
 }
+
+func (*scriptedExternalWaves) SetHighPriorityOnly(bool) {}
 
 func (s *scriptedExternalWaves) TakeReady(int) []msgpool.ExternalSnapshot {
 	s.takeReadys++

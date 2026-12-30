@@ -384,7 +384,16 @@ func (b *Branch) Cut(request CutRequest) (*Cut, error) {
 			b.mu.Unlock()
 			return nil, err
 		}
-		cursors = append(cursors, &branchCursor{entries: view.entries})
+		entries := view.entries
+		if selection.CurrentIn != nil {
+			entries = make([]*InternalMessage, 0, len(view.entries))
+			for _, message := range view.entries {
+				if selection.CurrentIn.ContainsPrefix(message.Current) {
+					entries = append(entries, message)
+				}
+			}
+		}
+		cursors = append(cursors, &branchCursor{entries: entries})
 	}
 	b.mu.Unlock()
 

@@ -677,6 +677,11 @@ func archivePackShardPrefix(workchain int32, shard int64, splitDepth uint32) (in
 	if workchain == -1 && shard == topShard {
 		return topShard, nil
 	}
+	// Without a split all shards of a workchain share one package, which peers
+	// request by the root shard.
+	if splitDepth == 0 {
+		return topShard, sharddomain.Validate(shard)
+	}
 	return sharddomain.Prefix(shard, splitDepth)
 }
 

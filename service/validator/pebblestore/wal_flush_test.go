@@ -48,36 +48,7 @@ func TestUnsyncedWriteSurvivesAHardKillWhenALaterSyncedWriteFollows(t *testing.T
 	}
 
 	dir := t.TempDir()
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatalf("locate the test binary: %v", err)
-	}
-	childCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	child := exec.CommandContext(
-		childCtx,
-		executable,
-		"-test.run",
-		"TestUnsyncedWriteSurvivesAHardKillWhenALaterSyncedWriteFollows",
-	)
-	child.Env = append(os.Environ(), walChildEnv+"=1", walChildDir+"="+dir)
-	child.Stdout = os.Stderr
-	child.Stderr = os.Stderr
-	err = child.Run()
-	if childCtx.Err() != nil {
-		t.Fatalf("child did not terminate itself before the parent timeout: %v", childCtx.Err())
-	}
-
-	// The child SIGKILLs itself after its writes, so there is no Close, no flush and
-	// no clean shutdown of any kind — which is the point.
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
-		t.Fatalf("child exit = %v, want a signal: it must not have shut down cleanly", err)
-	}
-	status, ok := exitErr.Sys().(syscall.WaitStatus)
-	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
-		t.Fatalf("child exit status = %v, want death by SIGKILL", exitErr)
-	}
+	runKilledChild(t, dir)
 
 	db, err := pebble.Open(dir, &pebble.Options{})
 	if err != nil {
@@ -129,6 +100,43 @@ func TestUnsyncedWriteSurvivesAHardKillWhenALaterSyncedWriteFollows(t *testing.T
 	}
 }
 
+// runKilledChild reruns the calling test as a child process working on dir and
+// returns once that process has killed itself.
+func runKilledChild(t *testing.T, dir string) {
+	t.Helper()
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate the test binary: %v", err)
+	}
+	childCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	child := exec.CommandContext(
+		childCtx,
+		executable,
+		"-test.run",
+		"^"+t.Name()+"$",
+	)
+	child.Env = append(os.Environ(), walChildEnv+"=1", walChildDir+"="+dir)
+	child.Stdout = os.Stderr
+	child.Stderr = os.Stderr
+	err = child.Run()
+	if childCtx.Err() != nil {
+		t.Fatalf("child did not terminate itself before the parent timeout: %v", childCtx.Err())
+	}
+
+	// The child SIGKILLs itself after its writes, so there is no Close, no flush and
+	// no clean shutdown of any kind — which is the point.
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("child exit = %v, want a signal: it must not have shut down cleanly", err)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("child exit status = %v, want death by SIGKILL", exitErr)
+	}
+}
+
 // walFlushChild is the process that dies. It writes the payload unsynced, a
 // commitment synced, one more payload unsynced, and then kills itself.
 func walFlushChild(t *testing.T) {
@@ -159,13 +167,140 @@ func walFlushChild(t *testing.T) {
 	commit("trailing", []byte{2}, pebble.NoSync)
 
 	// No Close, no flush, no deferred anything.
-	if err = syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
+	killSelf(t)
+}
+
+func killSelf(t *testing.T) {
+	if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
 		t.Fatalf("child failed to kill itself: %v", err)
 	}
 	// Darwin can deliver this process-wide signal to another thread after Kill
 	// returns. Await signal termination without a clean exit; the parent bounds it.
 	for {
 		time.Sleep(time.Hour)
+	}
+}
+
+// A restarted engine announces a window again, and may propose a second candidate
+// in it, if the cursor it had already reported as saved is gone. No synced write
+// follows the cursor here, so nothing else pushes it out of the log buffer.
+func TestAnnouncedWindowSurvivesAHardKill(t *testing.T) {
+	session := testSession(0x71)
+	if os.Getenv(walChildEnv) == "1" {
+		store := openTestStore(t, os.Getenv(walChildDir))
+		done := make(chan error, 1)
+		journal := store.Validator().Journal(session, 4)
+		journal.SaveFirstNonAnnouncedWindow(7, func(err error) { done <- err })
+		if err := receiveTestResult(t, done); err != nil {
+			t.Fatalf("child save window: %v", err)
+		}
+
+		// The callback does not wait for the log flusher, which only has to be
+		// scheduled to hand the record to the operating system.
+		time.Sleep(200 * time.Millisecond)
+		killSelf(t)
+	}
+
+	dir := t.TempDir()
+	runKilledChild(t, dir)
+
+	store := openTestStore(t, dir)
+	defer closeTestStore(t, store)
+	bootstrap, err := store.Validator().Journal(session, 4).Bootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootstrap.FirstNonAnnouncedWindow != 7 {
+		t.Fatalf("first non-announced window = %d after a kill, want 7", bootstrap.FirstNonAnnouncedWindow)
+	}
+}
+
+// The log has one fsync in flight at a time, so an fsync requested for a cursor
+// or a marker would make the vote behind it wait for two.
+func TestProcessKillSafeWriteDoesNotFsync(t *testing.T) {
+	tracking := newOffsetTrackingFS()
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{FS: tracking})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{db: db, queue: make(chan writeRequest, 1), writerDone: make(chan struct{})}
+	go store.runWriter()
+	defer func() {
+		close(store.queue)
+		<-store.writerDone
+		store.callbackWG.Wait()
+		if closeErr := db.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}()
+
+	syncsBefore := tracking.walSyncCount()
+	writtenBefore := tracking.walWrittenBytes()
+	done := make(chan error, 1)
+	if err = store.submit(writeRequest{
+		durability: processKillSafe,
+		apply: func(batch *pebble.Batch) error {
+			return batch.Set([]byte("cursor"), []byte{1}, nil)
+		},
+		done: func(err error) { done <- err },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = receiveTestResult(t, done); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for tracking.walWrittenBytes() == writtenBefore && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if tracking.walWrittenBytes() == writtenBefore {
+		t.Fatal("the record never left the process")
+	}
+	if syncs := tracking.walSyncCount() - syncsBefore; syncs != 0 {
+		t.Fatalf("the write asked for %d log fsyncs, want none", syncs)
+	}
+}
+
+// Log-only padding never fills the memtable, so nothing else would make Pebble
+// start a new log and drop the padding it has collected.
+func TestWalPaddingDoesNotPileUpInTheLiveLog(t *testing.T) {
+	store := openTestStore(t, t.TempDir())
+	defer closeTestStore(t, store)
+	// The writer goroutine reads this only after it receives a request.
+	store.walPadding = walPaddingFlushBytes - 2*walBlockSize
+
+	journal := store.Validator().Journal(testSession(0x72), 4)
+	save := func(window uint32) {
+		t.Helper()
+
+		done := make(chan error, 1)
+		journal.SaveFirstNonAnnouncedWindow(window, func(err error) { done <- err })
+		if err := receiveTestResult(t, done); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	save(1)
+	if size := store.db.Metrics().WAL.Size; size < walBlockSize {
+		t.Fatalf("live log holds %d bytes, want the padding below the limit kept", size)
+	}
+
+	save(2)
+	deadline := time.Now().Add(10 * time.Second)
+	for store.db.Metrics().WAL.Size >= walBlockSize && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if size := store.db.Metrics().WAL.Size; size >= walBlockSize {
+		t.Fatalf("live log still holds %d bytes after the padding limit", size)
+	}
+
+	bootstrap, err := journal.Bootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bootstrap.FirstNonAnnouncedWindow != 2 {
+		t.Fatalf("first non-announced window = %d after the flush, want 2", bootstrap.FirstNonAnnouncedWindow)
 	}
 }
 
@@ -228,6 +363,20 @@ func (f *offsetTrackingFS) walSyncedBytes() int64 {
 			}
 		}
 		total += furthest
+	}
+
+	return total
+}
+
+func (f *offsetTrackingFS) walWrittenBytes() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var total int64
+	for name, written := range f.written {
+		if filepath.Ext(name) == ".log" {
+			total += written
+		}
 	}
 
 	return total

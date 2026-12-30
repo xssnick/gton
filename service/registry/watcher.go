@@ -144,6 +144,8 @@ func (w *Watcher) update(ctx context.Context, update *watcherUpdate, now time.Ti
 	}
 	w.active, w.legacy, w.address = true, legacy, state.Config.Address
 
+	// Dictionary changes trigger an early scan. The scan must keep any
+	// earlier per-node or per-vote deadline when scheduling the next check.
 	nodesHash := registryDictHash(state.Nodes)
 	if state.Nodes != nil && (changed || nodesHash != w.nodesHash || !now.Before(w.nextAddresses)) {
 		w.nodesHash = nodesHash
@@ -189,6 +191,7 @@ func (w *Watcher) update(ctx context.Context, update *watcherUpdate, now time.Ti
 // Registry membership compares ordered UDP and QUIC endpoints independently of timestamps.
 type endpoints struct {
 	adnl, quic []adnladdr.Address
+	reverse    bool
 }
 
 func addressEndpoints(addresses []adnladdr.Address) endpoints {
@@ -199,6 +202,8 @@ func addressEndpoints(addresses []adnladdr.Address) endpoints {
 			result.quic = append(result.quic, address)
 		case adnladdr.UDP, *adnladdr.UDP, adnladdr.UDP6, *adnladdr.UDP6:
 			result.adnl = append(result.adnl, address)
+		case adnladdr.Reverse, *adnladdr.Reverse:
+			result.reverse = true
 		}
 	}
 	return result
@@ -210,7 +215,8 @@ func equalEndpoint(a, b adnladdr.Address) bool {
 
 func sameEndpoints(a, b *adnladdr.List) bool {
 	x, y := addressEndpoints(a.Addresses), addressEndpoints(b.Addresses)
-	return slices.EqualFunc(x.quic, y.quic, equalEndpoint) &&
+	return x.reverse == y.reverse &&
+		slices.EqualFunc(x.quic, y.quic, equalEndpoint) &&
 		slices.EqualFunc(x.adnl, y.adnl, equalEndpoint)
 }
 
@@ -222,7 +228,10 @@ func (w *Watcher) updateAddresses(ctx context.Context, state *State, now time.Ti
 		if err != nil {
 			return err
 		}
-		if now.Before(w.addressRetry[[32]byte(id)]) {
+		if until := w.addressRetry[[32]byte(id)]; now.Before(until) {
+			if until.Before(w.nextAddresses) {
+				w.nextAddresses = until
+			}
 			continue
 		}
 		value, err := state.Nodes.LoadValueByBytesKey(id)
@@ -237,6 +246,9 @@ func (w *Watcher) updateAddresses(ctx context.Context, state *State, now time.Ti
 			continue
 		}
 		if int64(node.AllowUpdateADNLNodeAt) > now.Unix() {
+			if allowed := time.Unix(int64(node.AllowUpdateADNLNodeAt), 0); allowed.Before(w.nextAddresses) {
+				w.nextAddresses = allowed
+			}
 			continue
 		}
 		if node.ADNLNode != nil {
@@ -355,6 +367,9 @@ func (w *Watcher) vote(ctx context.Context, state *State, policy *votingPolicy, 
 				attempt := voteAttempt{node: id, validator: key, add: uint32(add), remove: uint32(remove), created: ballot.CreatedLT}
 				if until := w.voteRetry[attempt]; now.Before(until) {
 					nextRetry[attempt] = until
+					if until.Before(w.nextVote) {
+						w.nextVote = until
+					}
 					continue
 				}
 				// A late configuration change revokes any signatures still pending for this pass.

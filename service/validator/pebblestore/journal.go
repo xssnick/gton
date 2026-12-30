@@ -341,7 +341,7 @@ func (j *journal) SaveFirstNonAnnouncedWindow(window uint32, done func(error)) {
 
 	value := simplex.EncodePoolStateRecord(window)
 	err := j.store.submitSession(j.namespace, writeRequest{
-		durability: restartRecoverable,
+		durability: processKillSafe,
 		apply: func(batch *pebble.Batch) error {
 			summary, err := ensureSession(batch, j.session, j.namespace)
 			if err != nil {

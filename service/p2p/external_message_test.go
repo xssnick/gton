@@ -12,6 +12,7 @@ import (
 	tonnodeapi "github.com/xssnick/tonutils-go/adnl/node"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/tlb"
+	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -132,6 +133,42 @@ func TestSendExternalMessageRunsAdmissionBeforeQueue(t *testing.T) {
 	}
 	if _, ok := peer.localRebroadcastQueue.TryPop(); !ok {
 		t.Fatalf("expected queued local rebroadcast after admission")
+	}
+}
+
+// The same bytes can arrive as a broadcast first and be rejected, for example
+// one seqno too early. The client's own submission must still reach the pool.
+func TestSendExternalMessageAdmitsMessageSeenAsBroadcast(t *testing.T) {
+	node, sub := newSendExternalMessageTestNode(t)
+	peer := testRebroadcastQueuePeer("peer-a")
+	sub.peers[peer.id] = peer
+
+	admission := &testExternalMessageAdmission{}
+	node.externalMessageAdmission = admission
+
+	body := testExternalMessageBOC(t)
+	parsed, err := parseExternalMessageData(body)
+	if err != nil {
+		t.Fatalf("parse test external message: %v", err)
+	}
+	node.processedExternalMessages.Mark(externalMessageFingerprint(sub.spec.ShortID, body), time.Now())
+
+	if err = node.SendExternalMessage(context.Background(), body, parsed.message.DstAddr); err != nil {
+		t.Fatalf("send external message failed: %v", err)
+	}
+	if err = node.SendCheckedExternalMessage(context.Background(), body, parsed.message.DstAddr, parsed.root, parsed.message); err != nil {
+		t.Fatalf("send checked external message failed: %v", err)
+	}
+	if len(admission.events) != 2 || !admission.events[0].IsLocal || !admission.events[1].IsLocal {
+		t.Fatalf("admission events = %+v, want both local submissions", admission.events)
+	}
+	if got, ok := peer.localRebroadcastQueue.TryPop(); ok {
+		t.Fatalf("message already seen on the overlay was broadcast again: %#v", got)
+	}
+
+	admission.err = errors.New("reject external")
+	if err = node.SendExternalMessage(context.Background(), body, parsed.message.DstAddr); !errors.Is(err, admission.err) {
+		t.Fatalf("send external message error = %v, want %v", err, admission.err)
 	}
 }
 
@@ -347,6 +384,59 @@ func TestExternalBroadcastPacerRejectsWhenDelayExceedsBudget(t *testing.T) {
 
 	if _, err = pacer.reserve(now, 1); !errors.Is(err, extmsg.ErrExternalBroadcastCapacityExceeded) {
 		t.Fatalf("third reserve error = %v, want capacity exceeded", err)
+	}
+}
+
+func TestPublicExternalUsesDestinationShardOverlay(t *testing.T) {
+	const (
+		depth       = 2
+		quarter     = int64(0x2000000000000000)
+		half        = int64(0x4000000000000000)
+		eighth      = int64(0x1000000000000000)
+		otherEighth = int64(0x7000000000000000)
+	)
+	// The test message goes to an account with the prefix 0x11.
+	for name, test := range map[string]struct {
+		active []int64
+		want   int64
+	}{
+		"shards deeper than the monitored depth": {active: []int64{eighth, otherEighth}, want: quarter},
+		"shard at half depth":                    {active: []int64{half}, want: half},
+		"unsplit workchain":                      {active: []int64{topShard}, want: topShard},
+	} {
+		t.Run(name, func(t *testing.T) {
+			node, _ := newSendExternalMessageTestNode(t)
+			node.SetMonitorMinSplitDepth(0, depth)
+			var blocks []ton.BlockIDExt
+			for _, shard := range test.active {
+				blocks = append(blocks, ton.BlockIDExt{Workchain: 0, Shard: shard})
+			}
+			if err := node.SetActiveShardOverlays(blocks); err != nil {
+				t.Fatal(err)
+			}
+			overlays := len(node.subscriptions)
+
+			body := testExternalMessageBOC(t)
+			parsed, err := parseExternalMessageData(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets, err := node.externalMessageTargets(parsed.address, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(targets) != 1 || targets[0].sub.spec.Workchain != 0 || targets[0].sub.spec.Shard != test.want {
+				t.Fatalf("public target = %+v, want shard %016x", targets, uint64(test.want))
+			}
+			if len(node.subscriptions) != overlays {
+				t.Fatal("sending an external joined another shard overlay")
+			}
+
+			node.publicPaused.Store(true)
+			if targets, err = node.externalMessageTargets(parsed.address, body); err != nil || len(targets) != 0 {
+				t.Fatalf("paused public targets = %v, %v", targets, err)
+			}
+		})
 	}
 }
 

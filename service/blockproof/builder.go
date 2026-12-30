@@ -653,11 +653,16 @@ func visitKeyBlockValidatorConfig(root *cell.Cell) error {
 	}
 
 	cfg := tlb.BlockchainConfig{Root: extra.Custom.ConfigParams.Config.Params.AsCell()}
+	// The reference checks the temporary sets of a key block proof as well, so a
+	// proof that prunes them is refused by its nodes.
 	for _, id := range []uint32{
 		tlb.ConfigParamCatchainConfig,
 		tlb.ConfigParamPrevValidators,
+		tlb.ConfigParamPrevTempValidators,
 		tlb.ConfigParamCurrentValidators,
+		tlb.ConfigParamCurrentTempValidators,
 		tlb.ConfigParamNextValidators,
+		tlb.ConfigParamNextTempValidators,
 	} {
 		if err = visitConfigParam(cfg, id); err != nil {
 			return err

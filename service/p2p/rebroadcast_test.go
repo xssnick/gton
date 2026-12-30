@@ -45,7 +45,7 @@ func TestPlanRebroadcastMatchesCppNodeRouting(t *testing.T) {
 		{name: "small shard info stays simple", kind: "tonNode.newShardBlockBroadcast", payloadLen: ordinarySimpleBroadcastMaxSize, mode: rebroadcastModeSimple},
 		{name: "large shard info switches to fec anysender", kind: "tonNode.newShardBlockBroadcast", payloadLen: ordinarySimpleBroadcastMaxSize + 1, mode: rebroadcastModeFEC, flags: overlay.BroadcastFlagAnySender},
 		{name: "small external stays simple", kind: "tonNode.externalMessageBroadcast", payloadLen: 128, mode: rebroadcastModeSimple},
-		{name: "large external switches to fec", kind: "tonNode.externalMessageBroadcast", payloadLen: ordinarySimpleBroadcastMaxSize + 1, mode: rebroadcastModeFEC},
+		{name: "large external switches to fec with fixed neighbours", kind: "tonNode.externalMessageBroadcast", payloadLen: ordinarySimpleBroadcastMaxSize + 1, mode: rebroadcastModeFEC, flags: broadcastFlagFixedNeighbours},
 		{name: "small ihr stays simple", kind: "tonNode.ihrMessageBroadcast", payloadLen: 128, mode: rebroadcastModeSimple},
 		{name: "large ihr switches to fec", kind: "tonNode.ihrMessageBroadcast", payloadLen: ordinarySimpleBroadcastMaxSize + 1, mode: rebroadcastModeFEC},
 	}

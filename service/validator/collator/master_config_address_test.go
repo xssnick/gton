@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,9 +15,10 @@ import (
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
-type configAddressTransitionCase struct {
-	name string
-	root *cell.Cell
+type configRelocationCase struct {
+	name          string
+	requestedRoot *cell.Cell
+	installed     bool
 }
 
 type cachedConfigAddressCase struct {
@@ -39,59 +41,91 @@ func TestMasterConfigStateAddressSurvivesKeyBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	base = masterBuildConfigWithParam(t, base, 9, required.AsCell())
-	requested := [32]byte{0x67, 0x10}
+	installed := epochConfigWithoutParam(t, base, 0)
 
-	for _, tc := range []configAddressTransitionCase{
-		{
-			name: "optional parameter zero removed",
-			root: epochConfigWithoutParam(t, base, 0),
-		},
-		{
-			name: "requested contract is absent",
-			root: masterBuildConfigWithParam(t, base, 0,
-				cell.BeginCell().MustStoreSlice(requested[:], 256).EndCell()),
-		},
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newMasterBuildFixtureWith(t, masterBuildFixtureOptions{
+			configRoot:        base,
+			accountConfigRoot: installed,
+		})
+		actual := [32]byte(fixture.oldExtra.ConfigParams.ConfigAddr)
+		time.Sleep(time.Unix(int64(fixture.request.Header.GenUtime), 0).Sub(time.Now()))
+
+		keyBlock, err := testBuilder().BuildMaster(context.Background(), fixture.request)
+		if err != nil {
+			t.Fatalf("build configuration key block: %v", err)
+		}
+		assertMasterConfigAddressCandidate(t, fixture.request, keyBlock, installed, actual, true)
+
+		next := fixture.request
+		next.Previous.ID = keyBlock.ID
+		next.Previous.State = keyBlock.State
+		next.Config = testPrepareConfigAt(t, installed, actual)
+		next.Groups = benchMasterSnapshot(t, keyBlock.ID, keyBlock.State, next.Header.GenUtime)
+		next.Header.GenUtime++
+		next.Header.GenUtimeMS += 1000
+		next.ShardTops = nil
+		if _, exists := next.Config.specials.set[actual]; !exists {
+			t.Fatal("actual configuration contract lost its special status")
+		}
+		successor, err := testBuilder().BuildMaster(context.Background(), next)
+		if err != nil {
+			t.Fatalf("build successor in the installed configuration: %v", err)
+		}
+		assertMasterConfigAddressCandidate(t, next, successor, installed, actual, false)
+	})
+}
+
+// Collation and validation share deriveMasterConfigTransition. A config that
+// asks for another contract is installed from that contract or not at all.
+func TestMasterConfigTransitionRequiresRequestedContract(t *testing.T) {
+	base := loadMainnetConfig(t).execution.Root()
+	current := testConfigAddress(t, base)
+	requested := [32]byte{0x67, 0x10}
+	relocating := masterBuildConfigWithParam(t, base, 0,
+		cell.BeginCell().MustStoreSlice(requested[:], 256).EndCell())
+	oldExtra := &tlb.McStateExtra{ConfigParams: tlb.ConfigParams{ConfigAddr: current[:]}}
+	oldExtra.ConfigParams.Config.Params = base.AsDict(32)
+
+	for _, tc := range []configRelocationCase{
+		{name: "absent"},
+		{name: "names another contract", requestedRoot: base},
+		{name: "valid", requestedRoot: relocating, installed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				fixture := newMasterBuildFixtureWith(t, masterBuildFixtureOptions{
-					configRoot:        base,
-					accountConfigRoot: tc.root,
-				})
-				actual := [32]byte(fixture.oldExtra.ConfigParams.ConfigAddr)
-				time.Sleep(time.Unix(int64(fixture.request.Header.GenUtime), 0).Sub(time.Now()))
+			accounts := masterBuildAccounts(t, relocating, current[:], 1_900_000_000, false)
+			if tc.requestedRoot != nil {
+				copyConfigTestAccount(t, accounts,
+					masterBuildAccounts(t, tc.requestedRoot, requested[:], 1_900_000_000, false), requested)
+			}
 
-				var absent cell.Slice
-				if err := fixture.oldState.Accounts.ShardAccounts.LoadValueByBytesKeyInto(requested[:], &absent); err == nil {
-					t.Fatal("fixture contains the requested replacement contract")
+			transition, err := deriveMasterConfigTransition(accounts, oldExtra, masterConfigPredecessor{})
+			if !tc.installed {
+				if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "requested configuration contract") {
+					t.Fatalf("transition error = %v, want a rejection of the requested contract", err)
 				}
-				keyBlock, err := testBuilder().BuildMaster(context.Background(), fixture.request)
-				if err != nil {
-					t.Fatalf("build configuration key block: %v", err)
-				}
-				assertMasterConfigAddressCandidate(t, fixture.request, keyBlock, tc.root, actual, true)
-
-				next := fixture.request
-				next.Previous.ID = keyBlock.ID
-				next.Previous.State = keyBlock.State
-				next.Config = testPrepareConfigAt(t, tc.root, actual)
-				next.Groups = benchMasterSnapshot(t, keyBlock.ID, keyBlock.State, next.Header.GenUtime)
-				next.Header.GenUtime++
-				next.Header.GenUtimeMS += 1000
-				next.ShardTops = nil
-				if _, exists := next.Config.specials.set[actual]; !exists {
-					t.Fatal("actual configuration contract lost its special status")
-				}
-				if _, exists := next.Config.specials.set[requested]; exists {
-					t.Fatal("absent requested contract became a special account")
-				}
-				successor, err := testBuilder().BuildMaster(context.Background(), next)
-				if err != nil {
-					t.Fatalf("build successor in the installed configuration: %v", err)
-				}
-				assertMasterConfigAddressCandidate(t, next, successor, tc.root, actual, false)
-			})
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(transition.params.ConfigAddr, requested[:]) || !transition.keyBlock {
+				t.Fatalf("transition address = %x, key block = %v", transition.params.ConfigAddr, transition.keyBlock)
+			}
 		})
+	}
+}
+
+func copyConfigTestAccount(t *testing.T, dst, src *tlb.ShardAccountsAugDict, id [32]byte) {
+	t.Helper()
+
+	var value cell.Slice
+	if err := src.LoadValueByBytesKeyInto(id[:], &value); err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := dst.SetBuilderByBytesKeyWithMode(id[:], value.MustToCell().ToBuilder(), cell.DictSetModeAdd)
+	if err != nil || !inserted {
+		t.Fatalf("copy configuration account: inserted=%v err=%v", inserted, err)
 	}
 }
 

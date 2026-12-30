@@ -475,7 +475,7 @@ func benchMainnetNeighbors(tb testing.TB, req ShardRequest, startLT uint64) Shar
 			Processed: masterFrontier,
 		},
 	}
-	req.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return startLT }
+	req.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return startLT, nil }
 	return req
 }
 

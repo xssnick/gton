@@ -146,14 +146,6 @@ func (livePlumtreePeerStore) BlockProof(
 	return nil, storage.ErrNotFound
 }
 
-func (livePlumtreePeerStore) NextKeyBlocks(context.Context, uint32, int) ([]ton.BlockIDExt, error) {
-	return nil, storage.ErrNotFound
-}
-
-func (livePlumtreePeerStore) CurrentState(context.Context) (*storage.CurrentState, error) {
-	return nil, storage.ErrNotFound
-}
-
 func (livePlumtreePeerStore) ZeroStateSize(
 	context.Context,
 	ton.BlockIDExt,
@@ -269,15 +261,7 @@ func TestIntegrationReceivesPublicPlumtreeBroadcasts(t *testing.T) {
 		t.Fatalf("get blockchain config at masterchain %d: %v", master.SeqNo, err)
 	}
 
-	fastSync := fastSyncConfigFromConfig(blockchainConfig)
-	if !fastSync.plumtreeEnabled(-1) || !fastSync.plumtreeEnabled(0) {
-		t.Fatalf(
-			"public Plumtree is disabled: masterchain=%d shard=%d",
-			fastSync.masterchainPlumtreeVersion,
-			fastSync.shardPlumtreeVersion,
-		)
-	}
-	policy := fastSync.plumtreePolicy()
+	policy := fastSyncConfigFromConfig(blockchainConfig).plumtreePolicy()
 
 	logger := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.InfoLevel)
 	node, err := p2p.New(p2p.Options{

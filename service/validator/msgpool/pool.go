@@ -16,10 +16,14 @@ import (
 )
 
 // External message priorities are ordered from lowest to highest. Locally
-// submitted messages take precedence over admitted network broadcasts.
+// submitted messages take precedence over admitted network broadcasts. A custom
+// overlay assigns its own priority to each sender; from ExternalPriorityHigh on,
+// a message is collated even while a deep outbound queue holds back the others
+// (HIGH_PRIORITY_EXTERNAL in the reference collator).
 const (
 	ExternalPriorityBroadcast = 0
 	ExternalPriorityLocal     = 1
+	ExternalPriorityHigh      = 10
 )
 
 // entry is one pooled message.
@@ -42,6 +46,7 @@ func (e *entry) expired(now time.Time) bool {
 type prioritySlab struct {
 	entries map[[32]byte]*entry
 	byAddr  map[addrKey]int
+	bytes   int64
 }
 
 type expiryHeap []*entry
@@ -100,6 +105,8 @@ type Pool struct {
 	// refillCandidates is the scratch buffer every stream refill selects from.
 	// Like the streams, it is only touched under mu.
 	refillCandidates []selectionCandidate
+	// fullWarnedAt is when a full level was last reported at warn level.
+	fullWarnedAt time.Time
 
 	stats statCounters
 
@@ -233,9 +240,13 @@ func (p *Pool) dedupOrBumpLocked(e *entry, priority int, now time.Time) {
 	// Same message from a higher-priority source: move it up. The target
 	// level caps are checked first so a full level keeps the message at
 	// its old priority instead of losing it.
-	if p.slabHasRoomLocked(priority, e.msg.key()) {
+	if p.slabHasRoomLocked(priority, e.msg) {
 		p.movePriorityLocked(e, priority, now)
 		p.stats.priorityBumps++
+		if e.retryAt.IsZero() {
+			// A stream limited to high priority turned the message down before.
+			p.offerExternalLocked(e)
+		}
 	}
 }
 
@@ -247,8 +258,9 @@ type selectionCandidate struct {
 }
 
 type selectionLevel struct {
-	start int
-	end   int
+	priority int
+	start    int
+	end      int
 }
 
 // SelectForBlock returns up to limit collatable messages of the shard in
@@ -292,7 +304,7 @@ func (p *Pool) SelectForBlock(shard ShardIdent, limit int) []ExternalSnapshot {
 			}
 		}
 		if len(candidates) > start {
-			levels = append(levels, selectionLevel{start: start, end: len(candidates)})
+			levels = append(levels, selectionLevel{priority: prio, start: start, end: len(candidates)})
 		}
 		if bounded && len(candidates) >= limit {
 			break
@@ -314,7 +326,9 @@ func (p *Pool) SelectForBlock(shard ShardIdent, limit int) []ExternalSnapshot {
 		take := min(limit-len(out), len(level))
 		selectFirst(level, take)
 		for i := 0; i < take; i++ {
-			out = append(out, level[i].msg.snapshot(level[i].generation, level[i].expiresAt))
+			snapshot := level[i].msg.snapshot(level[i].generation, level[i].expiresAt)
+			snapshot.priority = bounds.priority
+			out = append(out, snapshot)
 		}
 	}
 	return out
@@ -401,14 +415,38 @@ func (p *Pool) slab(priority int) *prioritySlab {
 	return s
 }
 
-// slabHasRoomLocked reports whether one more message of the address fits
-// into the priority level.
-func (p *Pool) slabHasRoomLocked(priority int, key addrKey) bool {
+// slabHasRoomLocked reports whether one more message fits into the priority
+// level.
+func (p *Pool) slabHasRoomLocked(priority int, msg *ExternalMessage) bool {
 	slab := p.slabs[priority]
 	if slab == nil {
-		return p.cfg.MempoolLimit > 0 && p.cfg.PerAddressLimit > 0
+		return p.cfg.MempoolLimit > 0 && p.cfg.PerAddressLimit > 0 && p.bytesFit(0, msg)
 	}
-	return len(slab.entries) < p.cfg.MempoolLimit && slab.byAddr[key] < p.cfg.PerAddressLimit
+	return len(slab.entries) < p.cfg.MempoolLimit && slab.byAddr[msg.key()] < p.cfg.PerAddressLimit &&
+		p.bytesFit(slab.bytes, msg)
+}
+
+// bytesFit reports whether a level that already holds levelBytes has room for
+// the message.
+func (p *Pool) bytesFit(levelBytes int64, msg *ExternalMessage) bool {
+	return p.cfg.MempoolBytesLimit <= 0 || levelBytes+int64(msg.Size) <= p.cfg.MempoolBytesLimit
+}
+
+// warnFullLocked tells the operator that a priority level refuses messages.
+// Until the level drains, the blocks of this node miss the refused ones.
+func (p *Pool) warnFullLocked(priority, count int, levelBytes int64, now time.Time) {
+	if !p.fullWarnedAt.IsZero() && now.Sub(p.fullWarnedAt) < fullWarnInterval {
+		return
+	}
+	p.fullWarnedAt = now
+	p.log.Warn().
+		Int("priority", priority).
+		Int("messages", count).
+		Int("messages_limit", p.cfg.MempoolLimit).
+		Int64("bytes", levelBytes).
+		Int64("bytes_limit", p.cfg.MempoolBytesLimit).
+		Uint64("refused_total", p.stats.overflowMempool+p.stats.overflowBytes).
+		Msg("external message pool is full, new messages are refused")
 }
 
 func (p *Pool) insertLocked(msg *ExternalMessage, priority int, now time.Time) error {
@@ -416,18 +454,22 @@ func (p *Pool) insertLocked(msg *ExternalMessage, priority int, now time.Time) e
 	slab := p.slabs[priority]
 	slabCount := 0
 	addressCount := 0
+	slabBytes := int64(0)
 	if slab != nil {
 		slabCount = len(slab.entries)
 		addressCount = slab.byAddr[key]
+		slabBytes = slab.bytes
 	}
 	if slabCount >= p.cfg.MempoolLimit {
 		p.stats.overflowMempool++
+		p.warnFullLocked(priority, slabCount, slabBytes, now)
 		p.log.Debug().Msgf("cannot add message addr=%d:%x prio=%d: mempool is full (limit=%d)",
 			msg.Workchain, msg.Addr[:8], priority, p.cfg.MempoolLimit)
 		return ErrExternalCapacity
 	}
-	if p.cfg.MempoolBytesLimit > 0 && p.totalBytes+int64(msg.Size) > p.cfg.MempoolBytesLimit {
+	if !p.bytesFit(slabBytes, msg) {
 		p.stats.overflowBytes++
+		p.warnFullLocked(priority, slabCount, slabBytes, now)
 		p.log.Debug().Msgf("cannot add message addr=%d:%x prio=%d: mempool bytes budget exceeded",
 			msg.Workchain, msg.Addr[:8], priority)
 		return ErrExternalCapacity
@@ -450,6 +492,7 @@ func (p *Pool) insertLocked(msg *ExternalMessage, priority int, now time.Time) e
 	msg.poolEntry = e
 	slab.entries[msg.Hash] = e
 	slab.byAddr[key]++
+	slab.bytes += int64(msg.Size)
 	p.byHash[msg.Hash] = e
 	norm := p.byNorm[msg.HashNorm]
 	e.normIndex = len(norm)
@@ -470,6 +513,7 @@ func (p *Pool) movePriorityLocked(e *entry, priority int, now time.Time) {
 	slab := p.slab(priority)
 	slab.entries[e.msg.Hash] = e
 	slab.byAddr[e.msg.key()]++
+	slab.bytes += int64(e.msg.Size)
 
 	e.deleteAt = now.Add(p.cfg.TTL)
 	heap.Fix(&p.expiry, e.expiryIndex)
@@ -478,6 +522,7 @@ func (p *Pool) movePriorityLocked(e *entry, priority int, now time.Time) {
 func (p *Pool) removeFromSlabLocked(e *entry) {
 	slab := p.slabs[e.priority]
 	delete(slab.entries, e.msg.Hash)
+	slab.bytes -= int64(e.msg.Size)
 	key := e.msg.key()
 	if n := slab.byAddr[key]; n <= 1 {
 		delete(slab.byAddr, key)

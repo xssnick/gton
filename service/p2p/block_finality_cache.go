@@ -21,6 +21,8 @@ const (
 	blockFinalityBroadcastKind = "tonNode.blockFinalityBroadcast"
 )
 
+// blockFinalityCache is keyed by the full block id: another serialization of the
+// same block has the same root hash, and it must not touch the genuine halves.
 type blockFinalityCache struct {
 	mu sync.Mutex
 
@@ -28,9 +30,9 @@ type blockFinalityCache struct {
 	maxBytes int64
 	maxItems int
 
-	candidates map[tnstore.BlockRootHash]*blockFinalityCandidateEntry
-	finalities map[tnstore.BlockRootHash]*blockFinalityEntry
-	assembled  map[tnstore.BlockRootHash]*blockFinalityAssembledEntry
+	candidates map[blockIDFullKey]*blockFinalityCandidateEntry
+	finalities map[blockIDFullKey]*blockFinalityEntry
+	assembled  map[blockIDFullKey]*blockFinalityAssembledEntry
 	order      *list.List
 	bytes      int64
 }
@@ -40,7 +42,7 @@ type blockFinalityCacheEntry interface {
 }
 
 type blockFinalityCandidateEntry struct {
-	key       tnstore.BlockRootHash
+	key       blockIDFullKey
 	element   *list.Element
 	block     blockFinalityCandidate
 	expiresAt time.Time
@@ -55,7 +57,7 @@ type blockFinalityCandidate struct {
 }
 
 type blockFinalityEntry struct {
-	key                   tnstore.BlockRootHash
+	key                   blockIDFullKey
 	element               *list.Element
 	block                 ton.BlockIDExt
 	notarizedOnly         bool
@@ -67,7 +69,7 @@ type blockFinalityEntry struct {
 }
 
 type blockFinalityAssembledEntry struct {
-	key       tnstore.BlockRootHash
+	key       blockIDFullKey
 	element   *list.Element
 	expiresAt time.Time
 	bytes     int64
@@ -87,9 +89,9 @@ func newBlockFinalityCache(ttl time.Duration, maxBytes int64, maxItems int) *blo
 		ttl:        ttl,
 		maxBytes:   maxBytes,
 		maxItems:   maxItems,
-		candidates: map[tnstore.BlockRootHash]*blockFinalityCandidateEntry{},
-		finalities: map[tnstore.BlockRootHash]*blockFinalityEntry{},
-		assembled:  map[tnstore.BlockRootHash]*blockFinalityAssembledEntry{},
+		candidates: map[blockIDFullKey]*blockFinalityCandidateEntry{},
+		finalities: map[blockIDFullKey]*blockFinalityEntry{},
+		assembled:  map[blockIDFullKey]*blockFinalityAssembledEntry{},
 		order:      list.New(),
 	}
 }
@@ -99,7 +101,7 @@ func (c *blockFinalityCache) StoreCandidate(downloaded DownloadedBlock, now time
 		return nil, fmt.Errorf("block finality cache is disabled")
 	}
 
-	key := tnstore.BlockKey(downloaded.ID)
+	key := newBlockIDFullKey(downloaded.ID)
 	entry := &blockFinalityCandidateEntry{
 		key:       key,
 		block:     blockFinalityCandidateFrom(downloaded),
@@ -115,12 +117,9 @@ func (c *blockFinalityCache) StoreCandidate(downloaded DownloadedBlock, now time
 	c.mu.Lock()
 
 	c.pruneExpiredLocked(now)
-	if c.assembled[key] != nil {
+	if c.assembled[key] != nil || c.candidates[key] != nil {
 		c.mu.Unlock()
 		return nil, nil
-	}
-	if old := c.candidates[key]; old != nil {
-		c.deleteEntryLocked(old)
 	}
 	entry.element = c.order.PushBack(entry)
 	c.candidates[key] = entry
@@ -149,7 +148,7 @@ func (c *blockFinalityCache) StoreFinality(finality checkedBlockFinality, now ti
 		return nil, fmt.Errorf("block finality cache is disabled")
 	}
 
-	key := tnstore.BlockKey(finality.block)
+	key := newBlockIDFullKey(finality.block)
 	entry := &blockFinalityEntry{
 		key:                   key,
 		block:                 cloneBlockID(finality.block),
@@ -202,7 +201,7 @@ func (c *blockFinalityCache) StoreFinality(finality checkedBlockFinality, now ti
 	return assembled, nil
 }
 
-func (c *blockFinalityCache) reserveAssemblyLocked(key tnstore.BlockRootHash, now time.Time) {
+func (c *blockFinalityCache) reserveAssemblyLocked(key blockIDFullKey, now time.Time) {
 	if entry := c.candidates[key]; entry != nil {
 		c.deleteEntryLocked(entry)
 	}
@@ -222,7 +221,7 @@ func (c *blockFinalityCache) reserveAssemblyLocked(key tnstore.BlockRootHash, no
 	c.bytes += entry.bytes
 }
 
-func (c *blockFinalityCache) forgetAssemblyReservation(key tnstore.BlockRootHash) {
+func (c *blockFinalityCache) forgetAssemblyReservation(key blockIDFullKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

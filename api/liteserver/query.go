@@ -358,9 +358,9 @@ func (s *Server) resolveAccountReference(ctx context.Context, id *ton.BlockIDExt
 		return ref, nil
 	}
 
-	proof, shardBlock, err := s.masterShardProof(ref.masterCache, addr, withShardProof)
+	proof, shardBlock, err := s.masterShardProof(ref.masterCache, account.Workchain, addr, withShardProof)
 	if errors.Is(err, storage.ErrNotFound) {
-		ref.shard = ton.BlockIDExt{}
+		ref.shard = ton.BlockIDExt{Workchain: workchainInvalid}
 		ref.shardProof = proof
 		return ref, nil
 	}
@@ -381,7 +381,7 @@ func (s *Server) accountState(ctx context.Context, id *ton.BlockIDExt, account t
 	if !isFullBlockID(&ref.shard) {
 		return ton.AccountState{
 			ID:         blockproof.CloneBlockID(ref.base),
-			Shard:      &ton.BlockIDExt{},
+			Shard:      blockproof.CloneBlockID(ref.shard),
 			ShardProof: ref.shardProof,
 		}, nil
 	}

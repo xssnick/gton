@@ -206,6 +206,7 @@ func TestPrewriteCheckpointArtifactsWithStateUsesMasterchainRef(t *testing.T) {
 	// The artifact meta carries no masterchain ref; it must come from the state
 	// exactly like on the inline checkpoint path.
 	artifact.Meta.MasterchainRefSeqno = 0
+	artifact.ArchiveShardSplitDepth = 1
 	entry := storage.StateCheckpointBlock{
 		State: &storage.BlockState{
 			Block:          shard,

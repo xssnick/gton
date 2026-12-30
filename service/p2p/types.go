@@ -228,7 +228,8 @@ type Options struct {
 	LiveBlockCache            *storage.LiveBlockCache
 	ExternalBroadcastCapacity ExternalBroadcastCapacityOptions
 	AllowDuplicateExternals   bool
-	// DisablePublicExternalMessages isolates configured validators and collators.
+	// DisablePublicExternalMessages suppresses public external messages even
+	// while the public network is active.
 	DisablePublicExternalMessages bool
 	PublicRebroadcast             bool
 	PublicRebroadcastFanout       int
@@ -243,8 +244,12 @@ type Options struct {
 	// public overlays; zero takes the default, a negative value disables the
 	// bound. See relay_budget.go.
 	RelayEgressBitsPerSecond int64
-	CustomOverlays           []CustomOverlayConfig
-	PeerCache                storage.OverlayPeerCache
+	// QueryLimits bounds the chain queries served to overlay peers. The zero
+	// value serves them without limits; gton.RunNode replaces it with
+	// DefaultQueryLimits.
+	QueryLimits    QueryLimits
+	CustomOverlays []CustomOverlayConfig
+	PeerCache      storage.OverlayPeerCache
 	// Deprecated: protected membership comes from the masterchain. Legacy snapshots are left untouched.
 	FastSyncCertificateStorage storage.FastSyncCertificateStorage
 }
@@ -338,6 +343,9 @@ type ExternalMessageEvent struct {
 
 type ExternalMessageAdmission interface {
 	AcceptExternalMessage(ctx context.Context, event ExternalMessageEvent) error
+	// CheckExternalMessage validates the message without admitting it and
+	// returns the event with its parsed form filled in.
+	CheckExternalMessage(ctx context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error)
 	AcceptCheckedExternalMessage(ctx context.Context, event ExternalMessageEvent) error
 }
 
@@ -356,6 +364,13 @@ type BlockReceivedObserver interface {
 	ObserveBlockReceived(ctx context.Context, event BlockReceivedEvent)
 }
 
+// MasterStateReader reads the applied masterchain state, which key block
+// lookups of remote peers are answered from.
+type MasterStateReader interface {
+	CurrentState(ctx context.Context) (*storage.CurrentState, error)
+	LoadStateCellTree(ctx context.Context, block ton.BlockIDExt, rootHash []byte) (*cell.Cell, error)
+}
+
 // RuntimeCallbacks binds the independently owned service components that P2P
 // calls after construction. The named fields keep the composition root from
 // having to manufacture one object that implements every runtime policy.
@@ -366,6 +381,7 @@ type RuntimeCallbacks struct {
 	BroadcastAdmission       BroadcastAdmission
 	ExternalMessageAdmission ExternalMessageAdmission
 	BlockReceivedObserver    BlockReceivedObserver
+	MasterState              MasterStateReader
 }
 
 type CustomOverlayConfig struct {
@@ -415,6 +431,13 @@ type DownloadedBlock struct {
 	// commits to the declared signer weight; nil means no check happened.
 	// Consumers may skip only a verification with the same boundary key.
 	SignaturesVerifiedKey []byte
+}
+
+// DescribedBlock is a next-block answer without a proof: the block may not even
+// exist. SourcePeerID is zero when the answer came from local data.
+type DescribedBlock struct {
+	ID           ton.BlockIDExt
+	SourcePeerID PeerID
 }
 
 func (b DownloadedBlock) BlockRef() string {

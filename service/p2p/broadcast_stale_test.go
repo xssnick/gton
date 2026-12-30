@@ -158,7 +158,7 @@ func TestClassifyDropsAlreadyAppliedMasterchainBroadcastBeforeSignatureCheck(t *
 		if err != nil {
 			t.Fatalf("serialize broadcast: %v", err)
 		}
-		return sub.classifyBroadcast(nil, msg, payload, DeliverySimple, false, testPeerID("peer"))
+		return sub.classifyBroadcast(nil, msg, payload, DeliverySimple, true, testPeerID("peer"))
 	}
 
 	// Fresh broadcast reaches the signature verifier. With verified
@@ -229,7 +229,7 @@ func TestClassifyDropsAlreadyAppliedShardBroadcastBeforeSignatureCheck(t *testin
 		if err != nil {
 			t.Fatalf("serialize broadcast: %v", err)
 		}
-		return sub.classifyBroadcast(nil, msg, payload, DeliverySimple, false, testPeerID("peer"))
+		return sub.classifyBroadcast(nil, msg, payload, DeliverySimple, true, testPeerID("peer"))
 	}
 
 	node.NoteAppliedShardHeads([]ton.BlockIDExt{testBlockID(0, appliedShard, 400)})
@@ -282,7 +282,7 @@ func TestClassifyBlockFinalityBroadcastRejectsOrdinarySignatureSetBeforeSignatur
 		t.Fatalf("serialize block finality broadcast: %v", err)
 	}
 
-	if accepted := sub.classifyBroadcast(nil, msg, payload, DeliverySimple, false, testPeerID("peer")); accepted != nil {
+	if accepted := sub.classifyBroadcast(nil, msg, payload, DeliverySimple, true, testPeerID("peer")); accepted != nil {
 		t.Fatalf("ordinary finality broadcast was accepted: %+v", accepted)
 	}
 	if calls := verifier.calls.Load(); calls != 0 {

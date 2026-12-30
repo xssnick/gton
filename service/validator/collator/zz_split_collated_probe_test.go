@@ -124,7 +124,7 @@ func newDeepSplitFixture(t *testing.T, depth int) deepSplitFixture {
 	}}
 	parentNeighbor := fullCollatedTestNeighbor(t, fixture.parent)
 	child.Neighbors = append([]Neighbor{parentNeighbor}, masterchainNeighbor(child)...)
-	child.NeighborShardEndLT = func(uint32, int32, uint64) uint64 { return parentNeighbor.EndLT }
+	child.NeighborShardEndLT = func(uint32, int32, uint64) (uint64, error) { return parentNeighbor.EndLT, nil }
 	fixture.child = child
 	return fixture
 }

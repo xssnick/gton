@@ -21,7 +21,8 @@ type LiveBlockArtifacts struct {
 	// extracted by the publisher, so the non-final publish path does not
 	// re-parse the block to obtain it. Every non-final publication is a block
 	// whose root hash a verified validator certificate covers, so the update
-	// is taken as that block spells it.
+	// is taken as that block spells it. An accepted publication carries it so
+	// that a non-final successor can be read before the block is applied.
 	StateUpdate     *cell.Cell
 	ArtifactFlushed bool
 	StateFlushed    bool
