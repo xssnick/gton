@@ -258,7 +258,7 @@ func (s *CollatorStore) SaveCandidate(record collator.CandidateRecord, done func
 
 	s.submitSessionAsync(record.WindowID.SessionID, writeRequest{
 		sizeHint:   len(value),
-		durability: restartRecoverable,
+		durability: processKillSafe,
 		apply: func(batch *pebble.Batch) error {
 			session, err := collatorSessionFromBatch(batch, record.WindowID.SessionID)
 			if err != nil {
