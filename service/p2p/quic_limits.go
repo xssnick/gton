@@ -12,17 +12,19 @@ import (
 // own dialing at maxOutboundQUICPaths. So the defaults are narrowed for this
 // node rather than for every tonutils user.
 const (
-	// nodeMaxQUICConnections bounds accepted inbound connections. Reaching it
-	// costs no handshake — quic-go rejects at the ClientInfo hook, before the
-	// TLS exchange — but every accepted connection is real memory, so the bound
-	// is set from the working set plus a wide margin.
-	nodeMaxQUICConnections = 2048
+	// nodeMaxQUICConnections bounds ordinary inbound connections; permanent
+	// members are not counted. Over it the busiest address loses its least active
+	// connection.
+	nodeMaxQUICConnections = 1024
 	// nodeMaxQUICConnectionsPerIP: a legitimate peer opens one path to us. Tens
 	// allow for several nodes behind one address; a thousand only ever means a
 	// flood from a single host.
 	nodeMaxQUICConnectionsPerIP = 32
-	// nodeMaxQUICPeerPaths bounds the shared inbound/outbound path table.
-	nodeMaxQUICPeerPaths = 2048
+	// nodeMaxQUICPeerPaths bounds the shared path table. Permanent members and
+	// our own dialing take room from the part open to ordinary inbound peers, so
+	// it must hold them on top of nodeMaxQUICConnections. Otherwise ordinary
+	// newcomers are refused by the table before anything is evicted.
+	nodeMaxQUICPeerPaths = 3072
 	// nodeQUICOutboundPathReserve keeps room for our own dialing no matter how
 	// much inbound pressure there is. It must exceed maxOutboundQUICPaths, or
 	// the sweep would free slots straight into a flood.

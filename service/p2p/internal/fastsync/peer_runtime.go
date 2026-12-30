@@ -273,6 +273,15 @@ func (r *PeerRuntime) recordPeerDescriptorLocked(now time.Time) {
 	r.descriptorCount++
 }
 
+// HasFreshDescriptor uses the same window as admission and the neighbour sweep.
+func (r *PeerRuntime) HasFreshDescriptor(id ID, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	peer := r.peers[id]
+	return peer != nil && peerVersionValid(peer.version, now)
+}
+
 func (r *PeerRuntime) SetAlive(id ID, alive bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

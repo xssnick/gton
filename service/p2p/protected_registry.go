@@ -23,6 +23,25 @@ type ProtectedOverlayRegistry struct {
 	Addresses  map[PeerID]RegistryNode
 }
 
+// InitRegistryAddresses seeds both transports for snapshot downloads. A
+// checkpoint must never replace a registry already installed by live sync.
+func (n *Node) InitRegistryAddresses(addresses map[PeerID]RegistryNode) {
+	if len(addresses) == 0 {
+		return
+	}
+	n.fastSyncStateMx.Lock()
+	defer n.fastSyncStateMx.Unlock()
+	if n.protectedRegistry.Load() != nil {
+		return
+	}
+
+	view := &ProtectedOverlayRegistry{Addresses: addresses}
+	n.replaceProtectedRegistry(view)
+	if n.privateNetwork != nil {
+		n.privateNetwork.replaceProtectedRegistry(view)
+	}
+}
+
 // A registry address change updates already attached transports. Unknown peers
 // are resolved lazily when their overlay or archive first needs a connection.
 func (n *Node) replaceProtectedRegistry(next *ProtectedOverlayRegistry) {
@@ -255,12 +274,14 @@ func (n *Node) refreshPublicOverlayMode(now time.Time) {
 		return
 	}
 
+	var public []*overlaySubscription
 	n.subscriptionsMx.Lock()
 	n.publicPaused.Store(paused)
 	for _, sub := range n.subscriptions {
 		if !sub.spec.isPublicShard() {
 			continue
 		}
+		public = append(public, sub)
 		sub.mx.Lock()
 		sub.broadcastReceiver.SetActive(!sub.removed && !sub.inactive && !sub.chainBroadcastsPaused())
 		sub.broadcastTargetsGen.Add(1)
@@ -271,6 +292,9 @@ func (n *Node) refreshPublicOverlayMode(now time.Time) {
 
 	if !paused {
 		n.setADNLNetworkEnabled(true)
+		for _, sub := range public {
+			sub.warmupPendingPeers()
+		}
 	}
 	if paused {
 		n.warnUnreachableCustomMembers(registry)

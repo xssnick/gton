@@ -80,9 +80,14 @@ func prioritySendWaitResultLabel(result prioritySendWaitResult) string {
 // being written to a peer. quic-go has no stream priorities and every message
 // is its own stream, so the only lever over the order on a connection is who
 // opens the next stream: relay writes to the peer consult the latch before
-// theirs, the candidate write never does. C++ has no send priority either
-// (ADNL priority_ is an address category); this changes only the order per
+// theirs, the candidate write never does. This changes only the order per
 // connection, everyone still receives everything.
+//
+// C++ does not order messages of one connection either, but it does order
+// connections: while both classes have data to send, its QUIC server takes four
+// sends out of five from trusted peers and connections it dialed itself, and
+// one from ordinary inbound connections. There is no such order here: every
+// quic-go connection writes to the shared socket on its own.
 //
 // The node has one QUIC connection per peer for all of its overlays, so the
 // latch is shared across ADNL generations and every overlay attachment of

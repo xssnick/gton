@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xssnick/gton/service/p2p/internal/peerroute"
+	"github.com/xssnick/tonutils-go/adnl"
 	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
@@ -388,45 +389,60 @@ func resolveQUICRoute(
 	publicKey ed25519.PublicKey,
 	route *peerroute.Route,
 ) (string, error) {
-	// A configured member is never looked up in the DHT, not even while the
-	// public network is available: the operator fixed its address.
-	if node.usesCustomQUICEndpoint(id) {
-		addr := node.customQUICEndpoints[id].String()
-		if addr != route.QUICAddress() || route.QUICAddressStale() {
-			route.RefreshQUICAddress(addr)
-		}
-		return addr, nil
-	}
-	if registry := node.chainNode().protectedRegistry.Load(); registry != nil {
-		if entry, ok := registry.Addresses[id]; ok {
-			if !bytes.Equal(entry.PublicKey, publicKey) {
-				return "", errors.New("registry QUIC peer identity mismatch")
-			}
-			addr, err := peerQUICRouteFromAddresses(entry.Addresses.Addresses)
-			if err == nil && (addr != route.QUICAddress() || route.QUICAddressStale()) {
-				route.RefreshQUICAddress(addr)
-			}
-			return addr, err
-		}
-	}
-	if addr := route.QUICAddress(); addr != "" && !route.QUICAddressStale() {
-		return addr, nil
-	}
-	if node.dht == nil {
-		return "", errQUICRouteMissing
-	}
-
+	// Only a current registry or configured endpoint can authorize a new
+	// isolated dial. A cached route may outlive the record that supplied it.
+	parent := node.chainNode()
+	custom, configured := node.customQUICEndpoints[id]
 	var (
 		addresses         *adnladdr.List
 		resolvedPublicKey ed25519.PublicKey
 		err               error
 	)
 	for {
+		isolated := parent.publicPaused.Load()
+		registry := parent.protectedRegistry.Load()
+		if (configured || isolated) && !registry.hasQUICEndpoint(id) {
+			if !configured {
+				return "", adnl.ErrNetworkDisabled
+			}
+			addr := custom.String()
+			if addr != route.QUICAddress() || route.QUICAddressStale() {
+				route.RefreshQUICAddress(addr)
+			}
+			return addr, nil
+		}
+		if registry != nil {
+			if entry, ok := registry.Addresses[id]; ok {
+				if !bytes.Equal(entry.PublicKey, publicKey) {
+					return "", errors.New("registry QUIC peer identity mismatch")
+				}
+				if addr, err := peerQUICRouteFromAddresses(entry.Addresses.Addresses); err == nil {
+					if addr != route.QUICAddress() || route.QUICAddressStale() {
+						route.RefreshQUICAddress(addr)
+					}
+					return addr, nil
+				}
+				// The record names no QUIC endpoint. The peer may still publish
+				// one in the DHT, so it is resolved like an unregistered peer.
+			}
+		}
+		if addr := route.QUICAddress(); addr != "" && !route.QUICAddressStale() {
+			return addr, nil
+		}
+		if node.dht == nil {
+			return "", errQUICRouteMissing
+		}
+
 		addresses, resolvedPublicKey, err = node.resolvePeerAddressesFresh(
 			ctx,
 			id,
 			quicAddressCacheMaxAge,
 		)
+		// An address list discovered during a switch to isolation must pass
+		// the same IPv4 endpoint checks as an already registered list.
+		if parent.publicPaused.Load() {
+			continue
+		}
 		if err == nil {
 			break
 		}
@@ -467,7 +483,7 @@ type quicPeerPath struct {
 
 // An unusable DHT result has its own short TTL. Skip transport setup for
 // each queued part during that interval, while permitting a newly learned
-// endpoint or an authoritative registry address to take effect immediately.
+// endpoint or a dialable registry address to take effect immediately.
 func (p quicPeerPath) cachedDiscoveryError(now time.Time) error {
 	if p.route.QUICAddress() != "" && !p.route.QUICAddressStale() {
 		return nil
@@ -483,8 +499,10 @@ func (p quicPeerPath) cachedDiscoveryError(now time.Time) error {
 		return nil
 	}
 	if registry := p.node.chainNode().protectedRegistry.Load(); registry != nil {
-		if _, exists := registry.Addresses[p.id]; exists {
-			return nil
+		if entry, ok := registry.Addresses[p.id]; ok {
+			if _, err := peerQUICRouteFromAddresses(entry.Addresses.Addresses); err == nil {
+				return nil
+			}
 		}
 	}
 	return entry.result.err

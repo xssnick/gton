@@ -219,6 +219,11 @@ func reinitFreshFixedTransport(pooled *pooledPeer) {
 
 func firstADNLEndpoint(addresses []adnladdr.Address) (string, error) {
 	for _, addr := range addresses {
+		// An unspecified address or a zero port parses but cannot be dialed.
+		if adnladdr.IsZero(addr) || uint16(adnladdr.PortValue(addr)) == 0 {
+			continue
+		}
+
 		endpoint, err := adnladdr.DialString(addr)
 		if err == nil {
 			return endpoint, nil
@@ -240,6 +245,9 @@ func peerQUICRouteFromAddresses(addresses []adnladdr.Address) (string, error) {
 	endpoint, err := adnlquic.PeerEndpoint(addresses)
 	if err != nil {
 		return "", fmt.Errorf("peer QUIC endpoint: %w", err)
+	}
+	if endpoint.Addr().IsUnspecified() || endpoint.Port() == 0 {
+		return "", fmt.Errorf("peer QUIC endpoint: %w", adnlquic.ErrNoPeerEndpoint)
 	}
 	return endpoint.String(), nil
 }

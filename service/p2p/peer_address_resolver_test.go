@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xssnick/tonutils-go/adnl"
 	adnladdr "github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/dht"
 )
@@ -104,6 +105,95 @@ func TestPeerAddressResolverCollapsesConcurrentLookup(t *testing.T) {
 		if err := <-results; err != nil {
 			t.Fatalf("resolve shared peer address: %v", err)
 		}
+	}
+}
+
+func TestPeerAddressResolverRechecksIsolationAfterLookup(t *testing.T) {
+	id := testPeerID("isolation-during-lookup")
+	for _, mode := range []string{"isolated", "registered"} {
+		t.Run(mode, func(t *testing.T) {
+			backend := &blockingOutboundRouteDHT{
+				addresses: &adnladdr.List{},
+				started:   make(chan struct{}),
+				release:   make(chan struct{}),
+			}
+			parent := &Node{}
+			node := &Node{primaryNetwork: parent, dht: backend}
+			registered := &adnladdr.List{Version: 2}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			go func() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-backend.started:
+				}
+				if mode == "registered" {
+					parent.protectedRegistry.Store(&ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{
+						id: {Addresses: registered},
+					}})
+				}
+				parent.publicPaused.Store(true)
+				close(backend.release)
+			}()
+
+			got, _, err := node.resolvePeerAddresses(ctx, id)
+			if mode == "registered" {
+				if err != nil || got != registered {
+					t.Fatalf("in-flight lookup ignored the registry: %v, %v", got, err)
+				}
+			} else if got != nil || !errors.Is(err, adnl.ErrNetworkDisabled) {
+				t.Fatalf("accepted a public lookup after isolation: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPeerAddressResolverUsesRegistryRecordAsSeed(t *testing.T) {
+	id := testPeerID("registry-seed")
+	usable := []adnladdr.Address{adnladdr.UDP{IP: net.IPv4(192, 0, 2, 1), Port: 30303}}
+	tests := []struct {
+		name       string
+		registered adnladdr.List
+		dhtVersion int32
+		paused     bool
+		wantDHT    bool
+		wantCalls  int32
+	}{
+		{name: "usable record", registered: adnladdr.List{Version: 5, Addresses: usable}, dhtVersion: 6},
+		{name: "newer DHT list", registered: adnladdr.List{Version: 5}, dhtVersion: 6, wantDHT: true, wantCalls: 1},
+		{name: "unspecified UDP address", registered: adnladdr.List{Version: 5, Addresses: []adnladdr.Address{
+			adnladdr.UDP{IP: net.IPv4zero, Port: 30303},
+		}}, dhtVersion: 6, wantDHT: true, wantCalls: 1},
+		{name: "QUIC port zero", registered: adnladdr.List{Version: 5, Addresses: []adnladdr.Address{
+			adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 9)},
+		}}, dhtVersion: 6, wantDHT: true, wantCalls: 1},
+		{name: "older DHT list", registered: adnladdr.List{Version: 5}, dhtVersion: 5, wantCalls: 1},
+		{name: "isolated", registered: adnladdr.List{Version: 5}, dhtVersion: 6, paused: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &countingPeerAddressDHT{list: &adnladdr.List{
+				Version: tt.dhtVersion, Addresses: usable, ExpireAt: int32(time.Now().Add(time.Hour).Unix()),
+			}}
+			node := &Node{dht: backend}
+			node.publicPaused.Store(tt.paused)
+			node.protectedRegistry.Store(&ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{
+				id: {Addresses: &tt.registered},
+			}})
+
+			got, _, err := node.resolvePeerAddresses(t.Context(), id)
+			want := &tt.registered
+			if tt.wantDHT {
+				want = backend.list
+			}
+			if err != nil || got != want {
+				t.Fatalf("addresses = %+v, %v, want %+v", got, err, want)
+			}
+			if calls := backend.calls.Load(); calls != tt.wantCalls {
+				t.Fatalf("DHT lookups = %d, want %d", calls, tt.wantCalls)
+			}
+		})
 	}
 }
 

@@ -79,6 +79,9 @@ func testOverlaySubscription(sub *overlaySubscription) *overlaySubscription {
 		sub.quicEnvelope = envelope
 	}
 	for _, peer := range sub.peers {
+		if sub.fastSync != nil && sub.fastSync.membership != nil {
+			peer.fixedMember = sub.fastSync.permanent(peer.id)
+		}
 		if peer.route == nil {
 			peer.route = newTestPeerRoute("")
 		}

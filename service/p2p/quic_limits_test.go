@@ -9,6 +9,11 @@ import (
 	adnlquic "github.com/xssnick/tonutils-go/adnl/quic"
 )
 
+// permanentMemberPathAllowance is the room the path table must leave for
+// permanent overlay members. The reference zero state allows a validator set of
+// at most 1000.
+const permanentMemberPathAllowance = 1024
+
 func testQUICLimitsKey() ed25519.PrivateKey {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -57,6 +62,14 @@ func TestNodeQUICLimitsAreSaneForThisNode(t *testing.T) {
 	if inbound < 4*maxLivePeersPerOverlay {
 		t.Fatalf("inbound budget %d is too tight for %d live peers per overlay",
 			inbound, maxLivePeersPerOverlay)
+	}
+
+	// Ordinary connections must reach their cap, where one is evicted for a
+	// newcomer, before the path table starts refusing newcomers. Members and
+	// dialed paths occupy the same budget.
+	if limits.MaxConnections+maxOutboundQUICPaths+permanentMemberPathAllowance >= inbound {
+		t.Fatalf("%d ordinary connections, %d dialed paths and %d member paths do not fit the inbound budget %d",
+			limits.MaxConnections, maxOutboundQUICPaths, permanentMemberPathAllowance, inbound)
 	}
 
 	// Per-IP must be far below the global cap, or one host can fill everything.

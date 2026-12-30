@@ -116,7 +116,7 @@ func (s *overlaySubscription) peerReplacementScore(peer *overlayPeer, now time.T
 	if s.queryConnectionClosed(peer, nil) {
 		score += peerFailUnreliability * 4
 	}
-	if !peer.isKnownOverlayPeer(now) {
+	if !s.isKnownOverlayPeer(peer, now) {
 		score += peerFailUnreliability * 3
 	}
 	if !stats.alive {
@@ -166,12 +166,47 @@ func (s *overlaySubscription) removePeerIfCurrent(peer *overlayPeer) {
 		s.mx.Unlock()
 		return
 	}
+	s.detachPeerLocked(peer)
+	s.mx.Unlock()
+
+	s.closeDetachedPeer(peer)
+}
+
+// dropUnprovenPeer removes a peer that used up its admission probes. No periodic
+// path contacts a pending peer, so it would hold a live slot without ever being
+// probed again. Its directory row goes in the same step, otherwise the next
+// top-up would dial the same address at once. As in C++, the next mention in
+// gossip or the DHT files and probes the peer again.
+//
+// A probe cut short by cancellation says nothing about the peer. Pending is
+// checked under s.mx, so a peer that was admitted meanwhile stays.
+func (s *overlaySubscription) dropUnprovenPeer(ctx context.Context, peer *overlayPeer) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+
+	s.mx.Lock()
+	if s.peers[peer.id] != peer || !peer.isPending() {
+		s.mx.Unlock()
+		return
+	}
+	s.detachPeerLocked(peer)
+	delete(s.directory, peer.id)
+	s.mx.Unlock()
+
+	s.closeDetachedPeer(peer)
+}
+
+// detachPeerLocked also releases the admission held by the directory row.
+func (s *overlaySubscription) detachPeerLocked(peer *overlayPeer) {
 	delete(s.peers, peer.id)
 	s.removeNeighbourLocked(peer.id)
 	s.markDirectoryLiveLocked(peer.id, false)
 	s.notifyPeersChangedLocked()
-	s.mx.Unlock()
+}
 
+// closeDetachedPeer runs after s.mx is released.
+func (s *overlaySubscription) closeDetachedPeer(peer *overlayPeer) {
 	if s.fastSync != nil {
 		s.fastSync.setPeerAlive(peer.id, false)
 	}
@@ -239,7 +274,7 @@ func (s *overlaySubscription) knownPeersSnapshot() []*overlayPeer {
 	peers := make([]*overlayPeer, 0, len(s.peers))
 	now := time.Now()
 	for _, peer := range s.peers {
-		if !peer.isKnownOverlayPeer(now) || s.queryConnectionClosed(peer, nil) {
+		if !s.isKnownOverlayPeer(peer, now) || s.queryConnectionClosed(peer, nil) {
 			continue
 		}
 		peers = append(peers, peer)

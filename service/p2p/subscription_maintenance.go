@@ -81,6 +81,22 @@ func (s *overlaySubscription) retryPendingPeerWarmup(peer *overlayPeer) {
 	s.startPeerWarmup(peer)
 }
 
+// warmupPendingPeers probes the peers attached while the public overlays were
+// paused: their warmup was refused then, and no periodic path contacts a
+// pending peer.
+func (s *overlaySubscription) warmupPendingPeers() {
+	s.mx.Lock()
+	peers := make([]*overlayPeer, 0, len(s.peers))
+	for _, peer := range s.peers {
+		peers = append(peers, peer)
+	}
+	s.mx.Unlock()
+
+	for _, peer := range peers {
+		s.retryPendingPeerWarmup(peer)
+	}
+}
+
 func (s *overlaySubscription) startRefreshPeers(ctx context.Context) {
 	if !s.beginRefreshPeers() {
 		return
@@ -167,7 +183,8 @@ func (s *overlaySubscription) refreshPeers(ctx context.Context) {
 	if s.spec.usesFastSyncPeerGossip() {
 		exchange = s.exchangeFastSyncRandomPeers
 	}
-	s.runPeerMaintenance(ctx, peers, peerRefreshFanout, exchange)
+	// In parallel, so that a tick lasts no longer than its slowest peer.
+	s.runPeerMaintenance(ctx, peers, len(peers), exchange)
 }
 
 func (s *overlaySubscription) exchangeRandomPeers(ctx context.Context, peer *overlayPeer) {
@@ -244,6 +261,7 @@ func (s *overlaySubscription) learnAdvertisedPeer(ctx context.Context, node over
 		peer.mergeAnnouncement(&node)
 		s.rememberDirectoryPeerLocked(identity.peerID, identity.pub, "", "", &node, time.Now(), directoryProven)
 		s.mx.Unlock()
+		s.retryPendingPeerWarmup(peer)
 		return
 	}
 	s.mx.Unlock()
@@ -295,6 +313,7 @@ func (s *overlaySubscription) pingPeer(ctx context.Context, peer *overlayPeer) {
 			Err(err).
 			Str("peer", peer.addr).
 			Msg("tonNode.getCapabilities failed")
+		s.dropUnprovenPeer(ctx, peer)
 		return
 	}
 

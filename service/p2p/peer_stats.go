@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/xssnick/gton/service/p2p/internal/fastsync"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 )
 
@@ -44,7 +45,16 @@ func (p *overlayPeer) hasOpenADNLConnection() bool {
 	}
 }
 
-func (p *overlayPeer) isKnownOverlayPeer(now time.Time) bool {
+func (s *overlaySubscription) hasFreshAnnouncementLocked(p *overlayPeer, now time.Time) bool {
+	// Protected peers keep their signed NodeV2 in PeerRuntime, where gossip
+	// also refreshes descriptors of peers that are already attached.
+	if s.fastSync != nil {
+		return s.fastSync.peers.HasFreshDescriptor(fastsync.ID(p.id), now)
+	}
+	return announcedNodeIsFresh(p.announced, now)
+}
+
+func (s *overlaySubscription) isKnownOverlayPeer(p *overlayPeer, now time.Time) bool {
 	if p.fixedMember {
 		return true
 	}
@@ -52,7 +62,7 @@ func (p *overlayPeer) isKnownOverlayPeer(now time.Time) bool {
 	p.statsMx.Lock()
 	defer p.statsMx.Unlock()
 
-	return !p.pending && p.announced != nil && announcedNodeIsFresh(p.announced, now)
+	return !p.pending && s.hasFreshAnnouncementLocked(p, now)
 }
 
 func (s *overlaySubscription) isAliveKnownOverlayPeer(p *overlayPeer, now time.Time) bool {
@@ -61,7 +71,7 @@ func (s *overlaySubscription) isAliveKnownOverlayPeer(p *overlayPeer, now time.T
 	if p.fixedMember {
 		alive = p.alive && (!p.lastReceiveAt.IsZero() || !p.lastSuccessAt.IsZero())
 	} else {
-		alive = p.alive && !p.pending && p.announced != nil && announcedNodeIsFresh(p.announced, now)
+		alive = p.alive && !p.pending && s.hasFreshAnnouncementLocked(p, now)
 	}
 	p.statsMx.Unlock()
 	return alive && !s.queryConnectionClosed(p, nil)
@@ -247,7 +257,7 @@ func (p *overlayPeer) noteSuccessLocked(now time.Time) bool {
 		p.pending = false
 	}
 	p.missedPings = 0
-	p.alive = true
+	p.reviveLocked()
 	p.lastReceiveAt = now
 	p.lastSuccessAt = now
 	p.unreliability--
@@ -255,6 +265,17 @@ func (p *overlayPeer) noteSuccessLocked(now time.Time) bool {
 		p.unreliability = 0
 	}
 	return promoted
+}
+
+// reviveLocked marks the peer alive. A peer that was dead starts with a clean
+// failure record, as the C++ node gives one that it dropped and admitted again:
+// every poll sent while it was away counted as a failure, and working that debt
+// off one success at a time would keep a returned peer unused for long.
+func (p *overlayPeer) reviveLocked() {
+	if !p.alive {
+		p.unreliability = 0
+	}
+	p.alive = true
 }
 
 func (p *overlayPeer) downloadFailed(slowPenalty time.Duration) {
@@ -273,7 +294,7 @@ func (p *overlayPeer) noteReceive() bool {
 		p.pending = false
 	}
 	p.missedPings = 0
-	p.alive = true
+	p.reviveLocked()
 	p.lastReceiveAt = time.Now()
 	return promoted
 }
@@ -572,11 +593,16 @@ func nextDHTSeedCooldownDelay() time.Duration {
 	return dhtSeedCooldownMinDelay + time.Duration(rand.Int64N(int64(dhtSeedCooldownJitter)))
 }
 
+// refreshTargets draws an alive peer and, like OverlayImpl::alarm, one more peer
+// regardless of liveness. Nothing else contacts a dead peer on purpose: it is
+// not a neighbour, and gossip and promotion skip attached peers. Without the
+// second draw a peer that restarted would stay dead for this node.
 func (s *overlaySubscription) refreshTargets() []*overlayPeer {
 	peers := s.knownPeersSnapshot()
 	if len(peers) == 0 {
 		return nil
 	}
+	anyPeer := peers[rand.IntN(len(peers))]
 
 	alive := peers[:0]
 	for _, peer := range peers {
@@ -594,6 +620,9 @@ func (s *overlaySubscription) refreshTargets() []*overlayPeer {
 	}
 	if len(peers) > peerRefreshFanout {
 		peers = peers[:peerRefreshFanout]
+	}
+	if !slices.Contains(peers, anyPeer) {
+		peers = append(peers, anyPeer)
 	}
 	return peers
 }

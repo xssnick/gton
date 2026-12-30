@@ -64,15 +64,36 @@ func (n *Node) resolvePeerAddressesFresh(
 	maxAge time.Duration,
 ) (*adnladdr.List, ed25519.PublicKey, error) {
 	parent := n.chainNode()
-	if registry := parent.protectedRegistry.Load(); registry != nil {
-		if node, ok := registry.Addresses[id]; ok {
-			return node.Addresses, node.PublicKey, nil
+	for {
+		registry := parent.protectedRegistry.Load()
+		var registered RegistryNode
+		var isRegistered bool
+		if registry != nil {
+			registered, isRegistered = registry.Addresses[id]
 		}
+		paused := parent.publicPaused.Load()
+		if isRegistered {
+			_, err := peerEndpointFromAddresses(registered.Addresses.Addresses)
+			if err == nil || paused {
+				return registered.Addresses, registered.PublicKey, nil
+			}
+		}
+		if paused {
+			return nil, nil, adnl.ErrNetworkDisabled
+		}
+
+		// A shared DHT lookup may finish after isolation or a registry update.
+		list, pub, err := n.peerAddresses.resolve(ctx, n.dht, id, maxAge)
+		if parent.publicPaused.Load() || parent.protectedRegistry.Load() != registry {
+			continue
+		}
+		// The registry record is only the seed of the peer's address list, as a
+		// C++ static node is: a list with a higher version replaces it.
+		if err == nil && isRegistered && list.Version <= registered.Addresses.Version {
+			return registered.Addresses, registered.PublicKey, nil
+		}
+		return list, pub, err
 	}
-	if parent.publicPaused.Load() {
-		return nil, nil, adnl.ErrNetworkDisabled
-	}
-	return n.peerAddresses.resolve(ctx, n.dht, id, maxAge)
 }
 
 func (r *peerAddressResolver) resolve(

@@ -200,6 +200,41 @@ func TestQUICOnlyPeerCanAcquireUDPRouteLater(t *testing.T) {
 	}
 }
 
+func TestInitRegistryAddressesMakesColdPeerReachableBeforeLiveSync(t *testing.T) {
+	fixture := newPeerEndpointFixture(t, peerEndpoint{quicAddr: "127.0.0.1:22150"})
+	node, id := fixture.node, fixture.peer.id
+	node.privateNetwork = newTestNode(t)
+	node.privateNetwork.primaryNetwork = node
+	record := RegistryNode{PublicKey: fixture.pub, Addresses: &adnladdr.List{Addresses: []adnladdr.Address{
+		adnladdr.UDP{IP: net.IPv4(127, 0, 0, 1), Port: 21152},
+		adnladdr.QUIC{IP: net.IPv4(127, 0, 0, 1), Port: 23001},
+	}}}
+	addresses := map[PeerID]RegistryNode{id: record}
+
+	node.InitRegistryAddresses(addresses)
+	for _, transport := range []*Node{node, node.privateNetwork} {
+		got, key, err := transport.resolvePeerAddresses(t.Context(), id)
+		if err != nil || got != record.Addresses || !key.Equal(fixture.pub) {
+			t.Fatalf("registry peer lookup without DHT failed: %v", err)
+		}
+		if transport.protectedRegistry.Load().authorizes(id) || transport.publicPaused.Load() || len(transport.fastSyncSubscriptions) > 0 {
+			t.Fatal("checkpoint granted protected membership or changed network mode")
+		}
+	}
+	if got := fixture.sendRoute(t); got != "127.0.0.1:21152" || fixture.peer.route.QUICAddress() != "127.0.0.1:23001" {
+		t.Fatal("checkpoint did not refresh an attached peer")
+	}
+
+	live := &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{id: {}}}
+	if err := node.SetFastSyncOverlays(FastSyncState{Registry: live}); err != nil {
+		t.Fatal(err)
+	}
+	node.InitRegistryAddresses(addresses)
+	if node.protectedRegistry.Load() != live || node.privateNetwork.protectedRegistry.Load() != live {
+		t.Fatal("checkpoint displaced the live registry")
+	}
+}
+
 func TestRegistryUpdatesAttachedPeerRoutes(t *testing.T) {
 	fixture := newPeerEndpointFixture(t, peerEndpoint{quicAddr: "127.0.0.1:22150"})
 	registry := &ProtectedOverlayRegistry{Addresses: map[PeerID]RegistryNode{

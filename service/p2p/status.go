@@ -586,7 +586,7 @@ func (s *overlaySubscription) statusSnapshot() OverlayStatusSnapshot {
 	}
 
 	for _, peer := range s.peers {
-		if !peer.isKnownOverlayPeer(now) {
+		if !s.isKnownOverlayPeer(peer, now) {
 			continue
 		}
 		snapshot.KnownPeers++
