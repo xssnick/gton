@@ -429,6 +429,13 @@ type DownloadedBlock struct {
 	SignaturesVerifiedKey []byte
 }
 
+// DescribedBlock is a next-block answer without a proof: the block may not even
+// exist. SourcePeerID is zero when the answer came from local data.
+type DescribedBlock struct {
+	ID           ton.BlockIDExt
+	SourcePeerID PeerID
+}
+
 func (b DownloadedBlock) BlockRef() string {
 	return storage.FormatBlockRef(b.ID)
 }

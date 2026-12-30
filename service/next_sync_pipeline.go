@@ -649,6 +649,7 @@ func (r *nextSyncRunner) applyMaster(master *storage.BlockState, item nextMaster
 	if err != nil {
 		applyTiming.consensus = time.Since(consensusStarted)
 		applyTiming.total = applyTiming.consensus
+		err = r.service.rejectDownloadedBlock(item.block.ID, item.block.Origin, item.block.SourcePeerID, err)
 		applied.err = fmt.Errorf("validate masterchain consensus for %s: %w", item.block.BlockRef(), err)
 		observe(syncBlockResultForError(applied.err), applyTiming.total)
 		return applied, applied.err

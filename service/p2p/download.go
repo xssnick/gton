@@ -288,17 +288,17 @@ func (n *Node) nextBlockFullFromCacheOrOverlay(ctx context.Context, prev ton.Blo
 	return n.downloadNextFromOverlayOrMasterBroadcast(ctx, prev, download)
 }
 
-func (n *Node) NextBlockDescription(ctx context.Context, prev ton.BlockIDExt) (ton.BlockIDExt, error) {
+func (n *Node) NextBlockDescription(ctx context.Context, prev ton.BlockIDExt) (DescribedBlock, error) {
 	if n.IsOffline() {
-		return ton.BlockIDExt{}, ErrOffline
+		return DescribedBlock{}, ErrOffline
 	}
 	if cached, err := n.cachedMasterchainNextBroadcast(prev); err == nil {
-		return cached.ID, nil
+		return DescribedBlock{ID: cached.ID}, nil
 	}
 
 	full, err := n.localNextServedBlockFull(ctx, prev)
 	if err == nil {
-		return full.ID, nil
+		return DescribedBlock{ID: full.ID}, nil
 	}
 	if !errors.Is(err, tnstore.ErrNotFound) {
 		n.log.Debug().
@@ -309,12 +309,34 @@ func (n *Node) NextBlockDescription(ctx context.Context, prev ton.BlockIDExt) (t
 
 	sub, err := n.querySubscriptionForBlock(prev)
 	if err != nil {
-		return ton.BlockIDExt{}, err
+		return DescribedBlock{}, err
 	}
 	if err = sub.ensurePeers(ctx); err != nil {
-		return ton.BlockIDExt{}, fmt.Errorf("bootstrap overlay peers: %w", err)
+		return DescribedBlock{}, fmt.Errorf("bootstrap overlay peers: %w", err)
 	}
 	return sub.nextBlockDescription(ctx, prev)
+}
+
+// RejectBlockPeer charges a peer for a block or a block description that turned
+// out to be wrong only after the query had been counted as a success, so that
+// the next attempt starts with another peer. A peer that has already left the
+// overlay needs no penalty.
+func (n *Node) RejectBlockPeer(block ton.BlockIDExt, peerID PeerID, reason error) {
+	sub, err := n.querySubscriptionForBlock(block)
+	if err != nil {
+		n.log.Debug().
+			Err(err).
+			Str("block", tnstore.FormatBlockRef(block)).
+			Str("peer_id", peerID.String()).
+			Msg("no query overlay to charge the rejected block peer in")
+		return
+	}
+
+	peer := sub.peerByID(peerID)
+	if peer == nil {
+		return
+	}
+	sub.penalizeChainBlockPeer(block, peer, reason)
 }
 
 func (n *Node) downloadNextFromOverlay(ctx context.Context, prev ton.BlockIDExt) (*DownloadedBlock, error) {

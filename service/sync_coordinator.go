@@ -26,6 +26,7 @@ const (
 	shardStateDownloadWorkers          = 4
 	nextBlockDescriptionLookahead      = shardStateDownloadBuffer
 	shardStateCatchUpRetryDelay        = 500 * time.Millisecond
+	rejectedBlockRetryDelay            = 100 * time.Millisecond
 	currentStateLivePollDelay          = 300 * time.Millisecond
 	syncDiskSpaceRetryDelay            = 5 * time.Second
 	defaultMinSyncDiskFreeBytes        = 10 << 30
@@ -80,6 +81,14 @@ var (
 )
 var errShardCatchUpNeedsSnapshot = errors.New("shard catch-up requires state snapshot")
 
+// errDescribedBlockUnavailable means that no peer delivered a block known only
+// from an unproven description. The id must be dropped, not retried.
+var errDescribedBlockUnavailable = errors.New("described block is unavailable")
+
+// errDownloadedBlockRejected means that a peer served a block the chain does not
+// accept. The peer is already charged, so the next attempt asks another one.
+var errDownloadedBlockRejected = errors.New("downloaded block is rejected")
+
 // errShardApplyMasterMissing guards the shard apply callbacks: they must never
 // fall back to the commit stage's current master, because the resolution they
 // serve can be started by the apply-ahead stage.
@@ -103,6 +112,9 @@ type shardStateDownload struct {
 type shardStateDownloadJob struct {
 	prev  ton.BlockIDExt
 	block ton.BlockIDExt
+	// describedBy is the peer that named the block, zero for an id known from
+	// local data.
+	describedBy p2p.PeerID
 }
 
 type catchUpTiming struct {
@@ -445,6 +457,10 @@ func (s *SyncCoordinator) runInitialStateSync(ctx context.Context) {
 			retryDelay = time.Second
 			event = s.log.Debug()
 			message = "state snapshot is not available from current peers, will retry selected state"
+		} else if errors.Is(err, errDownloadedBlockRejected) {
+			retryDelay = rejectedBlockRetryDelay
+			event = s.log.Warn()
+			message = "peer served an unacceptable block, will retry with another peer"
 		} else if isExpectedRetryError(err) {
 			event = s.log.Debug()
 		}

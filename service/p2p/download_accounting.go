@@ -166,6 +166,10 @@ func (s *overlaySubscription) noteChainBlockDownloadFailure(chain ton.BlockIDExt
 		s.noteChainBlockUnavailable(chain, peer)
 		return
 	}
+	s.penalizeChainBlockPeer(chain, peer, err)
+}
+
+func (s *overlaySubscription) penalizeChainBlockPeer(chain ton.BlockIDExt, peer *overlayPeer, err error) {
 	peer.downloadFailed(blockSlowPeerPenalty)
 
 	key := chainDownloadKeyFromBlock(chain)
