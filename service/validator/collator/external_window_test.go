@@ -1,6 +1,7 @@
 package collator
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 
+	"github.com/xssnick/gton/service/validator/msgpool"
 	"github.com/xssnick/gton/service/validator/simplex"
 )
 
@@ -137,5 +139,110 @@ func TestExternalWindowHistorySurvivesArtifactReplayAndResetsAtNextWindow(t *tes
 	request = slotBuildRequest(ActivatedSession{Session: session}, SessionRecord{}, window, window.ID.StartSlot, parent, previous, 1, time.Time{})
 	if len(request.excludeExternals) != 0 {
 		t.Fatalf("new leader window inherited exclusions: %x", request.excludeExternals)
+	}
+}
+
+// An external that makes the build fail gets no verdict from the attempts it
+// failed. The rest of the window must go without it, or every slot of it would
+// repeat the fault and lose the other messages as well.
+func TestFaultingExternalIsLeftOutOfTheRestOfTheWindow(t *testing.T) {
+	type faultCase struct {
+		name    string
+		workers int
+		// finish makes the message fail the block at finish instead of its own
+		// execution.
+		finish bool
+		// included is the number of externals in each of the three slots; the
+		// pool gets one more message before the second one.
+		included [3]uint32
+		attempts [3]uint32
+	}
+	for _, test := range []faultCase{
+		{name: "execution, sequential", workers: -1, included: [3]uint32{0, 3, 0}, attempts: [3]uint32{2, 1, 1}},
+		{name: "execution, waves", workers: 4, included: [3]uint32{0, 3, 0}, attempts: [3]uint32{2, 1, 1}},
+		{name: "finish", workers: 4, finish: true, included: [3]uint32{0, 1, 0}, attempts: [3]uint32{3, 1, 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := emptyCandidateRequest(t)
+			req.internalWaveWorkers = test.workers
+			req.MaxExternalAttempts = 100
+			good := address.NewAddress(0, 0, bytes.Repeat([]byte{0x11}, 32))
+			poison := address.NewAddress(0, 0, bytes.Repeat([]byte{0x78}, 32))
+			output := inShardMessage(t, address.NewAddress(0, 0, bytes.Repeat([]byte{0x79}, 32)), 1_000_000)
+			code := externalSendLoopCode(t, output, 100)
+			req.Previous.State = stateWithAccounts(t, req.Previous.State, activeContracts(t, req.Header.GenUtime,
+				activeContract{address: poison, code: code, balance: 1_000_000_000_000},
+				activeContract{address: good, code: externalAcceptCode(t), balance: 1_000_000_000_000},
+			))
+			if test.finish {
+				req.Masterchain.Config.basechain.limits.hardLTDelta = 50
+			} else {
+				proof, err := req.Previous.State.CreateHashUsageProof(func(hash cell.Hash) bool {
+					return hash != code.HashKey()
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if req.Previous.State, err = unwrapCollatedProof(proof); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			pool := msgpool.New(msgpool.Config{})
+			defer pool.Close()
+			addReadyExternal(t, pool, good, 1)
+			addReadyExternal(t, pool, poison, 2)
+			addReadyExternal(t, pool, good, 3)
+			for slot := range test.included {
+				if slot == 1 {
+					addReadyExternal(t, pool, good, 4)
+				}
+				stream, err := pool.OpenExternalStreamExcluding(targetShardIdent(req.Shard), 16, req.processedExternals)
+				if err != nil {
+					t.Fatal(err)
+				}
+				candidate, _, err := testBuilder().buildShardWithReadyExternals(
+					t.Context(), req, stream, time.Time{}, time.Time{}, 16, time.Time{}, time.Time{})
+				_ = stream.Close()
+				if err != nil {
+					t.Fatalf("slot %d: %v", slot, err)
+				}
+				if candidate.Stats.ExternalIncluded != test.included[slot] ||
+					candidate.Stats.CollationAttempts != test.attempts[slot] {
+					t.Fatalf("slot %d included %d externals in %d attempts, want %d in %d", slot,
+						candidate.Stats.ExternalIncluded, candidate.Stats.CollationAttempts,
+						test.included[slot], test.attempts[slot])
+				}
+				if err = pool.Complete(candidate.Externals); err != nil {
+					t.Fatal(err)
+				}
+				req.processedExternals = candidate.processedExternals
+			}
+			if pooled := pool.Stats().Pooled; pooled != 4 {
+				t.Fatalf("pool holds %d messages, want all 4", pooled)
+			}
+		})
+	}
+}
+
+// Messages of a block that did not fit are not at fault and stay available to
+// the next slot of the window.
+func TestOverflowDoesNotExcludeExternals(t *testing.T) {
+	processed := [][32]byte{{1}}
+	transcript := []ExternalInput{{normalizedHash: [32]byte{2}}}
+	var excluded [][32]byte
+	_, err := retryCollation(t.Context(), func(attempt collationAttempt) (*Candidate, error) {
+		if !attempt.skipExternals() {
+			return nil, sizeLimitError{estimate: 200, produced: 200, limit: 100}
+		}
+		excluded = attempt.excludedExternals(processed, transcript)
+
+		return &Candidate{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(excluded, processed) {
+		t.Fatalf("excluded after an overflow = %x, want %x", excluded, processed)
 	}
 }

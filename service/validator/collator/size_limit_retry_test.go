@@ -193,8 +193,10 @@ func TestApplyAttemptScalesOnlyTheAxesTheReferenceScales(t *testing.T) {
 		status := &blockLimitStatus{limits: original}
 		status.applyAttempt(collationAttempt{index: tc.index})
 
+		// The hard threshold also bounds the mandatory own-queue drain, which no
+		// attempt makes smaller.
 		scaled := func(from limitThresholds) limitThresholds {
-			for i := range from {
+			for i := range from[:LoadHard-1] {
 				from[i] /= tc.divisor
 			}
 			return from
@@ -225,7 +227,7 @@ func alwaysOverflows(produced uint64) error {
 // drops external messages never runs.
 func TestRetryUnderSizeLimitEscalatesToTheBound(t *testing.T) {
 	var seen []collationAttempt
-	_, err := retryUnderSizeLimit(context.Background(), func(attempt collationAttempt) (*Candidate, error) {
+	_, err := retryCollation(context.Background(), func(attempt collationAttempt) (*Candidate, error) {
 		seen = append(seen, attempt)
 		// A produced size that never changes keeps aimBelow's ceiling fixed
 		// after the first attempt, which is exactly the case the old loop
@@ -255,7 +257,7 @@ func TestRetryUnderSizeLimitEscalatesToTheBound(t *testing.T) {
 // the alarm, the log line and the operator all see a block that fit at once.
 func TestRetryUnderSizeLimitStampsTheAttemptCount(t *testing.T) {
 	for _, succeedAt := range []int{0, 1, 3} {
-		candidate, err := retryUnderSizeLimit(context.Background(), func(attempt collationAttempt) (*Candidate, error) {
+		candidate, err := retryCollation(context.Background(), func(attempt collationAttempt) (*Candidate, error) {
 			if attempt.index < succeedAt {
 				return nil, alwaysOverflows(uint64(1500 + attempt.index))
 			}
@@ -276,7 +278,7 @@ func TestRetryUnderSizeLimitStampsTheAttemptCount(t *testing.T) {
 func TestRetryUnderSizeLimitStopsWhenTheDeadlinePassed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	attempts := 0
-	_, err := retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	_, err := retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		attempts++
 		cancel()
 		return nil, alwaysOverflows(1500)
@@ -414,12 +416,12 @@ func TestMasterAttemptAppliesTheSameConcessionsAsAShard(t *testing.T) {
 				t.Fatal(err)
 			}
 			for axis, pair := range map[string][2]uint64{
-				"bytes":         {c.limits.limits.bytes[LoadHard-1], plain.limits.limits.bytes[LoadHard-1]},
-				"gas":           {c.limits.limits.gas[LoadHard-1], plain.limits.limits.gas[LoadHard-1]},
-				"collated data": {c.limits.limits.collatedData[LoadHard-1], plain.limits.limits.collatedData[LoadHard-1]},
+				"bytes":         {c.limits.limits.bytes[LoadNormal], plain.limits.limits.bytes[LoadNormal]},
+				"gas":           {c.limits.limits.gas[LoadNormal], plain.limits.limits.gas[LoadNormal]},
+				"collated data": {c.limits.limits.collatedData[LoadNormal], plain.limits.limits.collatedData[LoadNormal]},
 			} {
 				if pair[0] != pair[1]/divisor {
-					t.Errorf("attempt %d masterchain %s hard limit = %d, want %d scaled by %d",
+					t.Errorf("attempt %d masterchain %s soft limit = %d, want %d scaled by %d",
 						index, axis, pair[0], pair[1], divisor)
 				}
 			}
@@ -452,7 +454,7 @@ func TestMasterAttemptDropsExternalsOnceTheReferenceWould(t *testing.T) {
 }
 
 // BuildMaster must run the ladder, not a single attempt. Deleting
-// retryUnderSizeLimit from it is a one-line change that no other test notices.
+// retryCollation from it is a one-line change that no other test notices.
 //
 // The masterchain block is asserted through the attempt count rather than
 // through a smaller block, because there is no smaller block to reach: a
@@ -492,12 +494,12 @@ func TestBuildMasterRebuildsUnderTheSizeLimit(t *testing.T) {
 	if !errors.Is(err, ErrSizeLimit) {
 		t.Fatalf("a masterchain block over its limit failed for an unrelated reason: %v", err)
 	}
-	spent, counted := collationAttemptsSpent(err)
-	if !counted {
+	var spent collationAttemptsError
+	if !errors.As(err, &spent) {
 		t.Fatal("BuildMaster returned a size-limit failure that ran through no retry ladder at all")
 	}
-	if spent != maxCollationAttempts {
-		t.Errorf("the masterchain ladder stopped after %d attempts, want %d", spent, maxCollationAttempts)
+	if len(spent.failures) != maxCollationAttempts {
+		t.Errorf("the masterchain ladder stopped after %d attempts, want %d", len(spent.failures), maxCollationAttempts)
 	}
 }
 
@@ -539,4 +541,76 @@ func TestBuildShardRebuiltCompactBlockMatchesItsOwnAttempt(t *testing.T) {
 	t.Logf("natural %d bytes / %d tx, rebuilt %d bytes / %d tx over %d attempts",
 		len(natural.BlockBOC), natural.Stats.Transactions,
 		len(rebuilt.BlockBOC), rebuilt.Stats.Transactions, rebuilt.Stats.CollationAttempts)
+}
+
+// Only an overflow says anything about the size of the block, so any other fault
+// moves on to the next concession and leaves the byte ceiling where it was.
+func TestRetryCollationRepeatsAnyFaultUnderTheSameCeiling(t *testing.T) {
+	fault := errors.New("collation fault")
+	var seen []collationAttempt
+	_, err := retryCollation(context.Background(), func(attempt collationAttempt) (*Candidate, error) {
+		seen = append(seen, attempt)
+		if attempt.index == 0 {
+			return nil, alwaysOverflows(1500)
+		}
+		return nil, fault
+	})
+	if !errors.Is(err, fault) {
+		t.Fatalf("exhausted retries returned %v, want the last fault", err)
+	}
+	if len(seen) != maxCollationAttempts {
+		t.Fatalf("ran %d attempts, want %d", len(seen), maxCollationAttempts)
+	}
+	for _, attempt := range seen[2:] {
+		if attempt.cap != seen[1].cap {
+			t.Fatalf("attempt %d ran under a ceiling of %d, want the %d the overflow left",
+				attempt.index, attempt.cap, seen[1].cap)
+		}
+	}
+}
+
+func TestRetryCollationStopsOnFaultsNoAttemptChanges(t *testing.T) {
+	for _, fault := range []error{
+		collationPrepareError{err: ErrInvalidInput},
+		ErrAcquisitionNotReady,
+		context.Canceled,
+		context.DeadlineExceeded,
+	} {
+		attempts := 0
+		_, err := retryCollation(context.Background(), func(collationAttempt) (*Candidate, error) {
+			attempts++
+			return nil, fmt.Errorf("attempt: %w", fault)
+		})
+		if attempts != 1 || !errors.Is(err, fault) {
+			t.Fatalf("%v: ran %d attempts and returned %v, want one", fault, attempts, err)
+		}
+	}
+}
+
+func TestBuildDoesNotRepeatPreparationFaults(t *testing.T) {
+	check := func(t *testing.T, err error) {
+		t.Helper()
+
+		var prepare collationPrepareError
+		if !errors.As(err, &prepare) || !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("stale block time returned %v, want a preparation fault", err)
+		}
+	}
+
+	t.Run("shardchain", func(t *testing.T) {
+		req := emptyCandidateRequest(t)
+		req.Header.GenUtime = loadPreviousShardState(t, req).GenUTime - 1
+		req.Header.GenUtimeMS = uint64(req.Header.GenUtime) * 1_000
+
+		_, err := testBuilder().BuildShard(t.Context(), req)
+		check(t, err)
+	})
+	t.Run("masterchain", func(t *testing.T) {
+		req := newMasterBuildFixture(t, false).request
+		req.Header.GenUtime = 1
+		req.Header.GenUtimeMS = 1_000
+
+		_, err := testBuilder().BuildMaster(t.Context(), req)
+		check(t, err)
+	})
 }

@@ -1982,7 +1982,7 @@
       "spec": {
         "id": 25,
         "title": "Operator-actionable errors",
-        "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, or a rebuild after exceeding the candidate size limit.",
+        "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, a rebuild after exceeding the candidate size limit, or a rebuild after any other collation fault.",
         "links": [],
         "data": {
           "kind": "QueryGroup",
@@ -3696,7 +3696,7 @@
       "spec": {
         "id": 37,
         "title": "Operator-actionable errors",
-        "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, or a rebuild after exceeding the candidate size limit.",
+        "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, a rebuild after exceeding the candidate size limit, or a rebuild after any other collation fault.",
         "links": [],
         "data": {
           "kind": "QueryGroup",

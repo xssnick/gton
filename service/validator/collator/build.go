@@ -85,7 +85,6 @@ type collation struct {
 	dispatchSourceCount int
 	blockCtx            *tvm.BlockContext
 	limits              *blockLimitStatus
-	hardLTDelta         uint64
 	peakLoad            LoadClass
 	queueSize           uint64
 	// mediumMark raises this block's full mark from the soft boundary to the
@@ -269,7 +268,6 @@ type collationInit struct {
 	dispatchSourceCount int
 	blockCtx            *tvm.BlockContext
 	limits              *blockLimitStatus
-	hardLTDelta         uint64
 	queueInfo           tlb.OutMsgQueueInfo
 	queueSize           uint64
 	dispatchQueue       *tlb.DispatchQueueAugDict
@@ -329,7 +327,6 @@ func newCollation(init *collationInit) (*collation, error) {
 		dispatchSourceCount:  init.dispatchSourceCount,
 		blockCtx:             init.blockCtx,
 		limits:               init.limits,
-		hardLTDelta:          init.hardLTDelta,
 		queueSize:            init.queueSize,
 		oldQueueSize:         init.queueSize,
 		accounts:             accounts,
@@ -388,7 +385,7 @@ func (b *Builder) BuildShard(ctx context.Context, req ShardRequest) (*Candidate,
 	if err := validateCollationRequest(&common); err != nil {
 		return nil, err
 	}
-	candidate, err := retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	candidate, err := retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		return b.buildShardAttempt(ctx, req, attempt)
 	})
 	if err != nil {
@@ -448,7 +445,7 @@ func (b *Builder) buildShardAttemptPaced(
 	timer.stop()
 
 	timer = c.req.assembly.start(CollationStageExecuteInternalMessages)
-	// Only on the first attempt. A size retry exists to make the block smaller,
+	// Only on the first attempt. A retry exists to give the block less work,
 	// and it replays what attempt zero admitted; topping it up again would grow
 	// the very block the retry was called to shrink.
 	if attempt.index == 0 {
@@ -483,7 +480,7 @@ func (b *Builder) prepareShardPhases(
 	req.Dispatch.AttemptIndex = uint32(attempt.index)
 	c, err := b.prepare(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, collationPrepareError{err: err}
 	}
 	c.admission = admission
 	c.limits.applyAttempt(attempt)
@@ -690,7 +687,6 @@ func (b *Builder) prepare(ctx context.Context, req ShardRequest) (*collation, er
 	if err != nil {
 		return nil, err
 	}
-	hardLTDelta := limits.ltDelta[3]
 	blockCtx, err := req.Masterchain.Config.execution.NewBlockContext(tvm.BlockOptions{
 		ConfigAddress: &req.Masterchain.Config.configAddress,
 		Now:           header.GenUtime,
@@ -723,7 +719,6 @@ func (b *Builder) prepare(ctx context.Context, req ShardRequest) (*collation, er
 		dispatchSourceCount:   predecessor.dispatchSourceCount,
 		blockCtx:              blockCtx,
 		limits:                newBlockLimitStatus(limits, header.StartLt, usage, storageCells, storageProofCells, compactUpdate),
-		hardLTDelta:           hardLTDelta,
 		queueInfo:             queueInfo,
 		queueSize:             queueSize,
 		dispatchQueue:         dispatchQueue,
@@ -1038,7 +1033,7 @@ func (c *collation) finish() (*Candidate, error) {
 		return nil, fmt.Errorf("final dispatch queue proof: %w", err)
 	}
 
-	if c.maxLT-c.header.StartLt > c.hardLTDelta {
+	if c.maxLT-c.header.StartLt > c.limits.limits.hardLTDelta {
 		return nil, fmt.Errorf("%w: block exceeds the logical time limit", ErrInvalidInput)
 	}
 	timer.stop()
@@ -2093,8 +2088,8 @@ func isMissingKey(err error) bool {
 // it is for.
 //
 // Nothing here is speculative about the block: every value is final. What is
-// speculative is that this block will be the one committed for its slot — a
-// size-limit retry rebuilds it and moves its root — and that is settled by the
+// speculative is that this block will be the one committed for its slot —
+// another attempt rebuilds it and moves its root — and that is settled by the
 // producer, which adopts an offer only against the predecessor it went on to
 // commit.
 func (c *collation) handOffSuccessor(fileHash [32]byte, blockRoot *cell.Cell, parts *blockParts) {

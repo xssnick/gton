@@ -29,8 +29,8 @@ type collationPace struct {
 	started time.Time
 	// body is the instant deterministic collation began, after acquisition
 	// returned — do_collate_started_at_, assigned at the head of
-	// do_collate_inner. A size-limit retry re-enters that function, so this is
-	// per attempt while started is not.
+	// do_collate_inner. Every further attempt re-enters that function, so this
+	// is per attempt while started is not.
 	body time.Time
 	// externalWait reports the time spent blocked on ready external messages so
 	// far, mirroring wait_externals_total_time_. It is a function because the

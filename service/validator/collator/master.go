@@ -72,7 +72,7 @@ func (b *Builder) BuildMaster(ctx context.Context, req MasterRequest) (*Candidat
 	if err := req.loadPreviousGlobalBalance(ctx); err != nil {
 		return nil, err
 	}
-	candidate, err := retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	candidate, err := retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		return b.buildMasterAttempt(ctx, req, attempt)
 	})
 	if err != nil {
@@ -141,7 +141,7 @@ func (b *Builder) prepareMasterPhases(
 	req.Dispatch.AttemptIndex = uint32(attempt.index)
 	c, err := b.prepareMaster(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, collationPrepareError{err: err}
 	}
 	c.limits.applyAttempt(attempt)
 	if err = c.limits.addProof(c.outQueue.RootCell()); err != nil {
@@ -436,7 +436,6 @@ func (b *Builder) prepareMaster(ctx context.Context, req MasterRequest) (*collat
 		dispatchSourceCount: 1,
 		blockCtx:            blockCtx,
 		limits:              newBlockLimitStatus(limits, header.StartLt, usage, storageCells, storageProofCells, compactUpdate),
-		hardLTDelta:         limits.ltDelta[3],
 		queueInfo:           queueInfo,
 		queueSize:           queueSize,
 		dispatchQueue:       dispatchQueue,

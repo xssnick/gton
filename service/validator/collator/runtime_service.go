@@ -358,8 +358,18 @@ var errHardBuildDeadline = errors.New("collator runtime: hard build deadline exc
 // candidate this produces.
 var errCollationMustBeEmpty = errors.New("collator runtime: slot must degrade to an empty candidate")
 
-// Why a slot shipped an empty candidate. The three are separate defects with
-// separate fixes, and the block itself records none of them.
+// slotRebuildDelay is how long a slot whose build failed for good waits before it
+// is built again, when no empty candidate may stand in for it. The reference
+// producer waits the same time.
+const slotRebuildDelay = 100 * time.Millisecond
+
+// errSlotRebuild reports a slot that has to be built again from the start. It
+// never leaves the window: only that slot is repeated, and the ones already on
+// the wire are not restored or emitted again.
+var errSlotRebuild = errors.New("collator runtime: slot must be built again")
+
+// Why a slot shipped an empty candidate. They are separate defects with separate
+// fixes, and the block itself records none of them.
 const (
 	// emptyReasonProducePolicy is EmptyBlockPolicy: a shard more than eight
 	// blocks past its masterchain-finalized inclusion, a masterchain session
@@ -371,6 +381,9 @@ const (
 	// emptyReasonNoMasterView is the view pick finding no masterchain view
 	// this slot may build on.
 	emptyReasonNoMasterView = "no_master_view"
+	// emptyReasonBuildFailed is a build that ended with an error the same inputs
+	// would only repeat.
+	emptyReasonBuildFailed = "build_failed"
 )
 
 // ErrSessionUpdateDeferred reports routine lifecycle work which must be
@@ -403,7 +416,7 @@ func (f *candidateBuildFuture) stop() {
 // making progress the moment this returns. The join is not — a doomed build
 // inside a TVM execution or a store read notices its cancelled context at the
 // next check, and every caller here is on a path where that wait lands
-// somewhere it must not: in front of a size-limit rebuild, in front of the first
+// somewhere it must not: in front of a rebuild, in front of the first
 // slot of a window, or inside the barrier a superseding consensus progress
 // waits on. speculativeProduction.abandon has said the same thing since the
 // speculation went in; the pipelined successor simply did not get the same
@@ -3312,6 +3325,13 @@ func retryableProductionError(err error) bool {
 		!errors.Is(err, ErrCollatedRootNotFound) && !errors.Is(err, errCollationMustBeEmpty)
 }
 
+// permanentBuildError reports a build failure the same inputs would only repeat.
+// It costs the slot it happened in and says nothing about the slots after it.
+func permanentBuildError(err error) bool {
+	return errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrUnsupported) ||
+		errors.Is(err, ErrSizeLimit) || errors.Is(err, ErrCollatedRootNotFound)
+}
+
 // windowProducer owns one attempt to produce a leader window. The record and
 // active session are immutable snapshots. parent, previous and future belong to
 // the producer goroutine; producerSlot and successors are the only state touched
@@ -3660,7 +3680,7 @@ func (p *windowProducer) promoteNextWindowBet() {
 		return
 	}
 	// The same question runSlot asks of an in-window offer: is this the block
-	// the producer went on to commit? A size-limit retry moves the root, and a
+	// the producer went on to commit? Another attempt moves the root, and a
 	// build started on the old one describes a state that never existed.
 	if p.previous == nil || len(p.previous.Candidate.Block.RootHash) != 32 ||
 		root != [32]byte(p.previous.Candidate.Block.RootHash) {
@@ -3807,10 +3827,23 @@ func (s *Service) runProduction(job *productionJob) error {
 		// successor that was really started and the queue node it installed.
 		handoff.adopt(producer.acceptSuccessor, producer.revokeSuccessor)
 	}
-	for slot := job.window.ID.StartSlot; slot < producer.end; slot++ {
-		if err := producer.runSlot(slot); err != nil {
+	for slot := job.window.ID.StartSlot; slot < producer.end; {
+		err := producer.runSlot(slot)
+		if errors.Is(err, errSlotRebuild) {
+			s.recordProductionError(err)
+			if s.opts.Observer != nil {
+				s.opts.Observer.ObserveCollationRetry(producer.chain, productionRetryReason(err))
+			}
+			if err = waitUntil(job.ctx, time.Now().Add(slotRebuildDelay)); err != nil {
+				return err
+			}
+
+			continue
+		}
+		if err != nil {
 			return err
 		}
+		slot++
 	}
 	// The window is complete and its last block is committed, so the successor
 	// started across the boundary can finally be named by the candidate it
@@ -3831,14 +3864,14 @@ func (p *windowProducer) runSlot(slot uint32) error {
 	// would never see it.
 	p.refreshNextWindowLeader()
 	// Adopt whatever the previous slot handed over, but only if it was built
-	// on the predecessor this producer went on to commit. A size-limit retry
+	// on the predecessor this producer went on to commit. Another attempt
 	// rebuilds that block and moves its root, so a mismatched offer does not
 	// describe a stale state — it describes one that never existed.
 	if p.future == nil {
 		if parked, root, _ := p.successors.take(); parked != nil {
 			// Two questions, and both must answer yes. The root is whether
 			// the offer describes the predecessor this producer went on to
-			// commit — a size-limit retry rebuilds that block and moves its
+			// commit — another attempt rebuilds that block and moves its
 			// hash, so a mismatched offer does not describe a stale state,
 			// it describes one that never existed.
 			//
@@ -3978,10 +4011,10 @@ func (p *windowProducer) runSlot(slot uint32) error {
 	// rather than the one the surviving future was started from.
 	emitEmpty := func(block ton.BlockIDExt, reason string, nextSeqno uint32) error {
 		started := time.Now()
-		// An empty slot costs a whole block of transactions, and the three
-		// reasons behind one need entirely different fixes: a watermark this
-		// node has not been told about yet, a build that ran past its slot, or
-		// a view pick that found nothing to build on. Reported once, with the
+		// An empty slot costs a whole block of transactions, and the reasons
+		// behind one need entirely different fixes: a watermark this node has
+		// not been told about yet, a build that ran past its slot, a view pick
+		// that found nothing to build on, or a failed build. Reported once, with the
 		// two policy watermarks, so a measurement says which rule fired
 		// instead of leaving them indistinguishable in the block log.
 		if event := p.service.log.Info(); event != nil {
@@ -4177,22 +4210,40 @@ func (p *windowProducer) runSlot(slot uint32) error {
 	p.future.stop()
 	p.future = nil
 	if result.err != nil {
-		if (finishedFuture.request.speculative != nil || finishedFuture.request.crossWindowBet) &&
-			errors.Is(result.err, ErrSessionConflict) {
+		bet := finishedFuture.request.speculative != nil || finishedFuture.request.crossWindowBet
+		if bet && errors.Is(result.err, ErrSessionConflict) {
 			// The window can advance acquisition before an adopted speculation
 			// enters it. Its old update then conflicts, but the current window
 			// remains valid. Retry ordinary production with its current inputs.
 			return fmt.Errorf("%w: adopted speculative build used an outdated session update", ErrAcquisitionNotReady)
 		}
-		if errors.Is(result.err, errCollationMustBeEmpty) && p.parent.Exists {
+		mustBeEmpty := errors.Is(result.err, errCollationMustBeEmpty)
+		buildFailed := permanentBuildError(result.err)
+		// The first block of a session has no predecessor an empty candidate
+		// could carry, and a session that has not finalized for too long may not
+		// grow its chain with empty candidates. A bet ran on a predicted time and
+		// an older masterchain view, so its failure says nothing about a build from
+		// the current inputs, and the slot gets one before it is given up.
+		if p.parent.Exists && (mustBeEmpty || buildFailed && !bet &&
+			p.managed.allowEmptyOnGenerationFailure(p.record.Update.NoEmptyBlocksOnErrTimeout)) {
+			reason := emptyReasonNoMasterView
+			if !mustBeEmpty {
+				p.service.recordProductionError(fmt.Errorf("collator runtime: build slot %d: %w", slot, result.err))
+				reason = emptyReasonBuildFailed
+			}
 			// ResolveCandidateState answers out of the session's own candidate
 			// map and reads no masterchain view, so it still resolves the
 			// predecessor the empty candidate has to carry even though the view
 			// pick could not find a view to build on.
 			state, stateErr := p.service.opts.Pipeline.ResolveCandidateState(p.job.ctx, request)
-			if stateErr == nil {
-				return emitEmpty(state.Block, emptyReasonNoMasterView, state.NextSeqno)
+			if stateErr != nil {
+				return fmt.Errorf("collator runtime: resolve candidate state for slot %d: %w", slot, stateErr)
 			}
+
+			return emitEmpty(state.Block, reason, state.NextSeqno)
+		}
+		if buildFailed {
+			return fmt.Errorf("%w: slot %d: %w", errSlotRebuild, slot, result.err)
 		}
 		if errors.Is(result.err, context.DeadlineExceeded) && !time.Now().Before(finishedFuture.hardDeadline) {
 			if p.service.opts.Observer != nil {

@@ -368,6 +368,11 @@ func (c *collation) externalIntakeClosed() bool {
 	return c.queueSize > skipExternalsQueueSize
 }
 
+// brakesExternal reports whether the closed intake declines this message.
+func (c *collation) brakesExternal(external ExternalInput) bool {
+	return external.priority < msgpool.ExternalPriorityHigh && c.externalIntakeClosed()
+}
+
 func (c *collation) processExternalBatch(
 	externals []ExternalInput,
 	deadline time.Time,
@@ -379,7 +384,9 @@ func (c *collation) processExternalBatch(
 	// thousands of messages under spam, and each one was prewarmed from storage
 	// per block just to be declined. The per-message check below stays, for the
 	// batch that crosses the threshold mid-way.
-	if len(externals) != 0 && c.externalIntakeClosed() {
+	if len(externals) != 0 && !slices.ContainsFunc(externals, func(external ExternalInput) bool {
+		return !c.brakesExternal(external)
+	}) {
 		for _, skipped := range externals {
 			c.recordExternal(skipped, msgpool.ExternalSkippedLimit)
 		}
@@ -415,7 +422,7 @@ func (c *collation) processExternalBatch(
 			return externalBatchResult{}, err
 		}
 
-		if c.externalIntakeClosed() {
+		if c.brakesExternal(external) {
 			c.recordExternal(external, msgpool.ExternalSkippedLimit)
 			continue
 		}
@@ -423,11 +430,8 @@ func (c *collation) processExternalBatch(
 			c.stats.ExternalSkippedDuplicate++
 			continue
 		}
-		prepared := external.message
-		root := prepared.Cell()
-		message := prepared.Message()
-		hash := root.HashKey()
-		if root.Level() != 0 {
+		message := external.message.Message()
+		if external.message.Cell().Level() != 0 {
 			c.recordExternal(external, msgpool.ExternalInvalid)
 			continue
 		}
@@ -451,33 +455,39 @@ func (c *collation) processExternalBatch(
 			return externalBatchResult{stop: ExternalStopAttemptLimit, consumed: i}, nil
 		}
 		c.stats.ExternalAttempts++
-		result, lane, err := c.executePrepared(prepared, 0)
-		if err != nil {
-			return externalBatchResult{}, fmt.Errorf("execute external message %x: %w", hash, err)
-		}
-		if err = c.ctx.Err(); err != nil {
-			return externalBatchResult{}, err
-		}
-		if !result.Accepted {
-			c.recordExternal(external, msgpool.ExternalNotAccepted)
-			continue
-		}
-		c.prewarmGeneratedOutputs(result)
-		in, err := descriptor(0b000, 3, root, result.TransactionCell) // msg_import_ext$000
-		if err != nil {
-			return externalBatchResult{}, err
-		}
-		if err = c.insert(&c.inDescr, root, in); err != nil {
-			return externalBatchResult{}, err
-		}
-
-		c.recordExternal(external, msgpool.ExternalIncluded)
-		if err = c.registerOutputs(result, lane, nil, true); err != nil {
-			return externalBatchResult{}, err
+		if err = c.executeExternal(external); err != nil {
+			return externalBatchResult{}, externalFaultError{external: external.normalizedHash, err: err}
 		}
 		c.updatePeakLoad()
 	}
 	return externalBatchResult{consumed: len(externals)}, nil
+}
+
+func (c *collation) executeExternal(external ExternalInput) error {
+	root := external.message.Cell()
+	result, lane, err := c.executePrepared(external.message, 0)
+	if err != nil {
+		return fmt.Errorf("execute external message %x: %w", root.HashKey(), err)
+	}
+	if err = c.ctx.Err(); err != nil {
+		return err
+	}
+	if !result.Accepted {
+		c.recordExternal(external, msgpool.ExternalNotAccepted)
+		return nil
+	}
+
+	c.prewarmGeneratedOutputs(result)
+	in, err := descriptor(0b000, 3, root, result.TransactionCell) // msg_import_ext$000
+	if err != nil {
+		return err
+	}
+	if err = c.insert(&c.inDescr, root, in); err != nil {
+		return err
+	}
+	c.recordExternal(external, msgpool.ExternalIncluded)
+
+	return c.registerOutputs(result, lane, nil, true)
 }
 
 // processNewMessages drains the generated message heap in strict (lt, hash)

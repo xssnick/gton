@@ -367,12 +367,12 @@ collation-only, because they measure work only a producer performs.
 | `gton_collator_candidate_queue_cleaned_messages` | histogram | `mode`, `chain` | Outbound queue entries removed by the cleanup phase. |
 | `gton_collator_queue_cleanup_stop_total` | counter | `mode`, `chain`, `reason` | Why the NEIGHBOUR half of out-queue cleanup stopped: `exhausted`, `block_full` or `budget`. A rising `budget` share means the wall-clock cleanup budget is binding. It says nothing about the predecessor's own half, which is drained to exhaustion under every reason — leaving one of our own processed entries queued produces a block every validator rejects. When that drain cannot fit the block limits the collation fails instead of truncating, and that is reported by `gton_collator_alarms_total{alarm="mandatory_dequeue_overflow"}`, not here. |
 | `gton_collator_external_batches` | histogram | `mode`, `chain` | Ready external batches consumed. |
-| `gton_collator_external_stop_total` | counter | `mode`, `chain`, `reason` | External-message phase stop reason. `queue_brake` replaces `ready_drained`/`deadline` when the phase ended while the outbound-queue brake (`skipExternalsQueueSize`) was closed — the block carried no externals because the intake was refusing them, not because none arrived; a sustained `queue_brake` rate is the shard saying its outbound queue outgrows what it can drain. |
+| `gton_collator_external_stop_total` | counter | `mode`, `chain`, `reason` | External-message phase stop reason. `queue_brake` replaces `ready_drained`/`deadline` when the phase ended while the outbound-queue brake (`skipExternalsQueueSize`) was closed — the intake was refusing ordinary externals and only high-priority ones could enter the block, so few or none does not mean that none arrived; a sustained `queue_brake` rate is the shard saying its outbound queue outgrows what it can drain. |
 | `gton_collator_load_class_total` | counter | `mode`, `chain`, `class` | Produced candidates by load class. |
 | `gton_collator_overload_total` | counter | `mode`, `chain`, `reason` | Produced candidates by overload cause. |
 | `gton_collator_deadline_events_total` | counter | `mode`, `chain`, `deadline`, `action` | Soft/hard producer deadline decisions. |
 | `gton_collator_retries_total` | counter | `mode`, `chain`, `reason` | Retried producer windows. |
-| `gton_collator_alarms_total` | counter | `mode`, `chain`, `alarm` | Producer faults that need an operator, not a trend line: `short_collated_proof`, `mandatory_dequeue_overflow` and `size_limit_retry`. Any nonzero rate is a defect on this node. |
+| `gton_collator_alarms_total` | counter | `mode`, `chain`, `alarm` | Producer faults that need an operator, not a trend line: `short_collated_proof`, `mandatory_dequeue_overflow`, `size_limit_retry` and `fault_retry`. Any nonzero rate is a defect on this node. |
 | `gton_collator_pipeline_handoffs_total` | counter | `mode`, `chain`, `outcome` | Predecessors handed to the producer before they were committed, by what became of each. `started` is a successor that ran; the `declined_*` outcomes name the gate that refused one; the `abandoned_*` outcomes name why one that had started was thrown away. Every handoff reports exactly one, so the rate of `started` is the pipeline's duty cycle and everything else is the reason it is not higher. The `speculative_*` outcomes are the other boundary — a window's FIRST slot begun before consensus observed the window, on a candidate this node validated and the network had not yet notarized. `speculative_started` is a bet placed, `speculative_adopted` a window that opened on the very base it was placed on (the only outcome that saved time), `speculative_missed` one that opened on another base or that nobody came for, `speculative_failed` one whose window did open on its base but whose build could not serve it, and `speculative_declined` a bet never placed. Every bet reports exactly one of these, so `started` equals the sum of the rest; `speculative_failed` is the only place a bet that dies inside its own build is visible, because a speculative build is deliberately kept out of `gton_collator_builds_total` and out of the `block collation failed` log — a lost bet costs the collation nothing and its errors would read as the collator failing. `adopted / (adopted + missed)` is the hit rate the mechanism lives or dies by; it should track how often the previous leader's last slot survives, and a non-zero `failed` rate means the bet is burning a collation per window for nothing. |
 | `gton_collator_pipeline_overlap_seconds` | histogram | `mode`, `chain` | How long a successor actually ran beside the rest of its predecessor's block, from the handoff to the end of that build or the withdrawal of the offer, whichever came first. This is the saving, measured rather than assumed, and it is the number to read before and after any change to the boundary. |
 | `gton_collator_pipeline_handoff_pickup_seconds` | histogram | `mode`, `chain` | How long a started successor sat parked before the producer reached its slot and adopted it. Large values mean the handoff is running further ahead of the schedule than the slot needs. |
@@ -392,7 +392,8 @@ Common values:
   read as 39%. The validator-engine-compatible collation counters ignore it
   entirely: the attempt that eventually runs is the one they count.
 - candidate `kind`: `block`, `empty`, `recovered`.
-- `alarm`: `short_collated_proof`, `mandatory_dequeue_overflow`.
+- `alarm`: `short_collated_proof`, `mandatory_dequeue_overflow`,
+  `size_limit_retry`, `fault_retry`.
 - `stage`, in the order a produced candidate passes through them:
   `acquire_inputs`, then the candidate-assembly breakdown `prepare_state`,
   `cleanup_out_queue`, `execute_internal_messages`,
@@ -456,10 +457,11 @@ Common values:
   `declined_base_unseeded` is a successor refused because installing its queue
   base would have meant rebuilding the source from the predecessor's state root
   while holding the session lock the predecessor's own commit is about to need.
-  `abandoned_retry` means the predecessor overflowed the consensus size limit
-  and is being rebuilt, so the root the successor was started on is one no block
-  will carry; a sustained rate there is the same defect
-  `alarms_total{alarm="size_limit_retry"}` reports, seen from the other side.
+  `abandoned_retry` means the predecessor overflowed the consensus size limit or
+  failed for another reason and is being rebuilt, so the root the successor was
+  started on is one no block will carry; a sustained rate there is the same
+  defect `alarms_total{alarm="size_limit_retry"}` or `alarm="fault_retry"`
+  reports, seen from the other side.
 - schedule `event`: `build_start`, `broadcast`, `build_lead`.
   `build_lead` is the shardchain pipeline: a slot's build begins the instant its
   predecessor's state update is finished, without waiting for that block to be
@@ -504,8 +506,9 @@ producing and losing every block.
 `alarm="mandatory_dequeue_overflow"` is the opposite shape: no block at all. The
 predecessor left more already-processed own-shard queue entries than one block
 can dequeue, and that dequeue is not optional — a block missing it is rejected by
-every validator on a resident state — so the collation fails and loses the slot
-rather than shipping something invalid or something over the block limits. It
+every validator on a resident state — so the collation fails and, when no
+rebuild with less optional work fits either, loses the slot rather than shipping
+something invalid or something over the block limits. It
 appears in `builds_total{result="error"}` indistinguishably from a cancelled
 slot or a bad input, which is why it has its own counter. Ordinary traffic
 cannot produce it: an own entry offered to a block is dequeued by that same
@@ -533,6 +536,14 @@ that attempt conceded. A sustained rate means the estimator, not the workload:
 the block limits admission stops on are derived from the network config, while
 this check compares the serialized result against the consensus maximum, and a
 persistent gap between them costs part of every slot.
+
+`alarm="fault_retry"` is the same rebuild, under the same concessions, after an
+attempt that failed for any other reason. The reference collator repeats on the
+same terms, because a fault that an external message or the optional dispatch
+passes caused does not survive dropping them. The counter moves whether the
+rebuild came out or the slot was lost, and the log line beside it carries the
+first fault: without it a block that shipped with no external messages would look
+like a quiet shard.
 
 The standalone extension additionally collects its bounded controller and
 storage status at scrape time. The read is outside collation and has a one

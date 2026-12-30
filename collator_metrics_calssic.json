@@ -1383,7 +1383,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, or a rebuild after exceeding the candidate size limit.",
+      "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, a rebuild after exceeding the candidate size limit, or a rebuild after any other collation fault.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2554,7 +2554,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, or a rebuild after exceeding the candidate size limit.",
+      "description": "Producer alarms requiring investigation: short collated proofs, mandatory dequeue overflow, a rebuild after exceeding the candidate size limit, or a rebuild after any other collation fault.",
       "fieldConfig": {
         "defaults": {
           "color": {

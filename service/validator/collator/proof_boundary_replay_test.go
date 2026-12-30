@@ -274,6 +274,14 @@ func proofBoundaryContractRequest(tb testing.TB, version uint32, contract proofB
 	return req
 }
 
+// deliverProofBoundaryMessages lets the block deliver the messages it creates
+// instead of queueing them. The check of new queue entries opens the parts of a
+// queued message before the replay starts, so only a delivered one leaves the
+// replay as the reader that meets the boundary.
+func deliverProofBoundaryMessages(req *ShardRequest) {
+	req.Internals = &msgpool.Cut{}
+}
+
 func collateProofBoundaryFixture(tb testing.TB, version uint32, req ShardRequest) proofBoundaryFixture {
 	tb.Helper()
 
@@ -1250,10 +1258,11 @@ func TestCollationOverStoreBackedPredecessorProvesItsReads(t *testing.T) {
 // The collator executes on the complete predecessor, where no boundary exists.
 // Should one be met anyway, the reference lets VmVirtError leave the
 // transaction: collator.cpp catches vm::VmError only, the exception ends the
-// do_collate coroutine, and the collation is a fatal error with no block. The
+// do_collate coroutine, and the attempt is a fatal error with no block. The
 // same has to hold here for every way a transaction is started — in
 // particular an external message must not be written off as "not accepted"
 // and dropped, and no transaction computed over the boundary may be shipped.
+// The attempts after it, like the reference's, may go without the external.
 func TestCollationOverProofBoundaryFails(t *testing.T) {
 	contract := address.NewAddress(0, 0, bytes.Repeat([]byte{0x6E}, 32))
 	destination := address.NewAddress(0, 0, bytes.Repeat([]byte{0x6F}, 32))
@@ -1321,12 +1330,17 @@ func TestCollationOverProofBoundaryFails(t *testing.T) {
 				}
 				req.Previous.State = narrowed
 
-				candidate, err := testBuilder().BuildShard(t.Context(), req)
+				candidate, err := testBuilder().buildShardAttempt(t.Context(), req, collationAttempt{})
 				if err == nil || candidate != nil {
 					t.Fatalf("collation over a proof boundary produced a block (error %v)", err)
 				}
 				if code, coded := vmerr.ErrorCode(err); !coded || code != vmerr.CodeVirtualization {
 					t.Fatalf("collation failed, but not with the boundary the transaction met: %v", err)
+				}
+
+				candidate, err = testBuilder().BuildShard(t.Context(), req)
+				if err == nil && candidate.Stats.Transactions != 0 {
+					t.Fatalf("a rebuild shipped %d transactions computed over a proof boundary", candidate.Stats.Transactions)
 				}
 			})
 		}
@@ -1466,10 +1480,12 @@ func TestProofBackedReplayRejectsPrunedOutboundMessageParts(t *testing.T) {
 					stackop.PUSHINT(big.NewInt(mode)).Serialize(),
 					funcsop.SENDRAWMSG().Serialize(),
 				)
-				fixture := buildProofBoundaryFixture(t, version, contract, &tlb.StateInit{
+				req := proofBoundaryRequest(t, version, contract, &tlb.StateInit{
 					Code: proofBoundaryCode(t, ops...),
 					Data: cell.BeginCell().MustStoreRef(message).EndCell(),
 				})
+				deliverProofBoundaryMessages(&req)
+				fixture := collateProofBoundaryFixture(t, version, req)
 				action := fixture.requireComputed(t, contract).ActionPhase
 				if action == nil || !action.Success || action.MessagesCreated != 1 || action.SkippedActions != 0 {
 					t.Fatalf("fixture transaction did not send its message: %+v", action)
@@ -1674,6 +1690,11 @@ func TestProofBackedReplayRejectsPrunedOutboundMessageLibraries(t *testing.T) {
 // read as an invalid dictionary — failing the action phase with code 44, or
 // with mode 2 silently dropping the send — where the account, which holds the
 // currencies, sends the message on the full state.
+//
+// The message is queued here, so the check of new queue entries, which runs
+// before the replay as in the reference, meets the missing node first. The
+// filter itself is pinned in the emulator
+// (TestEmulateTransactionStoredMessageExtraCurrencyDictionaryProofBoundary).
 func TestProofBackedReplayRejectsPrunedOutboundMessageExtraCurrencies(t *testing.T) {
 	contract := address.NewAddress(0, 0, bytes.Repeat([]byte{0x74}, 32))
 	destination := address.NewAddress(0, 0, bytes.Repeat([]byte{0x75}, 32))
@@ -1715,7 +1736,13 @@ func TestProofBackedReplayRejectsPrunedOutboundMessageExtraCurrencies(t *testing
 					t.Fatalf("replay on the candidate's own proof: %v", err)
 				}
 
-				fixture.requireEveryNodeIsABoundary(t, "extra-currency dictionary", nodes)
+				for i, node := range nodes {
+					err := fixture.verify(t, collatedWithout(t, fixture.candidate, node.HashKey()))
+					if !errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrSemanticExecution) ||
+						!strings.Contains(err.Error(), "not covered by the proof") {
+						t.Fatalf("a candidate whose proof omits currency node %d = %v, want the queue entry rejected", i, err)
+					}
+				}
 			})
 		}
 	}

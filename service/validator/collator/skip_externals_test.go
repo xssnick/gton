@@ -2,6 +2,7 @@ package collator
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tlb"
@@ -21,33 +22,51 @@ func TestBuildShardSkipsExternalsWhileOutboundQueueIsDeep(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		queued       int
+		priority     int
 		wantIncluded uint32
 		wantSkipped  uint32
 	}{
 		{name: "under the brake", queued: 8, wantIncluded: 1},
 		{name: "over the brake", queued: int(skipExternalsQueueSize) + 1, wantSkipped: 1},
+		{
+			name:        "just below high priority over the brake",
+			queued:      int(skipExternalsQueueSize) + 1,
+			priority:    msgpool.ExternalPriorityHigh - 1,
+			wantSkipped: 1,
+		},
+		{
+			name:         "high priority over the brake",
+			queued:       int(skipExternalsQueueSize) + 1,
+			priority:     msgpool.ExternalPriorityHigh,
+			wantIncluded: 1,
+		},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			req := queueDepthRequest(t, test.queued)
-			candidate, err := testBuilder().BuildShard(context.Background(), req)
-			if err != nil {
-				t.Fatalf("BuildShard: %v", err)
-			}
-			if candidate.Stats.ExternalIncluded != test.wantIncluded {
-				t.Fatalf("included %d externals over a queue of %d, want %d",
-					candidate.Stats.ExternalIncluded, test.queued, test.wantIncluded)
-			}
-			if candidate.Stats.ExternalSkippedLimit != test.wantSkipped {
-				t.Fatalf("skipped %d externals over a queue of %d, want %d",
-					candidate.Stats.ExternalSkippedLimit, test.queued, test.wantSkipped)
-			}
-			// Whichever way it went, the external must not have been consumed:
-			// a skipped message stays pooled for a later block, and a message
-			// rejected outright would be dropped instead.
-			if candidate.Stats.ExternalInvalid != 0 || candidate.Stats.ExternalNotAccepted != 0 {
-				t.Fatalf("external was neither included nor skipped: %+v", candidate.Stats)
-			}
-		})
+		// Negative keeps the sequential loop; the other value plans waves.
+		for _, workers := range []int{-1, 2} {
+			t.Run(fmt.Sprintf("%s/workers=%d", test.name, workers), func(t *testing.T) {
+				req := queueDepthRequest(t, test.queued)
+				req.Externals[0].priority = test.priority
+				req.internalWaveWorkers = workers
+				candidate, err := testBuilder().BuildShard(context.Background(), req)
+				if err != nil {
+					t.Fatalf("BuildShard: %v", err)
+				}
+				if candidate.Stats.ExternalIncluded != test.wantIncluded {
+					t.Fatalf("included %d externals over a queue of %d, want %d",
+						candidate.Stats.ExternalIncluded, test.queued, test.wantIncluded)
+				}
+				if candidate.Stats.ExternalSkippedLimit != test.wantSkipped {
+					t.Fatalf("skipped %d externals over a queue of %d, want %d",
+						candidate.Stats.ExternalSkippedLimit, test.queued, test.wantSkipped)
+				}
+				// Whichever way it went, the external must not have been consumed:
+				// a skipped message stays pooled for a later block, and a message
+				// rejected outright would be dropped instead.
+				if candidate.Stats.ExternalInvalid != 0 || candidate.Stats.ExternalNotAccepted != 0 {
+					t.Fatalf("external was neither included nor skipped: %+v", candidate.Stats)
+				}
+			})
+		}
 	}
 }
 

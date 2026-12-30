@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"sync"
 
 	"github.com/xssnick/tonutils-go/tlb"
@@ -626,15 +627,17 @@ func (e *proofSizeEstimator) size() uint64 {
 }
 
 // maxCollationAttempts bounds how many times one slot's collation is rebuilt
-// after the finished block turned out not to fit the consensus size limit. It
-// is collator.cpp:57's MAX_ATTEMPTS, and collationAttempt below escalates the
-// way that file does, attempt for attempt.
+// after an attempt failed. It is collator.cpp:57's MAX_ATTEMPTS, and
+// collationAttempt below escalates the way that file does, attempt for attempt.
 //
 // Bounded on purpose, and gated on the build deadline besides. The production
-// loop retries a retryable error until its context is cancelled, so a size
-// failure that never changes its mind would mean no block at all for the slot
-// rather than a smaller one.
+// loop retries a retryable error until its context is cancelled, so a failure
+// that never changes its mind would mean no block at all for the slot.
 const maxCollationAttempts = 5
+
+// firstAttemptWithoutExternals is the index of the first attempt that takes no
+// inbound external messages.
+const firstAttemptWithoutExternals = 2
 
 // collationAttempt is everything one pass through the collator knows about the
 // passes that failed before it. Narrowing the byte budget is the first lever
@@ -652,6 +655,9 @@ type collationAttempt struct {
 	// Zero on the first attempt and whenever no attempt has produced a usable
 	// ratio yet, which leaves the configured limits standing.
 	cap sizeBudgetCap
+	// faulted are the normalized hashes of the externals whose own processing
+	// failed the attempts before this one.
+	faulted [][32]byte
 }
 
 // skipDispatchTail drops the two policy-bounded dispatch-queue passes, keeping
@@ -664,7 +670,27 @@ func (a collationAttempt) skipDispatchTail() bool { return a.index >= 1 }
 // not included stays in the pool and is offered again next block, while an
 // internal that is not imported holds up its queue.
 // collator.cpp:4193-4196 and 4229-4232.
-func (a collationAttempt) skipExternals() bool { return a.index >= 2 }
+func (a collationAttempt) skipExternals() bool { return a.index >= firstAttemptWithoutExternals }
+
+// excludedExternals returns processed, the externals this window already tried,
+// extended with the ones that failed the attempts before this one. A failed
+// attempt gives no verdict on its messages, so without this every later slot of
+// the window would take them again and fail the same way. They stay in the pool.
+//
+// A fault met after the external stage names no message. When the first attempt
+// that differs from its predecessor only by having no externals succeeds, the
+// whole transcript is to blame. An overflow is not a fault of the messages: the
+// next slot may well fit them.
+func (a collationAttempt) excludedExternals(processed [][32]byte, transcript []ExternalInput) [][32]byte {
+	excluded := slices.Concat(processed, a.faulted)
+	if a.index == firstAttemptWithoutExternals && a.cap == 0 {
+		for i := range transcript {
+			excluded = append(excluded, transcript[i].normalizedHash)
+		}
+	}
+
+	return excluded
+}
 
 // limitDivisor scales the block limits themselves once dropping categories has
 // not been enough. collator.cpp:863-873 halves bytes, gas and collated data on
@@ -707,8 +733,14 @@ func aimBelow(estimate, produced, limit uint64) sizeBudgetCap {
 	return sizeBudgetCap(cap)
 }
 
-// retryUnderSizeLimit runs attempt until it produces a block or fails for a
-// reason the next attempt's concessions cannot fix.
+// retryCollation runs attempt until it produces a block or fails for a reason
+// another attempt cannot change.
+//
+// Any fault raised by the collation itself is worth another attempt, not only an
+// overflow: attempt 1 drops the optional dispatch passes and attempt 2 drops the
+// external messages, so a fault one of them caused does not survive them.
+// Collator::fatal_error (collator.cpp:387) repeats on the same terms. See
+// repeatableCollationError for what it does not repeat.
 //
 // Every index from 1 to maxCollationAttempts-1 withdraws something the previous
 // one offered, so unlike the pure byte-ceiling narrowing this replaced, there is
@@ -718,73 +750,132 @@ func aimBelow(estimate, produced, limit uint64) sizeBudgetCap {
 // for the same reason we do, that a narrower block delivered after the slot is
 // worth no more than no block at all and costs the next slot its CPU.
 //
-// The attempt count is stamped on the candidate it returns. Retries are
-// invisible from the outside otherwise: the block that finally fits looks
-// exactly like a block that fit the first time, which is why a retry that
-// succeeded left nothing at all in six hours of production logs.
-func retryUnderSizeLimit(
+// The attempt count and the failures behind it are stamped on the candidate it
+// returns. Retries are invisible from the outside otherwise: the block that
+// finally came out looks exactly like a block that was built at once, which is
+// why a retry that succeeded left nothing at all in six hours of production logs.
+func retryCollation(
 	ctx context.Context,
 	attempt func(collationAttempt) (*Candidate, error),
 ) (*Candidate, error) {
 	current := collationAttempt{}
+	var failures []error
 	for {
 		candidate, err := attempt(current)
 		if err == nil {
 			if candidate != nil {
 				candidate.Stats.CollationAttempts = uint32(current.index) + 1
+				candidate.failedAttempts = failures
 			}
 			return candidate, nil
 		}
+		if !repeatableCollationError(err) {
+			if len(failures) == 0 {
+				return candidate, err
+			}
+			// What ended this attempt is no collation fault, but the ones before it
+			// are, and nothing else would report them once this error is returned.
+			return candidate, collationAttemptsError{attempts: current.index + 1, failures: failures, err: err}
+		}
 
-		var overflow sizeLimitError
-		if !errors.As(err, &overflow) {
-			return candidate, err
-		}
-		next := collationAttempt{index: current.index + 1, cap: current.cap}
+		failures = append(failures, err)
+		next := collationAttempt{index: current.index + 1, cap: current.cap, faulted: current.faulted}
 		if next.index >= maxCollationAttempts {
-			return candidate, collationAttemptsError{attempts: next.index, err: err}
+			return candidate, collationAttemptsError{attempts: current.index + 1, failures: failures, err: err}
 		}
-		if err := ctx.Err(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Both errors, and the deadline one first: callers upstream test the
 			// returned error for context.Canceled and context.DeadlineExceeded to
 			// tell a lost slot from a producer fault, and a chain that unwraps only
-			// to ErrSizeLimit reports a clean shutdown as a collation failure.
+			// to the collation fault reports a clean shutdown as a collation failure.
 			return candidate, collationAttemptsError{
 				attempts: current.index + 1,
+				failures: failures,
 				err: fmt.Errorf(
 					"the collation deadline passed before another attempt could run: %w: %w",
-					err, overflow,
+					ctxErr, err,
 				),
 			}
 		}
-		if ceiling := aimBelow(overflow.estimate, overflow.produced, overflow.limit); ceiling != 0 &&
-			(next.cap == 0 || ceiling < next.cap) {
-			next.cap = ceiling
+
+		var overflow sizeLimitError
+		if errors.As(err, &overflow) {
+			next.cap = narrowedCap(current.cap, overflow)
 		}
-		// aimBelow stalls. It scales the ceiling by produced/limit measured on the
-		// admission estimate, and once an attempt overshoots by a little the ratio
-		// it derives is a little under one, so the eighth it holds back is the
-		// whole of the movement: traced on the heavy fixture the ceiling walked
-		// 327426 -> 204076 -> 198087 while the block it produced stayed within
-		// 1.1% of the limit it had to clear. An attempt that rebuilds the identical
-		// block is an attempt spent, so the ceiling is made to move whether or not
-		// the ratio says it should.
-		if current.cap != 0 {
-			if forced := current.cap - current.cap/8; next.cap == 0 || next.cap > forced {
-				next.cap = forced
-			}
+		var external externalFaultError
+		if errors.As(err, &external) {
+			next.faulted = append(next.faulted, external.external)
 		}
 		current = next
 	}
 }
 
-// collationAttemptsError records how many passes through the collator a failure
-// actually cost. Without it the only evidence is that the error unwraps to
-// ErrSizeLimit, which is true after one attempt and after five alike — so a
-// collation abandoned on the deadline after its first overflow was reported as
+// repeatableCollationError reports whether another attempt can end differently.
+// A cancelled build is over. A fault met before the collation started is met
+// again by every attempt, and the reference does not repeat it either: it allows
+// repeats only from do_collate on. An input that has not arrived has to be
+// acquired again, which only the producer above can do.
+func repeatableCollationError(err error) bool {
+	var prepare collationPrepareError
+	return !errors.As(err, &prepare) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrAcquisitionNotReady)
+}
+
+// narrowedCap is the byte ceiling of the attempt that follows an overflow under
+// the ceiling current.
+func narrowedCap(current sizeBudgetCap, overflow sizeLimitError) sizeBudgetCap {
+	next := current
+	if ceiling := aimBelow(overflow.estimate, overflow.produced, overflow.limit); ceiling != 0 &&
+		(next == 0 || ceiling < next) {
+		next = ceiling
+	}
+	// aimBelow stalls. It scales the ceiling by produced/limit measured on the
+	// admission estimate, and once an attempt overshoots by a little the ratio
+	// it derives is a little under one, so the eighth it holds back is the
+	// whole of the movement: traced on the heavy fixture the ceiling walked
+	// 327426 -> 204076 -> 198087 while the block it produced stayed within
+	// 1.1% of the limit it had to clear. An attempt that rebuilds the identical
+	// block is an attempt spent, so the ceiling is made to move whether or not
+	// the ratio says it should.
+	if current != 0 {
+		next = min(next, current-current/8)
+	}
+
+	return next
+}
+
+// collationPrepareError marks a fault met while the inputs of one attempt were
+// being opened, before the collation took any work.
+type collationPrepareError struct {
+	err error
+}
+
+func (e collationPrepareError) Error() string { return e.err.Error() }
+
+func (e collationPrepareError) Unwrap() error { return e.err }
+
+// externalFaultError names the external message whose processing failed the
+// attempt, so that the attempts and slots after it can go without that message.
+type externalFaultError struct {
+	external [32]byte // normalized hash
+	err      error
+}
+
+func (e externalFaultError) Error() string { return e.err.Error() }
+
+func (e externalFaultError) Unwrap() error { return e.err }
+
+// collationAttemptsError records the passes through the collator a failure
+// actually cost, by what ended each of them. Without it the only evidence is the
+// last error, which is the same after one attempt and after five — so a
+// collation abandoned on the deadline after its first failure was reported as
 // one that had exhausted every concession, naming cuts it never made.
+//
+// failures is one shorter than attempts when the last attempt was cut off or
+// could not start: err says how it ended, and that is not a collation fault.
 type collationAttemptsError struct {
 	attempts int
+	failures []error
 	err      error
 }
 
@@ -793,18 +884,6 @@ func (e collationAttemptsError) Error() string {
 }
 
 func (e collationAttemptsError) Unwrap() error { return e.err }
-
-// collationAttemptsSpent reports how many attempts a failed collation ran, and
-// whether that number is known at all: a failure raised outside the retry ladder
-// carries no count and must not be described as if it had one.
-func collationAttemptsSpent(err error) (int, bool) {
-	var spent collationAttemptsError
-	if !errors.As(err, &spent) {
-		return 0, false
-	}
-
-	return spent.attempts, true
-}
 
 // sizeLimitError carries what overflowed and how far the limiter had counted, so
 // the rebuild can aim for a block that fits.
@@ -906,6 +985,10 @@ type blockLimits struct {
 	gas          limitThresholds
 	ltDelta      limitThresholds
 	collatedData limitThresholds
+	// hardLTDelta is the configured logical time bound a finished block is
+	// validated against. It is kept apart from ltDelta because a slow block
+	// lowers only the marks at which the collator stops admitting work.
+	hardLTDelta uint64
 }
 
 func blockLimitsAtTime(limits blockLimits, previousGenUtime, genUtime uint32) (blockLimits, error) {
@@ -958,6 +1041,7 @@ func parseBlockLimits(raw *tlb.BlockLimits) (blockLimits, error) {
 		bytes:        bytesLimit,
 		gas:          gasLimit,
 		ltDelta:      ltLimit,
+		hardLTDelta:  ltLimit[3],
 		collatedData: collatedLimit,
 	}, nil
 }
@@ -974,9 +1058,9 @@ func parseBlockLimits(raw *tlb.BlockLimits) (blockLimits, error) {
 // mandatory own-queue drain still fits. Narrowing all four collapses the two:
 // admission stops at the ceiling, which is now also the hard bound, so the drain
 // that runs afterwards finds the block already at its hard limit and refuses with
-// ErrMandatoryDequeueOverflow. That error is not a sizeLimitError, so it ends the
-// retry ladder instead of narrowing it further, and the slot is lost with the
-// blame pointing at the predecessor's queue. The reference has no hard-class
+// ErrMandatoryDequeueOverflow. That error is not a sizeLimitError, so it does not
+// narrow the ceiling any further, and the slot is lost with the blame pointing at
+// the predecessor's queue. The reference has no hard-class
 // check at all — grep cl_hard in collator.cpp and nothing comes back — so leaving
 // this one bound alone is also the closer reading of it.
 //
@@ -998,6 +1082,12 @@ func (s *blockLimitStatus) narrowBytes(ceiling sizeBudgetCap) {
 // serialized block is, and shrinking it would only refuse transactions that
 // would have fit.
 //
+// The hard threshold is not divided, although the reference divides it too, for
+// the reason narrowBytes gives: here it also bounds the mandatory own-queue
+// drain, which does not shrink when the attempt admits less. The reference has
+// no such bound, and its overload decision treats the hard and medium classes
+// alike.
+//
 // ORDER MATTERS, and it is the opposite of the obvious one. The divisor scales
 // the configured budget and the ceiling narrows it, so the budget is
 // min(config/divisor, cap) and not min(config, cap)/divisor. Dividing the
@@ -1017,7 +1107,7 @@ func (s *blockLimitStatus) applyAttempt(attempt collationAttempt) {
 			&s.limits.gas,
 			&s.limits.collatedData,
 		} {
-			for i := range thresholds {
+			for i := range thresholds[:LoadHard-1] {
 				thresholds[i] /= divisor
 			}
 		}
@@ -1345,6 +1435,10 @@ func (s *blockLimitStatus) classify() LoadClass {
 // cleanupClaimedLocalDequeues, which must close the prefix the block already
 // claimed and can only report that the result does not fit.
 //
+// The logical time axis is measured against the configured bound and not the
+// admission threshold, which a slow block lowers. A delta equal to that bound is
+// still valid.
+//
 // All four axes are checked even though a dequeue can only move two of them.
 // The drain does not own the block: it runs after the predecessor queue and
 // dispatch roots are already charged, and naming the axis that actually went
@@ -1360,8 +1454,8 @@ func (s *blockLimitStatus) hardOverflow() (string, uint64, uint64, bool) {
 	if s.gas >= s.limits.gas[hard] {
 		return "gas", s.gas, s.limits.gas[hard], true
 	}
-	if delta := s.endLT - s.startLT; delta >= s.limits.ltDelta[hard] {
-		return "logical time delta", delta, s.limits.ltDelta[hard], true
+	if delta := s.endLT - s.startLT; delta > s.limits.hardLTDelta {
+		return "logical time delta", delta, s.limits.hardLTDelta, true
 	}
 
 	return "", 0, 0, false

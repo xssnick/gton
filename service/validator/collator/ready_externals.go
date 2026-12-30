@@ -10,9 +10,10 @@ import (
 )
 
 // readyExternalSource is the whole of what the wave loop does to the external
-// pool: take whatever is admitted right now, or park until more arrives. It is
-// an interface rather than *msgpool.ExternalStream so a test can decide WHEN a
-// wave becomes visible by control flow instead of by sleeping.
+// pool: say which priorities it still wants, take whatever is admitted right
+// now, or park until more arrives. It is an interface rather than
+// *msgpool.ExternalStream so a test can decide WHEN a wave becomes visible by
+// control flow instead of by sleeping.
 //
 // That distinction is not cosmetic. Whether wave two is served from TakeReady —
 // in the same pass, before processNewMessages — or from Next, after it, changes
@@ -24,6 +25,7 @@ import (
 // happened to produce. *msgpool.ExternalStream satisfies this as it stands;
 // production wiring is unchanged.
 type readyExternalSource interface {
+	SetHighPriorityOnly(only bool)
 	TakeReady(limit int) []msgpool.ExternalSnapshot
 	Next(ctx context.Context, limit int) ([]msgpool.ExternalSnapshot, error)
 }
@@ -32,7 +34,7 @@ type readyExternalStats struct {
 	wait    time.Duration
 	batches uint32
 	stop    ExternalStopReason
-	// attempts counts the collation attempts retryUnderSizeLimit ran. Only
+	// attempts counts the collation attempts retryCollation ran. Only
 	// attempt zero observes the pool, so wait and batches belong to it alone and
 	// are carried unchanged into any replay. Without this counter a failure on a
 	// replay attempt is indistinguishable in the field log from a failure inside
@@ -117,7 +119,7 @@ func (s *readyExternalStats) observe(c *collation, preAdmitted int) {
 // buildShardWithReadyExternals runs the reference shardchain schedule: prepare
 // the candidate early, drain every external already admitted by ingress,
 // process generated messages, and then wait for more ready messages until the
-// slot boundary. A serialized-size retry never waits or observes the pool a
+// slot boundary. A retry never waits or observes the pool a
 // second time: attempt one replays the frozen transcript, while attempt two
 // skips externals exactly like the reference collator.
 // startedAt is when the node began assembling this candidate, before the
@@ -183,7 +185,7 @@ func (b *Builder) buildShardWithReadyExternals(
 	timer.stop()
 
 	transcript := make([]ExternalInput, 0, len(req.Externals))
-	// A size retry re-enters collation, so the body span restarts with it while
+	// A retry re-enters collation, so the body span restarts with it while
 	// the span that began before acquisition does not — the same asymmetry the
 	// reference collator gets from a member initializer and a per-call
 	// assignment.
@@ -198,7 +200,7 @@ func (b *Builder) buildShardWithReadyExternals(
 			externalWait: func() time.Duration { return live.wait },
 		}
 	}
-	candidate, err := retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	candidate, err := retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		live.attempts++
 		if attempt.index == 0 {
 			return b.buildShardReadyAttempt(
@@ -222,6 +224,7 @@ func (b *Builder) buildShardWithReadyExternals(
 		// which spares the rebuild the prewarm of messages it will not read.
 		replay := req
 		replay.Externals = transcript
+		replay.processedExternals = attempt.excludedExternals(req.processedExternals, transcript)
 		if attempt.skipExternals() {
 			replay.Externals = nil
 		}
@@ -309,17 +312,14 @@ func (b *Builder) buildShardReadyAttempt(
 				ready.stop = ExternalStopDeadline
 				break
 			}
-			// A closed intake takes nothing out of the pool at all. Every
-			// message TakeReady returned would get the same skip verdict, at
-			// the price of a snapshot, a parse and an account prewarm each —
-			// and, because a skip does not consume the message, the next block
-			// would pay it all again. Left untaken, the messages keep their
-			// generation and their place, and this build spends nothing on
-			// them. The wait branch below stays live: admissions that arrive
-			// during the slot are answered there with the same cheap skip.
-			if c.externalIntakeClosed() {
-				break
-			}
+			// A closed intake takes only high-priority messages out of the
+			// pool. Every other message TakeReady returned would get the same
+			// skip verdict, at the price of a snapshot, a parse and an account
+			// prewarm each — and, because a skip does not consume the message,
+			// the next block would pay it all again. Left untaken, the messages
+			// keep their generation and their place, and this build spends
+			// nothing on them.
+			stream.SetHighPriorityOnly(c.externalIntakeClosed())
 			timer := c.req.assembly.start(CollationStageExecuteExternalMessages)
 			snapshots := stream.TakeReady(batchLimit)
 			if len(snapshots) == 0 {
@@ -407,6 +407,10 @@ func (b *Builder) buildShardReadyAttempt(
 		// every external its pool holds. The inner take above drained what was
 		// ready before the internals ran; whatever landed while they ran is
 		// taken here, without a wait, before the stage stops for being loaded.
+		//
+		// The generated messages can have moved the queue across the brake, so
+		// the stream's limit is set again.
+		stream.SetHighPriorityOnly(c.externalIntakeClosed())
 		var snapshots []msgpool.ExternalSnapshot
 		var nextErr error
 		if !c.limits.fits(LoadNormal) {
@@ -429,16 +433,6 @@ func (b *Builder) buildShardReadyAttempt(
 			}
 			live.failedAt = externalPhaseWait
 			return nil, nextErr
-		}
-		// The same closed-intake shortcut as above, for the batch the wait
-		// delivered: the skip verdict is recorded from the snapshot's reference
-		// alone, so the batch is never parsed and never prewarmed. It is not
-		// counted as a consumed batch either — nothing of it entered the block.
-		if c.externalIntakeClosed() {
-			for i := range snapshots {
-				c.recordExternal(ExternalInput{Ref: snapshots[i].Reference()}, msgpool.ExternalSkippedLimit)
-			}
-			continue
 		}
 		timer = c.req.assembly.start(CollationStageExecuteExternalMessages)
 		inputs, prepareErr := prepareExternalSnapshots(snapshots)
@@ -465,8 +459,9 @@ func (b *Builder) buildShardReadyAttempt(
 // externalPhaseStop is the reason the phase reports when it ends of natural
 // causes — drained or slot deadline — while the outbound-queue brake is closed.
 // Both natural reasons are then technically true and completely misleading: the
-// phase consumed nothing because the intake was refusing everything. Stops that
-// name a positive cause (soft limit, attempt limit) are never rewritten.
+// intake was refusing every ordinary external, and only high-priority ones could
+// enter the block. Stops that name a positive cause (soft limit, attempt limit)
+// are never rewritten.
 func externalPhaseStop(c *collation, natural ExternalStopReason) ExternalStopReason {
 	if c.externalIntakeClosed() {
 		return ExternalStopQueueBrake
@@ -489,8 +484,8 @@ func prepareExternalSnapshots(snapshots []msgpool.ExternalSnapshot) ([]ExternalI
 
 // buildMasterWithReadyExternals drains the immutable ready snapshot installed
 // at masterchain collation start. It never waits for later admissions. The
-// first size retry replays only the messages actually considered; the second
-// skips externals exactly like the reference collator.
+// first retry replays only the messages actually considered; the second skips
+// externals exactly like the reference collator.
 func (b *Builder) buildMasterWithReadyExternals(
 	ctx context.Context,
 	req MasterRequest,
@@ -519,7 +514,7 @@ func (b *Builder) buildMasterWithReadyExternals(
 	timer.stop()
 
 	transcript := make([]ExternalInput, 0, len(req.Externals))
-	candidate, err := retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	candidate, err := retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		live.attempts++
 		if attempt.index == 0 {
 			return b.buildMasterReadyAttempt(
@@ -536,6 +531,7 @@ func (b *Builder) buildMasterWithReadyExternals(
 
 		replay := req
 		replay.Externals = transcript
+		replay.processedExternals = attempt.excludedExternals(req.processedExternals, transcript)
 		if attempt.skipExternals() {
 			replay.Externals = nil
 		}

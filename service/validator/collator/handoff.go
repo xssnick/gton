@@ -127,8 +127,8 @@ func (p *successorPort) noteOffered(root [32]byte) {
 
 // revokeOffered withdraws whatever this port handed over, once. It is called
 // from every path that learns the block it offered will not be the block
-// committed for its slot: a size-limit rebuild, which changes the root, and any
-// failure after the handoff.
+// committed for its slot: a rebuild after a failed attempt, which changes the
+// root, and any failure after the handoff.
 //
 // The producer's adoption check already refuses a successor built on a root it
 // did not commit, so this is not what makes the pipeline safe. What it does is
@@ -137,9 +137,9 @@ func (p *successorPort) noteOffered(root [32]byte) {
 // most.
 //
 // The withdrawal runs on a goroutine of its own, because the caller is the
-// predecessor's own collation on the first line of a size-limit rebuild — the
-// slot's last chance — and the revoke joins a build that may be inside a TVM
-// execution or a store read. The session's Retain transition later removes
+// predecessor's own collation on the first line of a rebuild — the slot's last
+// chance — and the revoke joins a build that may be inside a TVM execution or a
+// store read. The session's Retain transition later removes
 // abandoned speculative nodes together with every fork that did not become the
 // selected lineage.
 //
@@ -181,7 +181,7 @@ type successorToken struct {
 // SuccessorOffer is one predecessor handed to the producer before it exists as
 // a committed candidate. The producer either adopts it — starting the next
 // slot's build against it — or drops it, and the choice is made against Root:
-// a size-limit retry rebuilds the block and moves that hash, so an offer whose
+// another attempt rebuilds the block and moves that hash, so an offer whose
 // root no longer matches the predecessor the producer went on to commit is not
 // merely stale, it describes a state that never existed.
 type SuccessorOffer struct {

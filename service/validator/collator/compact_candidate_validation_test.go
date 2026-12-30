@@ -118,6 +118,26 @@ func TestVerifyHeaderAndIDAllowsTheSerializationFlag(t *testing.T) {
 	}
 }
 
+// The reference rejects an unaligned start lt in ValidateQuery::init_parse for
+// shard and masterchain blocks alike.
+func TestVerifyHeaderAndIDRequiresAlignedStartLT(t *testing.T) {
+	candidate, err := testBuilder().BuildShard(t.Context(), emptyCandidateRequest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := parseCandidateBlockFormat(t, candidate).block.BlockInfo
+	if err = verifyHeaderAndID(&header, candidate); err != nil {
+		t.Fatal(err)
+	}
+
+	header.StartLt++
+	header.EndLt++
+	err = verifyHeaderAndID(&header, candidate)
+	if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "is not aligned") {
+		t.Fatalf("unaligned start lt = %v, want the alignment rejection", err)
+	}
+}
+
 // The full-collated shard path at version 19: validation judges the compact
 // update over the predecessor the candidate's own proof carries, hands back no
 // state of its own, and the caller's announced apply over the full parent it

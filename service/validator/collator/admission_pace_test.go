@@ -273,6 +273,8 @@ type paceEmptyExternalSource struct {
 	nextCalls int
 }
 
+func (*paceEmptyExternalSource) SetHighPriorityOnly(bool) {}
+
 func (s *paceEmptyExternalSource) TakeReady(int) []msgpool.ExternalSnapshot {
 	time.Sleep(s.takeDelay)
 	return nil

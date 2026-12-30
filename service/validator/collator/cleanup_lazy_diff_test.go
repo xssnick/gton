@@ -136,7 +136,7 @@ func buildShardEagerCleanup(b *Builder, ctx context.Context, req ShardRequest) (
 	if err := validateCollationRequest(&common); err != nil {
 		return nil, err
 	}
-	return retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
+	return retryCollation(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		if attempt.skipDispatchTail() {
 			req.Dispatch.AttemptIndex = uint32(attempt.index)
 		}

@@ -369,7 +369,7 @@ func TestStateUpdateSizeErrorEscalatesTheBitmapCap(t *testing.T) {
 	// The attempt loop has to treat it like any other overflow: withdraw work
 	// attempt by attempt, with a ceiling scaled by how far the bitmap overshot.
 	var attempts []collationAttempt
-	candidate, err := retryUnderSizeLimit(context.Background(), func(attempt collationAttempt) (*Candidate, error) {
+	candidate, err := retryCollation(context.Background(), func(attempt collationAttempt) (*Candidate, error) {
 		attempts = append(attempts, attempt)
 		if attempt.index < 2 {
 			return nil, mapped
