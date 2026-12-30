@@ -19,6 +19,7 @@ func newValidatorControlFactory(
 	keys *keyring.Keyring,
 	localADNLID [32]byte,
 	blockStats validatorcontrol.BlockStatsReader,
+	groups validatorcontrol.GroupReader,
 ) hooks.ExtensionFactory {
 	return func(node hooks.Node) (hooks.Extension, error) {
 		if node.Store == nil {
@@ -45,6 +46,7 @@ func newValidatorControlFactory(
 			LocalADNLID:    localADNLID,
 			State:          node.Store,
 			BlockStats:     blockStats,
+			Groups:         groups,
 			Logger:         node.Logger.With().Str("component", "validator_control").Logger(),
 		})
 		if err != nil {

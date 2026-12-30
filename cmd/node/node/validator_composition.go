@@ -468,6 +468,7 @@ func newValidatorStackFactory(composition validatorStackComposition) hooks.Exten
 				composition.localValidator.keys,
 				composition.localADNLID,
 				blockStats,
+				composition.localValidator.runtime.Groups,
 			))
 			factories = append(factories, newLocalValidatorFactory(
 				*composition.localValidator,
