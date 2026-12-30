@@ -100,10 +100,16 @@ func (a *LocalAcquisition) masterValidationTops(
 	return registry, tops, nil
 }
 
+// loadMasterTopBlockDescrSet reads the descriptor set among the typed roots.
+// The roots after the separator are looked up by hash only, so a set placed
+// there does not count, as in ValidateQuery::extract_collated_data.
 func loadMasterTopBlockDescrSet(roots []*cell.Cell) (*cell.Dictionary, error) {
 	var result *cell.Dictionary
 	for _, root := range roots {
-		if !isTopBlockDescrSet(root) {
+		if hasCollatedRootTag(root, collatedSeparatorTag) {
+			break
+		}
+		if !hasCollatedRootTag(root, masterTopBlockDescrSetTag) {
 			continue
 		}
 		if result != nil {
@@ -302,8 +308,12 @@ func validateValidationTopProofChain(
 		if err = parseExact(&flow, parsed.ValueFlow); err != nil {
 			return nil, fmt.Errorf("decode TopBlockDescr proof %s value flow: %w", storage.FormatBlockRef(current), err)
 		}
-		if parsed.Extra == nil || len(parsed.Extra.CreatedBy) != 32 {
-			return nil, fmt.Errorf("TopBlockDescr proof %s has no creator id", storage.FormatBlockRef(current))
+
+		// A proof may prune the block extra. The reference then takes a zero
+		// creator, which enters the creator statistics of the masterchain block.
+		var createdBy [32]byte
+		if parsed.Extra != nil {
+			copy(createdBy[:], parsed.Extra.CreatedBy)
 		}
 
 		masterchainRef := validationMasterchainBlockID(parsed.BlockInfo.MasterRef)
@@ -328,8 +338,6 @@ func validateValidationTopProofChain(
 			}
 		}
 
-		var createdBy [32]byte
-		copy(createdBy[:], parsed.Extra.CreatedBy)
 		links = append(links, p2p.ShardDescriptionLink{
 			Block:          current,
 			PrevRefs:       meta.PrevRefs,

@@ -1003,7 +1003,7 @@ type prometheusObserver struct {
 	latestMessages     [metricChainCount][candidateMessageKindCount]prometheus.Gauge
 	outQueueMessages   [metricChainCount]prometheus.Observer
 	externalBatches    [metricChainCount]prometheus.Observer
-	externalStops      [metricChainCount][7]prometheus.Counter
+	externalStops      [metricChainCount][8]prometheus.Counter
 	queueCleanupStops  [metricChainCount][cleanupStopReasonCount]prometheus.Counter
 	queueCleaned       [metricChainCount]prometheus.Observer
 	loadClasses        [metricChainCount][6]prometheus.Counter
@@ -1135,7 +1135,7 @@ func (m *PrometheusMetrics) Observer(mode MetricsMode) CollationObserver {
 		o.gasUsed[chain] = m.gasUsed.WithLabelValues(modeLabel, chainLabel)
 		o.outQueueMessages[chain] = m.outQueueMessages.WithLabelValues(modeLabel, chainLabel)
 		o.externalBatches[chain] = m.externalBatches.WithLabelValues(modeLabel, chainLabel)
-		for reason, label := range [...]string{"unknown", "ready_drained", "soft_limit", "deadline", "attempt_limit", "queue_brake", "loaded"} {
+		for reason, label := range [...]string{"unknown", "ready_drained", "soft_limit", "deadline", "attempt_limit", "queue_brake", "loaded", "skipped"} {
 			o.externalStops[chain][reason] = m.externalStops.WithLabelValues(modeLabel, chainLabel, label)
 		}
 		for reason := CleanupStopReason(0); reason < cleanupStopReasonCount; reason++ {
@@ -1366,7 +1366,7 @@ func boundedCollationResult(result CollationResult) CollationResult {
 }
 
 func boundedExternalStop(reason ExternalStopReason) int {
-	if reason > ExternalStopLoaded {
+	if reason > ExternalStopSkipped {
 		return 0
 	}
 	return int(reason)

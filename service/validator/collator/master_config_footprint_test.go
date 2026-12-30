@@ -41,6 +41,38 @@ func withFootprint(config *Config, cells []*cell.Cell) *Config {
 	return &replaced
 }
 
+// Every consensus constructor the config validation admits must also survive the
+// parse of the installed epoch, or a voted config would stop this node.
+func TestMasterConfigEpochAcceptsLegacyConsensusConstructors(t *testing.T) {
+	root := loadMainnetConfig(t).execution.Root()
+	configAddress := testConfigAddress(t, root)
+
+	limits := cell.BeginCell().MustStoreUInt(0xd7, 8).MustStoreUInt(0, 8).MustStoreUInt(1, 8)
+	for range 5 {
+		limits.MustStoreUInt(1, 32)
+	}
+	limits.MustStoreUInt(1<<20, 32).MustStoreUInt(2<<20, 32)
+	simplexV1 := cell.BeginCell().MustStoreUInt(0x21, 8).MustStoreUInt(0, 8).
+		MustStoreUInt(100, 32).MustStoreUInt(9, 32).MustStoreUInt(500, 32).MustStoreUInt(6, 32).EndCell()
+	root = masterBuildConfigWithParam(t, root, 29, limits.EndCell())
+	root = masterBuildConfigWithParam(t, root, 30, cell.BeginCell().MustStoreUInt(0x10, 8).
+		MustStoreMaybeRef(simplexV1).MustStoreMaybeRef(simplexV1).EndCell())
+
+	if err := validateMasterConfigData(root, configAddress[:], root, false); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseMasterConfigEpoch(root, configAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.groups.MaxBlockSize != 1<<20 || parsed.groups.MaxCollatedDataSize != 2<<20 {
+		t.Fatalf("candidate limits = %d/%d", parsed.groups.MaxBlockSize, parsed.groups.MaxCollatedDataSize)
+	}
+	if slots := parsed.groups.NewConsensus.ForWorkchain(-1).SlotsPerLeaderWindow; slots != 4 {
+		t.Fatalf("slots per leader window = %d, want the default 4", slots)
+	}
+}
+
 // withRequestConfig returns req with a different prepared configuration.
 func withRequestConfig(req MasterRequest, config *Config) MasterRequest {
 	req.Config = config

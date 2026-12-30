@@ -480,7 +480,7 @@ Common values:
   than the same set sooner.
 - retry `reason`: `not_ready`, `other`.
 - external stop `reason`: `unknown`, `ready_drained`, `soft_limit`, `deadline`,
-  `attempt_limit`, `queue_brake`.
+  `attempt_limit`, `queue_brake`, `loaded`, `skipped`.
 - load `class`: `underload`, `normal`, `soft`, `medium`, `hard`, `unknown`.
 - overload `reason`: `none`, `block_limit`, `force_split_queue`,
   `long_collation`, `unknown`.

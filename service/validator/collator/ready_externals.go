@@ -513,6 +513,9 @@ func (b *Builder) buildMasterWithReadyExternals(
 	if err := validateCollationRequest(&common); err != nil {
 		return nil, live, err
 	}
+	if err := req.loadPreviousGlobalBalance(ctx); err != nil {
+		return nil, live, err
+	}
 	timer.stop()
 
 	transcript := make([]ExternalInput, 0, len(req.Externals))
@@ -575,7 +578,9 @@ func (b *Builder) buildMasterReadyAttempt(
 		live.observe(c, len(req.Externals))
 	}()
 
-	if len(req.Externals) > 0 {
+	if req.SkipExternals {
+		ready.stop = ExternalStopSkipped
+	} else if len(req.Externals) > 0 {
 		timer := c.req.assembly.start(CollationStageExecuteExternalMessages)
 		result, processErr := c.processExternalBatch(req.Externals, processUntil)
 		ready.record(req.Externals, result, processErr, externalPhasePreAdmittedBatch)

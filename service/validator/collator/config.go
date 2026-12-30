@@ -2,6 +2,7 @@ package collator
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -135,8 +136,14 @@ type chainConfig struct {
 // 14 in valid_config_data accepts that encoding, so a valid configuration can
 // still be refused here. Trailing data after the fees is not checked here; on
 // a configuration transition validateMasterConfigData has already refused it.
+//
+// Parameter 14 is optional: the reference defines its absence as zero creation
+// fees (validate-query.cpp:1298-1300, transaction.cpp:4431-4433).
 func loadBlockCreateFees(raw tlb.BlockchainConfig) (tlb.BlockCreateFees, error) {
 	parameter, err := raw.GetParam(tlb.ConfigParamBlockCreateFees)
+	if errors.Is(err, tlb.ErrBlockchainConfigParamAbsent) {
+		return tlb.BlockCreateFees{}, nil
+	}
 	if err != nil {
 		return tlb.BlockCreateFees{}, err
 	}
@@ -171,17 +178,14 @@ func loadBlockCreateFees(raw tlb.BlockchainConfig) (tlb.BlockCreateFees, error) 
 }
 
 // PrepareConfig derives immutable collation data for one config epoch.
-// configAddress is the actual contract from McStateExtra.ConfigParams, which
-// may differ from the optional relocation request in parameter 0.
+// configAddress is the actual contract from McStateExtra.ConfigParams, because
+// parameter 0 is optional.
 func PrepareConfig(execution *tvm.PreparedBlockchainConfig, configAddress [32]byte) (*Config, error) {
 	raw := tlb.BlockchainConfig{Root: execution.Root()}
 
 	globalVersion, err := raw.GetGlobalVersion()
 	if err != nil {
 		return nil, fmt.Errorf("%w: load global version: %v", ErrInvalidInput, err)
-	}
-	if _, err := raw.GetGlobalID(); err != nil {
-		return nil, fmt.Errorf("%w: load blockchain global id: %v", ErrInvalidInput, err)
 	}
 	basechainLimits, err := prepareChainConfig(raw, false)
 	if err != nil {
@@ -302,7 +306,7 @@ func deriveGasAccounting(
 
 // deriveMasterSpecials keeps the parameter-31 dictionary order and appends the
 // actual configuration contract when it is not already fundamental. Parameter
-// 0 may be absent or request relocation to a contract that cannot be installed.
+// 0 may be absent, so it cannot name that contract.
 func deriveMasterSpecials(raw tlb.BlockchainConfig, configAddress [32]byte) (masterSpecials, error) {
 	fundamental, err := raw.GetFundamentalSmartContractAddresses()
 	if err != nil {

@@ -5,8 +5,12 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
+
+	"github.com/xssnick/gton/service/validator/msgpool"
 )
 
 // The fixture's unchanged shard is empty; this isolates the real masterchain
@@ -29,6 +33,38 @@ func (c *masterBalanceTestCalculator) CalculateGlobalBalance(ctx context.Context
 		result.Add(result, big.NewInt(c.nextDelta))
 	}
 	return result, err
+}
+
+// The runtime builds masterchain blocks through buildMasterWithReadyExternals,
+// which has to continue from the same balance as BuildMaster.
+func TestGV17MasterWithReadyExternalsUsesActualBalance(t *testing.T) {
+	fixture := newMasterBuildFixture(t, false)
+	fixture.request.Config.globalVersion = 17
+	fixture.request.ShardTops = nil
+	fixture.request.GlobalBalance = &masterBalanceTestCalculator{}
+	want, err := testBuilder().BuildMaster(t.Context(), fixture.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := msgpool.New(msgpool.Config{})
+	t.Cleanup(pool.Close)
+	stream, err := pool.OpenExternalSnapshot(
+		msgpool.ShardIdent{Workchain: address.MasterchainID, Shard: msgpool.ShardAll},
+		1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	got, _, err := testBuilder().buildMasterWithReadyExternals(t.Context(), fixture.request, stream, time.Time{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.ID.Equals(&want.ID) {
+		t.Fatalf("ready-external build produced %v, BuildMaster produced %v", got.ID, want.ID)
+	}
 }
 
 func TestGV17MasterUsesActualBalanceAtActivation(t *testing.T) {

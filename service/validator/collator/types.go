@@ -335,8 +335,11 @@ type MasterRequest struct {
 	Externals           []ExternalInput
 	processedExternals  [][32]byte
 	MaxExternalAttempts int
-	StorageStats        AccountStorageStats
-	Dispatch            DispatchPolicy
+	// SkipExternals builds the block without external messages, whatever the
+	// pool offers. See overdueMasterSkips.
+	SkipExternals bool
+	StorageStats  AccountStorageStats
+	Dispatch      DispatchPolicy
 	// Internals follows ShardRequest.Internals' completeness and single-owner
 	// paging contract. BuildMaster may materialize its continuation in place.
 	Internals          *msgpool.Cut
@@ -763,6 +766,9 @@ const (
 	// reference's sense: it had work to ship and shipped it. See
 	// buildShardReadyAttempt.
 	ExternalStopLoaded
+	// ExternalStopSkipped is a phase that never started because an overdue
+	// masterchain block was drawn to go without external messages.
+	ExternalStopSkipped
 )
 
 func (r ExternalStopReason) String() string {
@@ -777,6 +783,8 @@ func (r ExternalStopReason) String() string {
 		return "attempt_limit"
 	case ExternalStopQueueBrake:
 		return "queue_brake"
+	case ExternalStopSkipped:
+		return "skipped"
 	case ExternalStopLoaded:
 		return "loaded"
 	default:

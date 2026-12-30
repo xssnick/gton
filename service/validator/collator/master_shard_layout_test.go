@@ -13,7 +13,7 @@ import (
 	"github.com/xssnick/gton/service/shard"
 )
 
-func TestValidateMasterShardLayoutAcceptsInheritedFSMAtExpiryBoundary(t *testing.T) {
+func TestValidateMasterShardLayoutExpiresInheritedFSMAtItsEnd(t *testing.T) {
 	registry := masterShardFSMTestRegistry(t, masterShardFSMTestEntry{
 		workchain: 0,
 		shard:     shard.Root,
@@ -26,15 +26,21 @@ func TestValidateMasterShardLayoutAcceptsInheritedFSMAtExpiryBoundary(t *testing
 		0: {active: true, maxSplit: 2},
 	})
 
-	err := validateMasterShardLayout(masterShardLayoutValidationInput{
-		oldRegistry: registry,
-		newRegistry: masterShardLayoutTestClone(t, registry, nil),
-		workchains:  masterShardTestWorkchainMap(t, config),
-		now:         20,
-		startLT:     1_000,
-	})
-	if err != nil {
-		t.Fatal(err)
+	// The announcement ends at 20. The end second itself is already expired.
+	for now, expired := range map[uint32]bool{19: false, 20: true, 21: true} {
+		err := validateMasterShardLayout(masterShardLayoutValidationInput{
+			oldRegistry: registry,
+			newRegistry: masterShardLayoutTestClone(t, registry, nil),
+			workchains:  masterShardTestWorkchainMap(t, config),
+			now:         now,
+			startLT:     1_000,
+		})
+		if !expired && err != nil {
+			t.Fatalf("now %d: %v", now, err)
+		}
+		if expired && (err == nil || !strings.Contains(err.Error(), "expired split/merge announcement was inherited")) {
+			t.Fatalf("now %d: error = %v, want an expired announcement", now, err)
+		}
 	}
 }
 

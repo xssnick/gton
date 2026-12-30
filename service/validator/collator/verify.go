@@ -1463,14 +1463,14 @@ func verifyCollatedData(
 	return verifyCollatedRoots(roots, genUtime)
 }
 
-func isTopBlockDescrSet(root *cell.Cell) bool {
+func hasCollatedRootTag(root *cell.Cell, want uint64) bool {
 	var loader cell.Slice
 	err := root.BeginParseInto(&loader)
 	if err != nil {
 		return false
 	}
 	tag, err := loader.LoadUInt(32)
-	return err == nil && tag == masterTopBlockDescrSetTag
+	return err == nil && tag == want
 }
 
 func verifyTopBlockDescrSet(root *cell.Cell) error {

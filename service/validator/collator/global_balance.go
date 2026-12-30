@@ -296,8 +296,8 @@ func (c localGlobalBalanceCalculator) CalculateGlobalBalance(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	var info tlb.McStateExtraBlockInfo
-	if err = parseExact(&info, extra.Info); err != nil {
+	info, err := parseMasterStateInfo(extra.Info)
+	if err != nil {
 		return nil, err
 	}
 	view := localMasterView{state: state, extra: extra, info: info, registry: registry,

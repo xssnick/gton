@@ -3,6 +3,7 @@ package collator
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -259,6 +260,30 @@ func applyBeforeSplitWindow(
 	return true, nil
 }
 
+// overdueMasterSkips decides whether an overdue masterchain block leaves out new
+// shard tops and external messages. One of them may be what makes every
+// candidate fail, so a stalled chain needs leaders that sometimes go without it
+// (Collator::init_utime, collator.cpp:2246-2276).
+//
+// draw is fresh for every acquisition, as the reference draws in every Collator:
+// a rebuild of a slot whose candidate failed must be able to decide otherwise.
+func overdueMasterSkips(draw [4]byte, previousUtime, utime, lifetime uint32) (skipTops, skipExternals bool) {
+	previous, now, period := uint64(previousUtime), uint64(utime), uint64(lifetime)
+
+	var threshold uint16 // of 1024
+	switch {
+	case now/period > previous/period && now > (previous/period+1)*period+20:
+		threshold = 256
+	case now > previous+60:
+		threshold = 128
+	default:
+		return false, false
+	}
+
+	return binary.BigEndian.Uint16(draw[:2])%1024 < threshold,
+		binary.BigEndian.Uint16(draw[2:])%1024 < threshold
+}
+
 func (a *LocalAcquisition) AcquireMaster(ctx context.Context, request BuildRequest) (MasterRequest, error) {
 	var hints prewarmHints
 	defer a.issuePrewarmHints(&hints)
@@ -320,17 +345,39 @@ func (a *LocalAcquisition) AcquireMaster(ctx context.Context, request BuildReque
 		ltLimit += masterMaxLTGrowth
 	}
 	provider := newLocalShardTopProvider(a, master)
-	tops, err := a.shardTops.Select(ctx, ShardTopSelection{
-		Masterchain:   cloneBlockID(master.context.ID),
-		VertSeqno:     master.context.VertSeqno,
-		GenUtime:      header.GenUtime,
-		GlobalVersion: master.context.Config.globalVersion,
-		LTLimit:       ltLimit,
-		Registry:      master.registry,
-		Provider:      provider,
-	})
-	if err != nil {
-		return MasterRequest{}, fmt.Errorf("select masterchain shard tops: %w", err)
+	var draw [4]byte
+	if err = a.readRandom(draw[:]); err != nil {
+		return MasterRequest{}, fmt.Errorf("draw overdue masterchain skips: %w", err)
+	}
+	skipTops, skipExternals := overdueMasterSkips(
+		draw,
+		master.state.GenUTime,
+		header.GenUtime,
+		master.context.Groups.Config.Catchain.MasterchainLifetime,
+	)
+	if skipTops || skipExternals {
+		a.log.Warn().
+			Hex("session_id", request.Session.ID[:]).
+			Uint32("slot", request.Slot).
+			Uint32("since_previous_block", header.GenUtime-master.state.GenUTime).
+			Bool("skip_shard_tops", skipTops).
+			Bool("skip_externals", skipExternals).
+			Msg("masterchain block is overdue; randomly leaving inputs out of the candidate")
+	}
+	var tops []ShardTop
+	if !skipTops {
+		tops, err = a.shardTops.Select(ctx, ShardTopSelection{
+			Masterchain:   cloneBlockID(master.context.ID),
+			VertSeqno:     master.context.VertSeqno,
+			GenUtime:      header.GenUtime,
+			GlobalVersion: master.context.Config.globalVersion,
+			LTLimit:       ltLimit,
+			Registry:      master.registry,
+			Provider:      provider,
+		})
+		if err != nil {
+			return MasterRequest{}, fmt.Errorf("select masterchain shard tops: %w", err)
+		}
 	}
 
 	messages, err := a.acquireMasterMessages(
@@ -363,6 +410,7 @@ func (a *LocalAcquisition) AcquireMaster(ctx context.Context, request BuildReque
 		Neighbors:           messages.neighbors,
 		NeighborShardEndLT:  messages.shardEndLT,
 		ShardTops:           tops,
+		SkipExternals:       skipExternals,
 		accountPrewarmer:    a.accountPrewarmer,
 	}
 	if master.context.Config.capabilities&capFullCollatedData != 0 {

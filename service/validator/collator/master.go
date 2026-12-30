@@ -69,15 +69,8 @@ func (b *Builder) BuildMaster(ctx context.Context, req MasterRequest) (*Candidat
 	if err := validateCollationRequest(&common); err != nil {
 		return nil, err
 	}
-	if req.Config.globalVersion >= 17 {
-		if req.GlobalBalance == nil {
-			return nil, fmt.Errorf("%w: GV17 requires a global balance calculator", ErrInvalidInput)
-		}
-		var err error
-		req.previousGlobalBalance, err = req.GlobalBalance.CalculateGlobalBalance(ctx, req.Previous, req.Config.globalVersion)
-		if err != nil {
-			return nil, fmt.Errorf("calculate previous global balance: %w", err)
-		}
+	if err := req.loadPreviousGlobalBalance(ctx); err != nil {
+		return nil, err
 	}
 	candidate, err := retryUnderSizeLimit(ctx, func(attempt collationAttempt) (*Candidate, error) {
 		return b.buildMasterAttempt(ctx, req, attempt)
@@ -90,6 +83,26 @@ func (b *Builder) BuildMaster(ctx context.Context, req MasterRequest) (*Candidat
 	}
 
 	return candidate, nil
+}
+
+// loadPreviousGlobalBalance computes the balance the new masterchain state
+// continues from. Every master build entry point calls it once, before its
+// attempts: the value depends on the predecessor alone.
+func (r *MasterRequest) loadPreviousGlobalBalance(ctx context.Context) error {
+	if r.Config.globalVersion < 17 {
+		return nil
+	}
+	if r.GlobalBalance == nil {
+		return fmt.Errorf("%w: GV17 requires a global balance calculator", ErrInvalidInput)
+	}
+
+	var err error
+	r.previousGlobalBalance, err = r.GlobalBalance.CalculateGlobalBalance(ctx, r.Previous, r.Config.globalVersion)
+	if err != nil {
+		return fmt.Errorf("calculate previous global balance: %w", err)
+	}
+
+	return nil
 }
 
 func (b *Builder) buildMasterAttempt(ctx context.Context, req MasterRequest, attempt collationAttempt) (*Candidate, error) {
@@ -105,7 +118,7 @@ func (b *Builder) buildMasterAttempt(ctx context.Context, req MasterRequest, att
 	defer func() {
 		timer.stop()
 	}()
-	if !attempt.skipExternals() {
+	if !attempt.skipExternals() && !req.SkipExternals {
 		if err = c.processExternals(); err != nil {
 			return nil, err
 		}

@@ -243,3 +243,24 @@ func TestVerifyMasterCollatedShardTopsBindsConsumedEntry(t *testing.T) {
 		t.Fatal("TopBlockDescrSet with a different consumed value was accepted")
 	}
 }
+
+// The reference reads only the roots before the separator by type.
+func TestLoadMasterTopBlockDescrSetStopsAtSeparator(t *testing.T) {
+	fixture := newMasterBuildFixture(t, false)
+	consumed := fixture.request.ShardTops[:1]
+	set, err := buildMasterTopBlockDescrSet(consumed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	separator := cell.BeginCell().MustStoreUInt(collatedSeparatorTag, 32).EndCell()
+
+	if err = verifyMasterCollatedShardTops([]*cell.Cell{separator, set}, consumed); err == nil {
+		t.Fatal("TopBlockDescrSet after the separator was accepted")
+	}
+	if err = verifyMasterCollatedShardTops([]*cell.Cell{set, separator, set}, consumed); err != nil {
+		t.Fatalf("second TopBlockDescrSet after the separator was not ignored: %v", err)
+	}
+	if err = verifyMasterCollatedShardTops([]*cell.Cell{set, set, separator}, consumed); err == nil {
+		t.Fatal("duplicate TopBlockDescrSet before the separator was accepted")
+	}
+}

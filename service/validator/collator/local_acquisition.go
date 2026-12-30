@@ -866,15 +866,20 @@ func (a *LocalAcquisition) requestSeed(managed *localAcquisitionSession, slot ui
 		return seed, nil
 	}
 	var seed [32]byte
-	a.randomMu.Lock()
-	if _, err := io.ReadFull(a.random, seed[:]); err != nil {
-		a.randomMu.Unlock()
+	if err := a.readRandom(seed[:]); err != nil {
 		return [32]byte{}, fmt.Errorf("generate candidate random seed: %w", err)
 	}
-	a.randomMu.Unlock()
 	managed.seeds[slot] = seed
 
 	return seed, nil
+}
+
+func (a *LocalAcquisition) readRandom(buf []byte) error {
+	a.randomMu.Lock()
+	defer a.randomMu.Unlock()
+
+	_, err := io.ReadFull(a.random, buf)
+	return err
 }
 
 func (s *localAcquisitionSession) pruneCandidates(base simplex.ParentID) {
