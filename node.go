@@ -765,6 +765,12 @@ func RunNode(parentCtx context.Context, runOpts NodeOptions) (returnErr error) {
 		}
 	}()
 
+	// Before the node validates on, serves to clients or continues the stored chain.
+	if err = coordinator.CheckStoredHardforks(ctx); err != nil {
+		logger.Error().Err(err).Msg("stored chain does not match configured hardforks")
+		return fmt.Errorf("check configured hardforks: %w", err)
+	}
+
 	if extension != nil {
 		if err = extension.Start(ctx); err != nil {
 			logger.Error().Err(err).Msg("failed to start static extension")

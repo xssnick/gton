@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 func configureTestHardfork(tb testing.TB, node *p2p.Node, block ton.BlockIDExt) {
@@ -273,4 +276,56 @@ func BenchmarkMasterchainCatchUpTarget(b *testing.B) {
 			svc.masterchainCatchUpTarget(current)
 		}
 	})
+}
+
+func TestCheckStoredHardforks(t *testing.T) {
+	hardfork := testMasterBlockID(90)
+	abandoned := testMasterBlockID(90)
+	abandoned.RootHash = testDummyHash(0xff, 90)
+
+	for _, tc := range []struct {
+		name     string
+		head     ton.BlockIDExt
+		old      []ton.BlockIDExt
+		conflict bool
+	}{
+		{name: "hardfork is ahead", head: testMasterBlockID(80)},
+		{name: "head is the hardfork", head: hardfork},
+		{name: "head is the abandoned block", head: abandoned, conflict: true},
+		{name: "chain has the hardfork", head: testMasterBlockID(100), old: []ton.BlockIDExt{hardfork}},
+		{name: "chain has the abandoned block", head: testMasterBlockID(100), old: []ton.BlockIDExt{abandoned}, conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := tlb.McStateExtra{Info: testMonitorMasterInfo(t, testMasterBlockID(1), false, tc.old...)}
+			extra.ConfigParams.ConfigAddr = make([]byte, 32)
+			extra.ConfigParams.Config.Params = cell.NewDict(32)
+			if err := extra.ConfigParams.Config.Params.SetIntKey(big.NewInt(0), cell.BeginCell().EndCell()); err != nil {
+				t.Fatal(err)
+			}
+			extraCell, err := tlb.ToCell(&extra)
+			if err != nil {
+				t.Fatal(err)
+			}
+			empty := cell.BeginCell().EndCell()
+			root := cell.BeginCell().MustStoreRef(empty).MustStoreRef(empty).MustStoreRef(empty).MustStoreRef(extraCell).EndCell()
+
+			store := &hardforkRecoveryTestStore{current: &storage.CurrentState{
+				Masterchain: storage.BlockState{Block: tc.head, Cell: root, Parsed: &tlb.ShardStateUnsplit{}},
+			}}
+			node := newServiceTestNodeWithStorage(t, store)
+			configureTestHardfork(t, node, hardfork)
+			svc := &SyncCoordinator{log: zerolog.Nop(), node: node, storage: store}
+
+			err = svc.CheckStoredHardforks(context.Background())
+			if !tc.conflict {
+				if err != nil {
+					t.Fatalf("check: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "abandoned by configured hardfork seqno=90") {
+				t.Fatalf("check = %v, want an error naming the hardfork", err)
+			}
+		})
+	}
 }

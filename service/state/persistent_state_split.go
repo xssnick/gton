@@ -105,10 +105,6 @@ func SplitPersistentState(block ton.BlockIDExt, root *cell.Cell, splitDepth uint
 		effectiveShard += increment
 	}
 
-	if len(parts) == 0 {
-		return nil, fmt.Errorf("split persistent state has no non-empty account parts")
-	}
-
 	if err := visitSplitPersistentStateHeader(proofRoot); err != nil {
 		return nil, err
 	}

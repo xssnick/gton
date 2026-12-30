@@ -14,6 +14,7 @@ import (
 
 	"github.com/xssnick/gton/internal/shardstate"
 	sharddomain "github.com/xssnick/gton/service/shard"
+	"github.com/xssnick/gton/service/state"
 	tnstore "github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/gton/service/storage/pebblestore"
 
@@ -1035,6 +1036,46 @@ func TestSplitStatePartsMatchesSerializedProofHeaderPartHashes(t *testing.T) {
 		if !bytes.Equal(part.rootHash, want[:]) {
 			t.Fatalf("split part %016x hash mismatch: got=%x want=%x", part.effectiveShard, part.rootHash, want)
 		}
+	}
+}
+
+func TestSplitPersistentStateWithoutAccountsImports(t *testing.T) {
+	ctx := context.Background()
+	block := testFullBlockID(0, int64(-1<<63), 63272132, 0x11, 0x22)
+	master := testFullBlockID(-1, int64(-1<<63), block.SeqNo, 0x33, 0x44)
+	splitDepth := uint32(2)
+	fullRoot := mustTestShardStateCellWithAccountIDs(t, block)
+	fullRootHash := fullRoot.HashKey(0)
+
+	split, err := state.SplitPersistentState(block, fullRoot, splitDepth)
+	if err != nil {
+		t.Fatalf("split persistent state: %v", err)
+	}
+	if len(split) != 1 {
+		t.Fatalf("split parts = %d, want the header only", len(split))
+	}
+	headerState, parts, err := splitStateParts(block, split[0].Root, splitDepth, fullRootHash[:])
+	if err != nil {
+		t.Fatalf("parse split state header proof: %v", err)
+	}
+	if len(parts) != 0 {
+		t.Fatalf("header parts = %d, want 0", len(parts))
+	}
+
+	store := newTestPebbleStore(t)
+	artifact := &splitPersistentStateSnapshotArtifact{
+		node:          &Node{log: zerolog.Nop(), stateArtifacts: store},
+		block:         block,
+		master:        master,
+		stateRootHash: fullRootHash[:],
+		header:        &downloadedSplitStateHeader{state: headerState, parts: parts},
+	}
+	imported, err := artifact.ImportCells(ctx, store)
+	if err != nil {
+		t.Fatalf("import split state without account parts: %v", err)
+	}
+	if imported.Cell.HashKey(0) != fullRootHash || imported.Cell.IsVirtualized() {
+		t.Fatal("imported state differs from the serialized one")
 	}
 }
 

@@ -65,6 +65,12 @@ func (n *Node) IsHardfork(block ton.BlockIDExt) bool {
 	return ok
 }
 
+// Hardforks returns the active hardforks of the global config ordered by seqno.
+// The slice and its block IDs are shared and must not be modified.
+func (n *Node) Hardforks() []ton.BlockIDExt {
+	return n.hardforks
+}
+
 // HardforkAfter returns the configured hardfork immediately after prev, not a
 // verified chain head. The returned block ID shares immutable config hashes.
 func (n *Node) HardforkAfter(prev ton.BlockIDExt) (ton.BlockIDExt, error) {

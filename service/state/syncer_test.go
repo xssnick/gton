@@ -89,6 +89,43 @@ func TestSyncerSyncCurrentStoresSnapshot(t *testing.T) {
 	}
 }
 
+func TestSyncerInstallsRegistryBeforeShardDownloads(t *testing.T) {
+	master := testStateBlock(-1, topShard, 100)
+	shard := testStateBlock(0, topShard, 200)
+	for _, resume := range []bool{false, true} {
+		store := newTestStateStore()
+		var ready atomic.Bool
+		source := &fakeSource{
+			initRegistry: func(state *storage.BlockState) {
+				if !state.Block.Equals(&master) || state.Cell == nil || state.Parsed == nil || ready.Swap(true) {
+					t.Fatal("expected the decoded masterchain state exactly once")
+				}
+			},
+			downloadState: func(_ context.Context, block, _ ton.BlockIDExt, _ uint32) (DownloadedState, error) {
+				if !ready.Load() {
+					return nil, errors.New("peer unavailable without registry")
+				}
+				return newImmediateDownloadedStateWithArtifact(&storage.BlockState{Block: block, Cell: cell.BeginCell().EndCell()}), nil
+			},
+		}
+		syncer := NewSyncer(source, store, SyncerOptions{})
+		var err error
+		if resume {
+			savePendingMasterProgress(t, store, master, shard)
+			_, err = syncer.SyncCurrent(t.Context())
+		} else {
+			snapshot := blockStateSnapshot{state: testMasterState(t, master, shard), artifact: testServedBlockFull(master)}
+			if err := store.saveBlockState(t.Context(), snapshot.state); err != nil {
+				t.Fatal(err)
+			}
+			_, err = syncer.shardStatesStage(t.Context(), snapshot, nil)
+		}
+		if err != nil || !ready.Load() {
+			t.Fatalf("resume=%t, registry ready=%t, err=%v", resume, ready.Load(), err)
+		}
+	}
+}
+
 func TestSyncerReturnsShardDownloadError(t *testing.T) {
 	master := testStateBlock(-1, topShard, 10)
 	shard := testStateBlock(0, topShard, 11)
@@ -496,9 +533,15 @@ func TestSyncerSyncZeroStateCurrentStoresMasterAndShardZeroStates(t *testing.T) 
 	source := &fakeSource{
 		zeroBlock: &zero,
 		zeroStates: map[storage.BlockRootHash]*storage.BlockState{
-			storage.BlockKey(zero):  masterState,
-			storage.BlockKey(shard): shardState,
+			storage.BlockKey(zero): masterState,
 		},
+	}
+	source.initRegistry = func(state *storage.BlockState) {
+		if !state.Block.Equals(&zero) || state.Parsed == nil {
+			t.Fatal("wrong registry source for shard zerostate download")
+		}
+		// Only the peer learned from the masterchain zerostate serves this shard.
+		source.zeroStates[storage.BlockKey(shard)] = shardState
 	}
 	store := newTestStateStore()
 	staleProgressMaster := testStateBlock(-1, topShard, 100)
@@ -753,6 +796,7 @@ func testStateBlockHash(kind byte, workchain int32, shard int64, seqno uint32) [
 }
 
 type fakeSource struct {
+	initRegistry       func(*storage.BlockState)
 	mu                 sync.Mutex
 	master             ton.BlockIDExt
 	initBlock          *ton.BlockIDExt
@@ -769,6 +813,12 @@ type fakeSource struct {
 	downloadCount      map[storage.BlockRootHash]int
 	nextKeyBlockCalls  int
 	zeroStateCalls     int
+}
+
+func (f *fakeSource) InitRegistryAddresses(master *storage.BlockState) {
+	if f.initRegistry != nil {
+		f.initRegistry(master)
+	}
 }
 
 func (f *fakeSource) InitBlock(context.Context) (ton.BlockIDExt, error) {

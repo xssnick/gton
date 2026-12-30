@@ -24,6 +24,12 @@ type ProofDownload struct {
 	Link bool
 }
 
+// RegistryAddressSource is implemented by P2P sources that can use static
+// peer addresses from the masterchain to download the first shard snapshots.
+type RegistryAddressSource interface {
+	InitRegistryAddresses(master *storage.BlockState)
+}
+
 type Source interface {
 	InitBlock(ctx context.Context) (ton.BlockIDExt, error)
 	ZeroStateBlock(ctx context.Context) (ton.BlockIDExt, error)
