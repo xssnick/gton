@@ -324,6 +324,10 @@ func (a *testExternalMessageAdmission) AcceptExternalMessage(_ context.Context, 
 	return a.err
 }
 
+func (a *testExternalMessageAdmission) CheckExternalMessage(_ context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error) {
+	return event, nil
+}
+
 func (a *testExternalMessageAdmission) AcceptCheckedExternalMessage(_ context.Context, event ExternalMessageEvent) error {
 	a.events = append(a.events, event)
 	return a.err

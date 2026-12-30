@@ -152,15 +152,13 @@ type BlockBroadcasts struct {
 	queue        *boundedQueue[blockPublicationRequest]
 	certificates map[blockPublicationCertificateKey]blockPublicationCertificate
 
-	producersMu sync.Mutex
-	producers   uint32
-	signers     map[*blockProducerLease]PeerID
+	signersMu sync.Mutex
+	signers   map[*relaySignerLease]PeerID
 }
 
-type blockProducerLease struct {
+type relaySignerLease struct {
 	signer     overlay.BroadcastSigner
 	broadcasts *BlockBroadcasts
-	once       sync.Once
 }
 
 func newBlockBroadcasts(node *Node) *BlockBroadcasts {
@@ -175,72 +173,36 @@ func newBlockBroadcasts(node *Node) *BlockBroadcasts {
 	}
 }
 
-// RegisterPlumtreeProducer marks every public shard overlay as an original
-// sender while at least one local validator session is active. C++ derives the
-// role from membership in the total validator sets, not from a particular
-// shard assignment. The returned lease must be closed when the session stops;
-// overlapping sessions are reference-counted across rotations.
-func (b *BlockBroadcasts) RegisterPlumtreeProducer() io.Closer {
-	return b.registerProducer(nil)
-}
-
-// RegisterPlumtreeSigner associates an active validator signing key with
-// its producer lease. The public relay checks the current chain policy on
-// each publication, so validator-set rotation takes effect immediately.
+// RegisterPlumtreeSigner lends the public relay the signing key of an active
+// validator session until the returned lease is closed. The relay checks the
+// current chain policy on each publication, so validator-set rotation takes
+// effect immediately. The lease does not change overlay roles: as in C++, only
+// public rebroadcast makes a public overlay an original sender, so a validator
+// keeps receiving and forwarding there like any other node.
 func (b *BlockBroadcasts) RegisterPlumtreeSigner(signer overlay.BroadcastSigner) io.Closer {
-	return b.registerProducer(signer)
-}
+	lease := &relaySignerLease{broadcasts: b, signer: signer}
+	issuer, _ := peerIDFromED25519PublicKey(signer.PublicKey())
+	if issuer.IsZero() {
+		return lease
+	}
 
-func (b *BlockBroadcasts) registerProducer(signer overlay.BroadcastSigner) io.Closer {
-	lease := &blockProducerLease{broadcasts: b, signer: signer}
-	var issuer PeerID
-	if signer != nil {
-		issuer, _ = peerIDFromED25519PublicKey(signer.PublicKey())
+	b.signersMu.Lock()
+	if b.signers == nil {
+		b.signers = make(map[*relaySignerLease]PeerID)
 	}
-	b.producersMu.Lock()
-	b.producers++
-	if !issuer.IsZero() {
-		if b.signers == nil {
-			b.signers = make(map[*blockProducerLease]PeerID)
-		}
-		b.signers[lease] = issuer
-	}
-	b.producersMu.Unlock()
-	b.applyProducerRoles()
+	b.signers[lease] = issuer
+	b.signersMu.Unlock()
+
 	return lease
 }
 
-func (l *blockProducerLease) Close() error {
-	l.once.Do(func() {
-		l.broadcasts.releasePlumtreeProducer(l)
-	})
+func (l *relaySignerLease) Close() error {
+	b := l.broadcasts
+	b.signersMu.Lock()
+	delete(b.signers, l)
+	b.signersMu.Unlock()
+
 	return nil
-}
-
-func (b *BlockBroadcasts) releasePlumtreeProducer(lease *blockProducerLease) {
-	b.producersMu.Lock()
-	delete(b.signers, lease)
-	if b.producers > 0 {
-		b.producers--
-	}
-	b.producersMu.Unlock()
-	b.applyProducerRoles()
-}
-
-func (b *BlockBroadcasts) applyProducerRoles() {
-	for _, sub := range b.node.subscriptionsSnapshot() {
-		b.applyProducerRole(sub)
-	}
-}
-
-func (b *BlockBroadcasts) applyProducerRole(sub *overlaySubscription) {
-	if !sub.spec.tracksPlumtreeProducerRole() || sub.plumtree == nil {
-		return
-	}
-
-	b.producersMu.Lock()
-	sub.plumtree.engine.SetOriginalSender(b.producers > 0)
-	b.producersMu.Unlock()
 }
 
 // BlockBroadcasts returns the node-owned block publication capability.
@@ -910,13 +872,6 @@ func (b *BlockBroadcasts) fastSyncPublicationTarget(
 	if sub == nil || !sub.isActive() || sub.fastSync == nil ||
 		!sub.fastSync.spec.localValidator {
 		return nil, nil
-	}
-	if sub.fastSync.spec.plumtreeEnabled != plumtree {
-		return nil, fmt.Errorf(
-			"FastSync overlay Plumtree setting is %t, publication requires %t",
-			sub.fastSync.spec.plumtreeEnabled,
-			plumtree,
-		)
 	}
 	if plumtree && sub.plumtree == nil {
 		return nil, errors.New("FastSync Plumtree runtime is unavailable")

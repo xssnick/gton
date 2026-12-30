@@ -57,7 +57,7 @@ func newPlumtreeRuntime(sub *overlaySubscription) (*plumtreeRuntime, error) {
 		policySource = sub.fastSync
 	}
 
-	public := sub.spec.tracksPlumtreeProducerRole()
+	public := sub.spec.isPublicShard()
 	fanout := 0
 	if public && sub.node.publicRebroadcast {
 		fanout = sub.node.publicRebroadcastFanout

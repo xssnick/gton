@@ -331,19 +331,8 @@ func (spec *overlaySpec) relaysSimpleBroadcasts() bool {
 }
 
 // usesPlumtree reports whether a Plumtree runtime is built for this overlay.
-// Public overlays always support Plumtree. FastSync keeps its config-controlled
-// transport switch because it also changes overlay membership flags and legacy
-// two-step delivery.
 func (spec *overlaySpec) usesPlumtree() bool {
-	return spec.Kind == overlayKindPublicShard ||
-		spec.Kind == overlayKindFastSync && spec.FastSync.plumtreeEnabled
-}
-
-// tracksPlumtreeProducerRole reports that active validator sessions switch
-// this overlay between C++'s original-sender and receiver routing modes.
-// FastSync owns the same decision in its membership runtime instead.
-func (spec *overlaySpec) tracksPlumtreeProducerRole() bool {
-	return spec.Kind == overlayKindPublicShard
+	return spec.Kind == overlayKindPublicShard || spec.Kind == overlayKindFastSync
 }
 
 // usesTwoStepDelivery reports whether whole-roster overlay.broadcastTwostep is

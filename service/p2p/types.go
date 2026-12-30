@@ -228,7 +228,8 @@ type Options struct {
 	LiveBlockCache            *storage.LiveBlockCache
 	ExternalBroadcastCapacity ExternalBroadcastCapacityOptions
 	AllowDuplicateExternals   bool
-	// DisablePublicExternalMessages isolates configured validators and collators.
+	// DisablePublicExternalMessages suppresses public external messages even
+	// while the public network is active.
 	DisablePublicExternalMessages bool
 	PublicRebroadcast             bool
 	PublicRebroadcastFanout       int
@@ -338,6 +339,9 @@ type ExternalMessageEvent struct {
 
 type ExternalMessageAdmission interface {
 	AcceptExternalMessage(ctx context.Context, event ExternalMessageEvent) error
+	// CheckExternalMessage validates the message without admitting it and
+	// returns the event with its parsed form filled in.
+	CheckExternalMessage(ctx context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error)
 	AcceptCheckedExternalMessage(ctx context.Context, event ExternalMessageEvent) error
 }
 

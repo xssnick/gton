@@ -54,7 +54,29 @@ func newExternalMessageGateRunner(log zerolog.Logger, gate ExternalMessageGate) 
 }
 
 func (a *ExternalMessageAdmission) AcceptExternalMessage(ctx context.Context, event p2p.ExternalMessageEvent) error {
-	return acceptExternalMessage(ctx, event, a.checker, a.gate)
+	checked, err := a.CheckExternalMessage(ctx, event)
+	if err != nil {
+		return err
+	}
+
+	return a.AcceptCheckedExternalMessage(ctx, checked)
+}
+
+// CheckExternalMessage validates the message and returns its event with the
+// parsed root and header, ready for AcceptCheckedExternalMessage.
+func (a *ExternalMessageAdmission) CheckExternalMessage(ctx context.Context, event p2p.ExternalMessageEvent) (p2p.ExternalMessageEvent, error) {
+	if a.checker == nil {
+		return p2p.ExternalMessageEvent{}, errExternalMessageCheckerNotConfigured
+	}
+
+	result, err := checkExternalMessage(ctx, event, a.checker)
+	if err != nil {
+		return p2p.ExternalMessageEvent{}, err
+	}
+	event.Root = result.Root
+	event.Message = result.Message
+
+	return event, nil
 }
 
 func (a *ExternalMessageAdmission) AcceptCheckedExternalMessage(ctx context.Context, event p2p.ExternalMessageEvent) error {
@@ -64,25 +86,6 @@ func (a *ExternalMessageAdmission) AcceptCheckedExternalMessage(ctx context.Cont
 		SerializedSize: len(event.Body),
 		MessageRoot:    event.Root,
 		MessageParsed:  event.Message,
-	})
-}
-
-func acceptExternalMessage(ctx context.Context, event p2p.ExternalMessageEvent, checker ExternalMessageChecker, gate *externalMessageGateRunner) error {
-	if checker == nil {
-		return errExternalMessageCheckerNotConfigured
-	}
-
-	result, err := checkExternalMessage(ctx, event, checker)
-	if err != nil {
-		return err
-	}
-
-	return runExternalMessageGate(ctx, gate, ExternalMessageEvent{
-		IsLocal:        event.IsLocal,
-		Priority:       event.Priority,
-		SerializedSize: len(event.Body),
-		MessageRoot:    result.Root,
-		MessageParsed:  result.Message,
 	})
 }
 

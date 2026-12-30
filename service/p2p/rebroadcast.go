@@ -138,11 +138,11 @@ func planRebroadcast(kind string, payloadLen int) rebroadcastPlan {
 			return rebroadcastPlan{mode: rebroadcastModeSimple}
 		}
 		return rebroadcastPlan{mode: rebroadcastModeFEC, flags: overlay.BroadcastFlagAnySender}
-	case "tonNode.externalMessageBroadcast", "tonNode.ihrMessageBroadcast":
+	case "tonNode.externalMessageBroadcast":
 		if payloadLen <= ordinarySimpleBroadcastMaxSize {
 			return rebroadcastPlan{mode: rebroadcastModeSimple}
 		}
-		return rebroadcastPlan{mode: rebroadcastModeFEC}
+		return rebroadcastPlan{mode: rebroadcastModeFEC, flags: broadcastFlagFixedNeighbours}
 	default:
 		if payloadLen <= ordinarySimpleBroadcastMaxSize {
 			return rebroadcastPlan{mode: rebroadcastModeSimple}

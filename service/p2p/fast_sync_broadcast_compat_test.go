@@ -22,7 +22,7 @@ func TestFastSyncPlumtreeFlagPreservesOrdinaryShardDescriptions(t *testing.T) {
 				node: node,
 				spec: overlaySpec{Name: "fast-sync", Kind: overlayKindFastSync, ShortID: []byte{1, 2, 3}},
 				fastSync: &fastSyncOverlayRuntime{spec: fastSyncOverlaySpec{
-					localValidator: true, plumtreeEnabled: true,
+					localValidator: true,
 				}},
 				log: discardLogger(),
 			})
@@ -79,7 +79,7 @@ func TestFastSyncDeclinesPlumtreeBeforeEngineWork(t *testing.T) {
 	}
 }
 
-func TestFastSyncLegacyOverlaysDoNotDeclinePlumtreeInMemberFlags(t *testing.T) {
+func TestFastSyncOverlaysAlwaysRunPlumtree(t *testing.T) {
 	node := newTestNode(t)
 	node.zeroStateFileHash = make([]byte, 32)
 	if err := node.SetFastSyncOverlays(FastSyncState{
@@ -91,8 +91,12 @@ func TestFastSyncLegacyOverlaysDoNotDeclinePlumtreeInMemberFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, sub := range node.fastSyncSubscriptions {
-		if sub.fastSync.spec.permanentFlags != 0 || fastSyncLocalMemberFlags(sub.fastSync.spec.receivePlumtreeBroadcasts) != 0 {
-			t.Fatal("legacy FastSync overlay advertises a Plumtree decline flag")
+		if sub.plumtree == nil {
+			t.Fatal("FastSync overlay has no Plumtree runtime")
+		}
+		if sub.fastSync.spec.permanentFlags != overlayMemberDoNotReceivePlumtreeBroadcasts ||
+			fastSyncLocalMemberFlags(sub.fastSync.spec.receivePlumtreeBroadcasts) != overlayMemberDoNotReceivePlumtreeBroadcasts {
+			t.Fatal("validator does not advertise the Plumtree decline flag")
 		}
 	}
 }
@@ -196,10 +200,12 @@ func TestFastSyncExternalBroadcastRejectsInvalidAuthorityAndApplication(t *testi
 }
 
 func TestFastSyncExternalSendUsesOrdinaryDeliveryAndKeepsPublicIsolation(t *testing.T) {
-	for _, disabled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "ordinary node", true: "validator or collator"}[disabled], func(t *testing.T) {
+	for _, mode := range []string{"public", "isolated", "explicitly disabled"} {
+		t.Run(mode, func(t *testing.T) {
 			node, public := newSendExternalMessageTestNode(t)
-			node.disablePublicExternalMessages = disabled
+			node.validatorOrCollator = true
+			node.publicPaused.Store(mode == "isolated")
+			node.disablePublicExternalMessages = mode == "explicitly disabled"
 			publicPeer := testRebroadcastQueuePeer("public")
 			public.peers[publicPeer.id] = publicPeer
 			fastPeer := testRebroadcastQueuePeer("fast-sync")
@@ -217,23 +223,58 @@ func TestFastSyncExternalSendUsesOrdinaryDeliveryAndKeepsPublicIsolation(t *test
 			if !ok || req.simple == nil || req.fec != nil || fast.rebroadcastDelivery(req) != DeliverySimple {
 				t.Fatalf("FastSync external was not sent through ordinary simple broadcast: %+v", req)
 			}
-			if _, sent := publicPeer.localRebroadcastQueue.TryPop(); sent == disabled {
-				t.Fatalf("public send = %t with disablePublic=%t", sent, disabled)
+			if _, sent := publicPeer.localRebroadcastQueue.TryPop(); sent != (mode == "public") {
+				t.Fatalf("public send = %t in %s mode", sent, mode)
 			}
 		})
 	}
 }
 
 func TestFastSyncExternalSendWithoutMembershipStillAdmitsLocally(t *testing.T) {
-	node, _ := newSendExternalMessageTestNode(t)
-	node.disablePublicExternalMessages = true
+	node, public := newSendExternalMessageTestNode(t)
+	node.validatorOrCollator = true
+	node.publicPaused.Store(true)
 	admission := &testExternalMessageAdmission{}
 	node.externalMessageAdmission = admission
-	if err := sendTestExternalMessage(t, node, testExternalMessageBOC(t)); err != nil {
+	body := testExternalMessageBOC(t)
+	if err := sendTestExternalMessage(t, node, body); err != nil {
 		t.Fatal(err)
 	}
 	if len(admission.events) != 1 || !admission.events[0].IsLocal {
 		t.Fatal("isolated validator lost local admission while FastSync membership is unavailable")
+	}
+
+	node.publicPaused.Store(false)
+	peer := testRebroadcastQueuePeer("public")
+	public.peers[peer.id] = peer
+	if err := sendTestExternalMessage(t, node, body); err != nil {
+		t.Fatal(err)
+	}
+	if _, sent := peer.localRebroadcastQueue.TryPop(); !sent {
+		t.Fatal("validator did not resume public sends after isolation")
+	}
+}
+
+func TestFastSyncExternalIsolationDuringAdmission(t *testing.T) {
+	node, public := newSendExternalMessageTestNode(t)
+	peer := testRebroadcastQueuePeer("public")
+	public.peers[peer.id] = peer
+	body := testExternalMessageBOC(t)
+	parsed, err := parseExternalMessageData(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, err := node.externalMessageTargets(parsed.address, body)
+	if err != nil || len(targets) != 1 || targets[0].sub != public {
+		t.Fatalf("public targets = %v, %v", targets, err)
+	}
+
+	node.publicPaused.Store(true)
+	if err := node.enqueueExternalMessageTargets(targets, body, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, sent := peer.localRebroadcastQueue.TryPop(); sent || node.externalMessageSeen(targets[0].hash, time.Now()) {
+		t.Fatal("message was queued or marked sent after isolation")
 	}
 }
 
@@ -263,7 +304,7 @@ func newFastSyncExternalTestSubscription(t *testing.T) (*Node, *overlaySubscript
 		FastSyncValidator{ADNLID: node.localID},
 		FastSyncValidator{ADNLID: issuer.id},
 	)
-	if err := node.SetFastSyncOverlays(FastSyncState{Roster: roster, MasterchainPlumtreeEnabled: true}); err != nil {
+	if err := node.SetFastSyncOverlays(FastSyncState{Roster: roster}); err != nil {
 		t.Fatal(err)
 	}
 	sub := node.fastSyncSubscriptions[FastSyncShard{Workchain: -1, Shard: topShard}]
@@ -472,6 +513,10 @@ func (a *fastSyncRelayAdmission) AcceptExternalMessage(context.Context, External
 	return a.err
 }
 
+func (a *fastSyncRelayAdmission) CheckExternalMessage(_ context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error) {
+	return event, nil
+}
+
 func (a *fastSyncRelayAdmission) AcceptCheckedExternalMessage(ctx context.Context, event ExternalMessageEvent) error {
 	return a.AcceptExternalMessage(ctx, event)
 }
@@ -480,6 +525,7 @@ func attachFastSyncSimpleRelayTestPeer(sub *overlaySubscription, id PeerID) *tes
 	relay := &testSimpleRelayPeer{id: id.Bytes(), sent: make(chan tl.Serializable, 2)}
 	peer := testRebroadcastQueuePeer("native-relay")
 	peer.id = id
+	peer.fixedMember = sub.fastSync.permanent(id)
 	peer.broadcastPeer = relay
 	sub.mx.Lock()
 	sub.peers[id] = peer

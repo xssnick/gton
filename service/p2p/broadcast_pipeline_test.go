@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,7 +104,7 @@ func TestClassifyInvalidCompressedBlockBroadcastDoesNotWakeBeforeSignaturePreche
 				t.Fatalf("serialize broadcast: %v", err)
 			}
 
-			first := sub.classifyBroadcast(nil, tt.msg, payload, DeliverySimple, false, testPeerID("peer"))
+			first := sub.classifyBroadcast(nil, tt.msg, payload, DeliverySimple, true, testPeerID("peer"))
 			if first != nil {
 				t.Fatalf("invalid masterchain broadcast was accepted before signature precheck: %+v", first)
 			}
@@ -111,7 +112,7 @@ func TestClassifyInvalidCompressedBlockBroadcastDoesNotWakeBeforeSignaturePreche
 				t.Fatal("invalid masterchain broadcast should not wake before signature precheck")
 			}
 
-			second := sub.classifyBroadcast(nil, tt.msg, payload, DeliverySimple, false, testPeerID("peer"))
+			second := sub.classifyBroadcast(nil, tt.msg, payload, DeliverySimple, true, testPeerID("peer"))
 			if second != nil {
 				t.Fatalf("duplicate broadcast was accepted after fingerprint dedupe: %+v", second)
 			}
@@ -139,7 +140,7 @@ func TestClassifyBroadcastUsesPeerAsFECSourcePeerID(t *testing.T) {
 		},
 	}
 
-	accepted := sub.classifyBroadcast(peer, msg, []byte{0x01}, DeliveryFEC, false, PeerID{})
+	accepted := sub.classifyBroadcast(peer, msg, []byte{0x01}, DeliveryFEC, true, PeerID{})
 	if accepted == nil || accepted.event == nil {
 		t.Fatal("expected shard block broadcast event")
 	}
@@ -235,7 +236,7 @@ func TestClassifyDuplicateIdentifiedBroadcastDoesNotSerializePayload(t *testing.
 	node.deduper.Mark(broadcastFingerprint(sub.spec.ShortID, broadcastID), time.Now())
 	payload := newIdentifiedBroadcastPayload(make(chan struct{}), broadcastID)
 
-	result, err := sub.classifyBroadcastPayload(nil, msg, payload, DeliveryFEC, false, testPeerID("peer"))
+	result, err := sub.classifyBroadcastPayload(nil, msg, payload, DeliveryFEC, true, testPeerID("peer"))
 	if err != nil {
 		t.Fatalf("classify duplicate identified broadcast: %v", err)
 	}
@@ -274,7 +275,7 @@ func TestProcessedCandidateBroadcastSkipsDecodedPipeline(t *testing.T) {
 		msg,
 		newKnownIdentifiedBroadcastPayload(payload, bytes.Repeat([]byte{0x11}, 32)),
 		DeliveryFEC,
-		false,
+		true,
 		firstSource,
 	)
 	if err != nil {
@@ -294,7 +295,7 @@ func TestProcessedCandidateBroadcastSkipsDecodedPipeline(t *testing.T) {
 		msg,
 		newKnownIdentifiedBroadcastPayload(payload, bytes.Repeat([]byte{0x22}, 32)),
 		DeliveryTwoStep,
-		false,
+		true,
 		secondSource,
 	)
 	if err != nil {
@@ -438,7 +439,7 @@ func TestClassifyShardBlockBroadcastDropsWhenSignaturePrecheckFails(t *testing.T
 		},
 	}
 
-	accepted := sub.classifyBroadcast(nil, msg, []byte{0x01}, DeliveryFEC, false, testPeerID("peer"))
+	accepted := sub.classifyBroadcast(nil, msg, []byte{0x01}, DeliveryFEC, true, testPeerID("peer"))
 	if accepted != nil {
 		t.Fatalf("shard block broadcast with failed signature precheck was accepted: %+v", accepted)
 	}
@@ -446,7 +447,7 @@ func TestClassifyShardBlockBroadcastDropsWhenSignaturePrecheckFails(t *testing.T
 		t.Fatalf("dropped broadcast count = %d, want 1", got)
 	}
 
-	duplicate := sub.classifyBroadcast(nil, msg, []byte{0x01}, DeliveryFEC, false, testPeerID("peer"))
+	duplicate := sub.classifyBroadcast(nil, msg, []byte{0x01}, DeliveryFEC, true, testPeerID("peer"))
 	if duplicate != nil {
 		t.Fatalf("duplicate shard block broadcast was accepted: %+v", duplicate)
 	}
@@ -516,7 +517,7 @@ func TestHandleShardBroadcastRetryableSignatureFailureReturnsRetry(t *testing.T)
 			msg,
 			newKnownBroadcastPayload(payload),
 			DeliveryFEC,
-			false,
+			true,
 			testPeerID("retryable-source"),
 		)
 		if disposition != overlay.BroadcastDispositionRetry {
@@ -577,7 +578,7 @@ func TestHandleFullBlockRetryableSignatureFailureReturnsRetry(t *testing.T) {
 			msg,
 			newKnownBroadcastPayload(payload),
 			DeliveryFEC,
-			false,
+			true,
 			testPeerID("retryable-full-source"),
 		)
 		if disposition != overlay.BroadcastDispositionRetry {
@@ -609,7 +610,7 @@ func TestHandleShardBroadcastPermanentDropsReturnIgnore(t *testing.T) {
 		invalid,
 		newKnownBroadcastPayload([]byte{0x01}),
 		DeliverySimple,
-		false,
+		true,
 		sourceID,
 	); disposition != overlay.BroadcastDispositionIgnore {
 		t.Fatalf("invalid payload disposition=%v, want ignore", disposition)
@@ -631,7 +632,7 @@ func TestHandleShardBroadcastPermanentDropsReturnIgnore(t *testing.T) {
 		valid,
 		newKnownBroadcastPayload(payload),
 		DeliverySimple,
-		false,
+		true,
 		sourceID,
 	); disposition != overlay.BroadcastDispositionAcceptAndRelay {
 		t.Fatalf("first valid payload disposition=%v, want accept", disposition)
@@ -641,7 +642,7 @@ func TestHandleShardBroadcastPermanentDropsReturnIgnore(t *testing.T) {
 		valid,
 		newKnownBroadcastPayload(payload),
 		DeliverySimple,
-		false,
+		true,
 		sourceID,
 	); disposition != overlay.BroadcastDispositionIgnore {
 		t.Fatalf("seen payload disposition=%v, want ignore", disposition)
@@ -677,7 +678,7 @@ func TestAcceptedShardBlockBroadcastSkipsSameOverlayFECRebroadcast(t *testing.T)
 		t.Fatalf("serialize shard broadcast: %v", err)
 	}
 
-	accepted := sub.classifyBroadcast(source, msg, payload, DeliveryFEC, false, PeerID{})
+	accepted := sub.classifyBroadcast(source, msg, payload, DeliveryFEC, true, PeerID{})
 	if accepted == nil {
 		t.Fatal("expected shard block broadcast to be accepted")
 	}
@@ -702,7 +703,7 @@ func TestAcceptedShardBlockBroadcastSkipsSameOverlayFECRebroadcast(t *testing.T)
 		t.Fatalf("accepted broadcast count = %d, want 1", got)
 	}
 
-	duplicate := sub.classifyBroadcast(source, msg, payload, DeliveryFEC, false, PeerID{})
+	duplicate := sub.classifyBroadcast(source, msg, payload, DeliveryFEC, true, PeerID{})
 	if duplicate != nil {
 		t.Fatalf("duplicate shard block broadcast was accepted: %+v", duplicate)
 	}
@@ -931,7 +932,7 @@ func TestBlockCandidateDecodeFailureDropsBeforeRebroadcast(t *testing.T) {
 				t.Fatalf("serialize candidate broadcast: %v", err)
 			}
 
-			disposition := sub.handleOverlayBroadcastPayload(source, tt.msg, newKnownBroadcastPayload(payload), DeliverySimple, false, source.id)
+			disposition := sub.handleOverlayBroadcastPayload(source, tt.msg, newKnownBroadcastPayload(payload), DeliverySimple, true, source.id)
 			if disposition != overlay.BroadcastDispositionIgnore {
 				t.Fatalf("handle candidate broadcast disposition = %v, want ignore", disposition)
 			}
@@ -1025,7 +1026,7 @@ func TestCustomOverlayDropsSelfBroadcast(t *testing.T) {
 	}
 }
 
-func TestPublicOverlayAcceptsIHRBroadcast(t *testing.T) {
+func TestPublicOverlayAcceptsAuthorizedIHRBroadcast(t *testing.T) {
 	node := newTestNode(t)
 	sub := testOverlaySubscription(&overlaySubscription{
 		node: node,
@@ -1043,9 +1044,89 @@ func TestPublicOverlayAcceptsIHRBroadcast(t *testing.T) {
 		t.Fatalf("serialize ihr broadcast: %v", err)
 	}
 
-	accepted := sub.classifyBroadcast(nil, msg, payload, DeliverySimple, false, testPeerID("source"))
+	accepted := sub.classifyBroadcast(nil, msg, payload, DeliverySimple, true, testPeerID("source"))
 	if accepted == nil || accepted.rebroadcast == nil {
-		t.Fatal("expected public IHR broadcast to be accepted")
+		t.Fatal("expected authorized public IHR broadcast to be accepted")
+	}
+}
+
+func TestPublicOverlayDropsUnauthorizedNonExternalBroadcasts(t *testing.T) {
+	node := newTestNode(t)
+	sub := testOverlaySubscription(&overlaySubscription{
+		node: node,
+		spec: overlaySpec{Name: "basechain", Kind: overlayKindPublicShard, ShortID: []byte{0x01, 0x02, 0x03}},
+		log:  discardLogger(),
+	})
+	messages := map[string]any{
+		"tonNode.newBlockCandidateBroadcast": tonnodeapi.NewBlockCandidateBroadcast{},
+		"tonNode.newShardBlockBroadcast":     tonnodeapi.NewShardBlockBroadcast{},
+		"tonNode.ihrMessageBroadcast":        IhrMessageBroadcast{},
+	}
+	for kind, msg := range messages {
+		for _, delivery := range []Delivery{DeliverySimple, DeliveryFEC} {
+			if sub.classifyBroadcast(nil, msg, []byte{0x01}, delivery, false, testPeerID("stranger")) != nil {
+				t.Fatalf("unauthorized %s broadcast %s was accepted", delivery, kind)
+			}
+		}
+		if got := testBroadcastDropStatCount(node, "basechain", kind, "unauthorized_public_broadcast"); got != 2 {
+			t.Fatalf("%s drops = %d, want 2", kind, got)
+		}
+	}
+
+	external := tonnodeapi.NewExternalMessageBroadcast{Message: tonnodeapi.ExternalMessage{Data: testExternalMessageBOC(t)}}
+	payload, err := tl.Serialize(external, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.classifyBroadcast(nil, external, payload, DeliverySimple, false, testPeerID("stranger")) == nil {
+		t.Fatal("external message of an unauthorized source was dropped")
+	}
+}
+
+func TestPlumtreePolicyAuthorizesPublicReceivers(t *testing.T) {
+	node := newTestNode(t)
+	node.zeroStateFileHash = make([]byte, 32)
+	validator := newTestNode(t)
+	send := func(sub *overlaySubscription, data byte) uint64 {
+		t.Helper()
+		payload, err := tl.Serialize(IhrMessageBroadcast{Message: IhrMessage{Data: []byte{data}}}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message, err := validator.buildSimpleBroadcast(payload, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = sub.broadcastReceiver.HandleMessage(quicBroadcastSource{id: &validator.localID}, message)
+		if err != nil && !errors.Is(err, overlay.ErrBroadcastRejected) {
+			t.Fatal(err)
+		}
+		return testBroadcastDropStatCount(node, sub.spec.Name, "tonNode.ihrMessageBroadcast", "unauthorized_public_broadcast")
+	}
+
+	existing, err := node.subscriptionForBlock(testBlockID(0, topShard, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := send(existing, 1); got != 1 {
+		t.Fatalf("drops before the policy = %d, want 1", got)
+	}
+
+	node.SetPlumtreePolicy(NewPlumtreePolicy([]PeerID{validator.localID}))
+	if got := send(existing, 2); got != 1 {
+		t.Fatalf("existing overlay dropped a validator broadcast: %d drops", got)
+	}
+	created, err := node.subscriptionForBlock(testBlockID(-1, topShard, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := send(created, 3); got != 0 {
+		t.Fatalf("new overlay dropped a validator broadcast: %d drops", got)
+	}
+
+	node.SetPlumtreePolicy(NewPlumtreePolicy(nil))
+	if got := send(existing, 4); got != 2 {
+		t.Fatalf("drops after the policy was revoked = %d, want 2", got)
 	}
 }
 
@@ -1123,7 +1204,7 @@ func TestLegacyShardDescriptionIsAcceptedWithoutCrossOverlayFanout(t *testing.T)
 		t.Fatalf("serialize shard broadcast: %v", err)
 	}
 
-	accepted := publicSub.classifyBroadcast(nil, msg, payload, DeliveryFEC, false, testPeerID("remote"))
+	accepted := publicSub.classifyBroadcast(nil, msg, payload, DeliveryFEC, true, testPeerID("remote"))
 	if accepted == nil {
 		t.Fatal("expected public shard block broadcast to be accepted")
 	}
@@ -1293,7 +1374,7 @@ func TestPendingCompressedBroadcastRetriesAfterMissedReadyNotify(t *testing.T) {
 		t.Fatalf("serialize pending broadcast: %v", err)
 	}
 
-	result, err := sub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID("source"))
+	result, err := sub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID("source"))
 	if err != nil {
 		t.Fatalf("classify pending broadcast: %v", err)
 	}
@@ -1516,6 +1597,83 @@ func TestClassifyExternalMessageBroadcastLimitsPerAddress(t *testing.T) {
 	}
 }
 
+// gatedExternalMessageCheck holds every check until release is closed and then
+// fails it, except for the message it is told to accept.
+type gatedExternalMessageCheck struct {
+	testExternalMessageAdmission
+	valid   []byte
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (a *gatedExternalMessageCheck) CheckExternalMessage(_ context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error) {
+	if bytes.Equal(event.Body, a.valid) {
+		return event, nil
+	}
+	a.entered <- struct{}{}
+	<-a.release
+
+	return ExternalMessageEvent{}, errors.New("invalid external")
+}
+
+func TestClassifyExternalMessageBroadcastLimitIgnoresMessagesInCheck(t *testing.T) {
+	node := newTestNode(t)
+	valid := testExternalMessageBOCWithBody(t, uint64(extmsg.DefaultAddressLimit))
+	admission := &gatedExternalMessageCheck{
+		valid:   valid,
+		entered: make(chan struct{}, extmsg.DefaultAddressLimit),
+		release: make(chan struct{}),
+	}
+	node.externalMessageAdmission = admission
+	sub := testOverlaySubscription(&overlaySubscription{
+		node: node,
+		spec: overlaySpec{
+			Name:    "basechain",
+			ShortID: []byte{0x01, 0x02, 0x03},
+		},
+		log: discardLogger(),
+	})
+
+	var checks sync.WaitGroup
+	for i := 0; i < extmsg.DefaultAddressLimit; i++ {
+		msg := tonnodeapi.NewExternalMessageBroadcast{
+			Message: tonnodeapi.ExternalMessage{Data: testExternalMessageBOCWithBody(t, uint64(i))},
+		}
+		payload, err := tl.Serialize(msg, true)
+		if err != nil {
+			t.Fatalf("serialize external broadcast %d: %v", i, err)
+		}
+		checks.Go(func() {
+			if accepted := sub.classifyBroadcast(nil, msg, payload, DeliveryFEC, false, testPeerID("peer")); accepted != nil {
+				t.Errorf("invalid external broadcast was accepted: %+v", accepted)
+			}
+		})
+	}
+	defer checks.Wait()
+	defer close(admission.release)
+	for i := 0; i < extmsg.DefaultAddressLimit; i++ {
+		select {
+		case <-admission.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d messages reached the check", i)
+		}
+	}
+
+	msg := tonnodeapi.NewExternalMessageBroadcast{
+		Message: tonnodeapi.ExternalMessage{Data: valid},
+	}
+	payload, err := tl.Serialize(msg, true)
+	if err != nil {
+		t.Fatalf("serialize external broadcast: %v", err)
+	}
+	if accepted := sub.classifyBroadcast(nil, msg, payload, DeliveryFEC, false, testPeerID("peer")); accepted == nil {
+		t.Fatal("valid external broadcast was dropped while invalid ones to its address were in check")
+	}
+	if len(admission.events) != 1 || !bytes.Equal(admission.events[0].Body, valid) {
+		t.Fatalf("admitted %d messages, want only the valid one", len(admission.events))
+	}
+}
+
 func TestClassifyExternalMessageBroadcastSkipsOwnMessage(t *testing.T) {
 	node := newTestNode(t)
 	sub := testOverlaySubscription(&overlaySubscription{
@@ -1675,8 +1833,6 @@ func testExternalMessageBOCWithBody(t *testing.T, value uint64) []byte {
 func TestFastSyncDeclinedPlumtreeBroadcastsAreDropped(t *testing.T) {
 	node := newTestNode(t)
 
-	// receivePlumtreeBroadcasts is false only for a validator under plumtree, which is
-	// exactly when the member flags say DoNotReceivePlumtreeBroadcasts.
 	newSub := func(receivePlumtreeBroadcasts bool) *overlaySubscription {
 		return testOverlaySubscription(&overlaySubscription{
 			node: node,
@@ -1710,18 +1866,11 @@ func TestFastSyncDeclinedPlumtreeBroadcastsAreDropped(t *testing.T) {
 		t.Fatal("declined broadcast was serialized before being dropped")
 	}
 
-	// The gate is narrow: it asks the runtime, and a receiving overlay — which
-	// is every overlay that is not a plumtree validator, including one built
-	// from a zero-valued spec — never answers yes.
 	if !declined.fastSync.declinesPlumtreeBroadcasts() {
 		t.Fatal("a validator under plumtree must decline broadcasts")
 	}
 	if newSub(true).fastSync.declinesPlumtreeBroadcasts() {
 		t.Fatal("a receiving overlay must not decline broadcasts")
-	}
-	zeroValued := &fastSyncOverlayRuntime{}
-	if zeroValued.declinesPlumtreeBroadcasts() {
-		t.Fatal("a zero-valued runtime must read as receiving, not declining")
 	}
 }
 
@@ -1733,7 +1882,7 @@ func TestPublicCandidateBeforeProtectedCopyStillAllowsVerifiedPublicRelay(t *tes
 	})
 	protected := testOverlaySubscription(&overlaySubscription{
 		node: n, spec: overlaySpec{Name: "protected", Kind: overlayKindFastSync, ShortID: []byte{2}}, log: discardLogger(),
-		fastSync: &fastSyncOverlayRuntime{},
+		fastSync: &fastSyncOverlayRuntime{spec: fastSyncOverlaySpec{receivePlumtreeBroadcasts: true}},
 	})
 	block := testBlockFinalityCandidate(t, 88)
 	wire, err := serializeBlockCandidateBroadcast(BlockCandidatePublication{

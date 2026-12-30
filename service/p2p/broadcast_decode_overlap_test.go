@@ -184,7 +184,7 @@ func TestFullBlockBroadcastDecodeWaitsForSignatureCheck(t *testing.T) {
 
 	dispositions := make(chan overlay.BroadcastDisposition, 1)
 	go func() {
-		dispositions <- sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID("source"))
+		dispositions <- sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID("source"))
 	}()
 
 	select {
@@ -255,7 +255,7 @@ func TestFullBlockBroadcastSignatureFailureSkipsDecode(t *testing.T) {
 
 	dispositions := make(chan overlay.BroadcastDisposition, 1)
 	go func() {
-		dispositions <- sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID("source"))
+		dispositions <- sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID("source"))
 	}()
 
 	verifier.release <- errors.New("bad signatures")

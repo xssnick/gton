@@ -27,9 +27,8 @@ func TestPrivateNetworkFastSyncUsesConsensusIdentity(t *testing.T) {
 	}, nil)
 	node.SetMonitorMinSplitDepth(0, 1)
 	if err = node.SetFastSyncOverlays(FastSyncState{
-		Roster:                     roster,
-		Shards:                     []FastSyncShard{{Workchain: 0, Shard: 0x4000000000000000}},
-		MasterchainPlumtreeEnabled: true, ShardPlumtreeEnabled: true,
+		Roster: roster,
+		Shards: []FastSyncShard{{Workchain: 0, Shard: 0x4000000000000000}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,9 +93,8 @@ func TestPrivateNetworkFastSyncLoopbackRegistryAndBlockServing(t *testing.T) {
 	var publicKey FastSyncValidatorPublicKey
 	copy(publicKey[:], issuer.public.Key)
 	state := FastSyncState{
-		Roster:                     NewFastSyncValidatorRoster(nil, []FastSyncValidator{{PublicKey: publicKey, ADNLID: remote.localID}}, nil),
-		Registry:                   &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{private.localID: {}}},
-		MasterchainPlumtreeEnabled: true,
+		Roster:   NewFastSyncValidatorRoster(nil, []FastSyncValidator{{PublicKey: publicKey, ADNLID: remote.localID}}, nil),
+		Registry: &ProtectedOverlayRegistry{Authorized: map[PeerID]struct{}{private.localID: {}}},
 	}
 	for _, network := range []*Node{node, remote} {
 		if err := network.SetFastSyncOverlays(state); err != nil {

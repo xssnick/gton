@@ -103,7 +103,6 @@ func TestPublicPlumtreeFanoutAndEagerMTU(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := sub.plumtree.engine
-	e.SetOriginalSender(false)
 	if !e.isOriginalSender || e.localEagerLimit != 50 || sub.peerLimit() != 600 {
 		t.Fatal("rebroadcaster lost its configured public role")
 	}

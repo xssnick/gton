@@ -22,13 +22,11 @@ const fastSyncRandomPeersTimeout = 5 * time.Second
 // FastSyncState is the config and current shard set needed to reconcile
 // FastSync overlays after a masterchain state transition.
 type FastSyncState struct {
-	Roster                     FastSyncValidatorRoster
-	Registry                   *ProtectedOverlayRegistry
-	MasterchainUnixTime        uint32
-	PublicWarmupPeriod         time.Duration
-	Shards                     []FastSyncShard
-	MasterchainPlumtreeEnabled bool
-	ShardPlumtreeEnabled       bool
+	Roster              FastSyncValidatorRoster
+	Registry            *ProtectedOverlayRegistry
+	MasterchainUnixTime uint32
+	PublicWarmupPeriod  time.Duration
+	Shards              []FastSyncShard
 }
 
 type fastSyncOverlaySpec struct {
@@ -38,7 +36,6 @@ type fastSyncOverlaySpec struct {
 
 	localValidator            bool
 	receivePlumtreeBroadcasts bool
-	plumtreeEnabled           bool
 	permanentFlags            uint32
 }
 
@@ -113,7 +110,6 @@ func fastSyncLocalMemberFlags(receivePlumtreeBroadcasts bool) uint32 {
 func (r *fastSyncOverlayRuntime) matches(spec fastSyncOverlaySpec) bool {
 	return r.spec.localValidator == spec.localValidator &&
 		r.spec.receivePlumtreeBroadcasts == spec.receivePlumtreeBroadcasts &&
-		r.spec.plumtreeEnabled == spec.plumtreeEnabled &&
 		r.spec.permanentFlags == spec.permanentFlags
 }
 
@@ -128,7 +124,7 @@ func (r *fastSyncOverlayRuntime) permanent(id PeerID) bool {
 // declinesPlumtreeBroadcasts matches the local bit-1 member flag. Ordinary
 // simple/FEC and two-step broadcasts remain enabled for every overlay member.
 func (r *fastSyncOverlayRuntime) declinesPlumtreeBroadcasts() bool {
-	return r.spec.localValidator && !r.spec.receivePlumtreeBroadcasts
+	return !r.spec.receivePlumtreeBroadcasts
 }
 
 func (r *fastSyncOverlayRuntime) peerReceivesPlumtreeBroadcasts(id PeerID) bool {
@@ -329,15 +325,10 @@ func (n *Node) SetFastSyncOverlays(state FastSyncState) error {
 
 	desired := make(map[FastSyncShard]overlaySpec, len(desiredShards))
 	for _, shard := range desiredShards {
-		plumtreeEnabled := state.ShardPlumtreeEnabled
-		if shard.Workchain == -1 {
-			plumtreeEnabled = state.MasterchainPlumtreeEnabled
-		}
 		spec, err := n.buildFastSyncOverlaySpec(
 			state.Roster,
 			shard,
 			localValidator,
-			plumtreeEnabled,
 		)
 		if err != nil {
 			return err
@@ -397,8 +388,7 @@ func (n *Node) fastSyncDesiredShards(
 func (n *Node) buildFastSyncOverlaySpec(
 	roster FastSyncValidatorRoster,
 	shard FastSyncShard,
-	localValidator,
-	plumtreeEnabled bool,
+	localValidator bool,
 ) (overlaySpec, error) {
 	var zeroHash FastSyncFileHash
 	if len(n.chainNode().zeroStateFileHash) != len(zeroHash) {
@@ -421,22 +411,13 @@ func (n *Node) buildFastSyncOverlaySpec(
 		authorizedKeys[string(id[:])] = maxOverlayPayloadSize
 	}
 
-	receivePlumtreeBroadcasts := true
-	if plumtreeEnabled {
-		receivePlumtreeBroadcasts = !localValidator
-	}
-	permanentFlags := uint32(0)
-	if plumtreeEnabled {
-		permanentFlags = overlayMemberDoNotReceivePlumtreeBroadcasts
-	}
-
 	fastSyncSpec := fastSyncOverlaySpec{
-		roster:                    roster,
-		rosterFingerprint:         roster.Fingerprint(),
-		localValidator:            localValidator,
-		receivePlumtreeBroadcasts: receivePlumtreeBroadcasts,
-		plumtreeEnabled:           plumtreeEnabled,
-		permanentFlags:            permanentFlags,
+		roster:            roster,
+		rosterFingerprint: roster.Fingerprint(),
+		localValidator:    localValidator,
+		// A standalone collator may use a different transport from the full node.
+		receivePlumtreeBroadcasts: !localValidator && n.localID != n.chainNode().collatorADNLID,
+		permanentFlags:            overlayMemberDoNotReceivePlumtreeBroadcasts,
 	}
 	protoMajor := int32(shardchainProtoVersionMajor)
 	protoMinor := int32(shardchainProtoVersionMinor)
@@ -659,6 +640,7 @@ func (s *overlaySubscription) probeFastSyncPeerCapabilities(
 			Err(err).
 			Str("peer", peer.addr).
 			Msg("FastSync capabilities query failed")
+		s.dropUnprovenPeer(ctx, peer)
 		return false
 	}
 
@@ -707,16 +689,24 @@ func (s *overlaySubscription) exchangeFastSyncRandomPeers(
 	)
 	defer cancel()
 
+	startedAt := time.Now()
 	var response overlay.NodesV2
 	err = peer.queryTransport.Query(queryCtx, overlayPeerExchangeMaxAnswer,
 		overlay.GetRandomPeersV2{Peers: advertisement}, &response)
 	if err != nil {
+		s.handlePeerQueryFailure(peer, err)
 		s.log.Debug().
 			Err(err).
 			Str("peer", peer.addr).
 			Msg("FastSync random peer exchange failed")
 		return
 	}
+	// Capability pings cover validators only, so for every other member this
+	// answer is what brings it back after it was marked dead.
+	if peer.querySuccess(time.Since(startedAt)) {
+		s.peerPromoted(peer)
+	}
+
 	// A peer may configure nodes_to_send above our own reply size in cppnode.
 	s.learnFastSyncNodes(boundedAdvertisedNodes(response.Nodes), time.Now())
 }

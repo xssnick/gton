@@ -8,7 +8,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/xssnick/raptorq"
@@ -436,7 +435,7 @@ type plumtreeEngine struct {
 
 	budget            *plumtreeMemoryBudget
 	localID           PeerID
-	isOriginalSender  bool
+	isOriginalSender  bool // fixed for the engine's life, so it is read without mu
 	canOriginate      bool
 	localEagerLimit   int
 	rebroadcastFanout int
@@ -453,7 +452,6 @@ type plumtreeEngine struct {
 	slots           [plumtreeTreeSlots]plumtreeSlot
 	activities      map[PeerID]plumtreePeerActivity
 	simpleEager     sync.Map
-	originalRole    atomic.Bool
 	eagerMembership sync.Map // peer IDs with at least one eager tree, read by the roster without taking mu
 
 	fecStates    map[[sha256.Size]byte]*plumtreeFECState
@@ -531,7 +529,6 @@ func newPlumtreeEngine(
 		proven:            newPlumtreeRingSet[[sha256.Size]byte](plumtreeProvenLimit),
 		notFoundBody:      notFoundBody,
 	}
-	engine.originalRole.Store(config.IsOriginalSender)
 	return engine, nil
 }
 
@@ -566,38 +563,6 @@ func (e *plumtreeEngine) Close() {
 	e.proven = plumtreeRingSet[[sha256.Size]byte]{}
 	e.verdictScratch = plumtreeVerdictScratch{}
 	e.notFoundBody = nil
-}
-
-// SetOriginalSender updates the public-overlay role derived from an active
-// local validator session. C++ recreates the overlay when this role changes;
-// clearing the peer topology here gives the same routing transition without
-// discarding retained broadcast and repair state.
-func (e *plumtreeEngine) SetOriginalSender(original bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	original = original || e.rebroadcastFanout > 0
-	if e.closed || e.isOriginalSender == original {
-		return
-	}
-
-	e.isOriginalSender = original
-	e.originalRole.Store(original)
-	if e.stats != nil {
-		e.stats.original.Store(original)
-	}
-	e.localEagerLimit = plumtreeRegularEagerLimit
-	if original {
-		e.localEagerLimit = plumtreeOriginalEagerLimit
-	}
-
-	for i := range e.slots {
-		slot := &e.slots[i]
-		for len(slot.eager) > 0 {
-			e.removeEagerAtLocked(slot, len(slot.eager)-1)
-		}
-		slot.pending = nil
-	}
 }
 
 func (s *plumtreeSlot) hasEager(peer PeerID) bool {
@@ -690,7 +655,7 @@ func (e *plumtreeEngine) canReserveFeedbackLocked(
 }
 
 func (e *plumtreeEngine) acceptsEagerMTU(peer PeerID) bool {
-	return !e.originalRole.Load() && e.isEager(peer)
+	return !e.isOriginalSender && e.isEager(peer)
 }
 
 func (e *plumtreeEngine) isEager(peer PeerID) bool {

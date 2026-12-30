@@ -53,6 +53,10 @@ func (*runtimeExternalMessageAdmission) AcceptExternalMessage(context.Context, E
 	return nil
 }
 
+func (*runtimeExternalMessageAdmission) CheckExternalMessage(_ context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error) {
+	return event, nil
+}
+
 func (*runtimeExternalMessageAdmission) AcceptCheckedExternalMessage(context.Context, ExternalMessageEvent) error {
 	return nil
 }

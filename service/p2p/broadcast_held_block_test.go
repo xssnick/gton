@@ -115,7 +115,7 @@ func TestClassifyRelaysHeldShardBlockBroadcastWithoutDecode(t *testing.T) {
 			}
 			fingerprint := broadcastFingerprint(sub.spec.ShortID, payload)
 
-			result, err := sub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID("source"))
+			result, err := sub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID("source"))
 			if err != nil {
 				t.Fatalf("classify held block broadcast: %v", err)
 			}
@@ -151,7 +151,7 @@ func TestClassifyRelaysHeldShardBlockBroadcastWithoutDecode(t *testing.T) {
 
 			// the overlay relays the accepted payload; a replay of the same
 			// payload is a plain duplicate, not a second already_applied drop
-			if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID("source")); disposition != overlay.BroadcastDispositionIgnore {
+			if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID("source")); disposition != overlay.BroadcastDispositionIgnore {
 				t.Fatalf("replayed held block broadcast disposition = %v, want ignore", disposition)
 			}
 			if got := testBroadcastDropStatCount(node, "basechain", "tonNode.blockBroadcastCompressedV2", "seen"); got != 1 {
@@ -179,7 +179,7 @@ func TestClassifyDecodesUnknownShardBlockBroadcast(t *testing.T) {
 		t.Fatalf("serialize broadcast: %v", err)
 	}
 
-	if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID("source")); disposition != overlay.BroadcastDispositionAcceptAndRelay {
+	if disposition := sub.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID("source")); disposition != overlay.BroadcastDispositionAcceptAndRelay {
 		t.Fatalf("unknown block broadcast disposition = %v, want accept-and-relay", disposition)
 	}
 	if calls := verifier.calls.Load(); calls != 1 {
@@ -221,7 +221,7 @@ func TestClassifyDecodesUnknownShardBlockBroadcast(t *testing.T) {
 		},
 		log: discardLogger(),
 	})
-	if disposition := other.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliveryTwoStep, false, testPeerID("second")); disposition != overlay.BroadcastDispositionAcceptAndRelay {
+	if disposition := other.handleOverlayBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliveryTwoStep, true, testPeerID("second")); disposition != overlay.BroadcastDispositionAcceptAndRelay {
 		t.Fatalf("second copy disposition = %v, want accept-and-relay", disposition)
 	}
 	if calls := verifier.calls.Load(); calls != 1 {

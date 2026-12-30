@@ -98,6 +98,9 @@ func (n *Node) newOverlaySubscriptionWithPrivate(
 	if len(spec.AuthorizedKeys) > 0 {
 		receiver.SetAuthorizedKeys(spec.AuthorizedKeys)
 	}
+	if spec.servesPublicIngress() {
+		receiver.SetAuthorizedKeys(n.plumtreePolicy.Load().receiverKeys())
+	}
 
 	if spec.usesFastSyncRoster() {
 		sub.fastSync, err = newFastSyncOverlayRuntime(

@@ -80,7 +80,7 @@ func TestOffloadedBroadcastDecodeDeliversEventAndCachesResult(t *testing.T) {
 	}
 
 	// first delivery: signatures verified synchronously, decode offloaded
-	result, err := firstSub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, false, testPeerID("first"))
+	result, err := firstSub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliverySimple, true, testPeerID("first"))
 	if err != nil {
 		t.Fatalf("classify first delivery: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestOffloadedBroadcastDecodeDeliversEventAndCachesResult(t *testing.T) {
 	// second delivery of the same block on another overlay has a different
 	// fingerprint, but the processed marker keeps it relay-only instead of
 	// enqueueing the same application event again
-	result, err = secondSub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliveryTwoStep, false, testPeerID("second"))
+	result, err = secondSub.classifyBroadcastPayload(nil, msg, newKnownBroadcastPayload(payload), DeliveryTwoStep, true, testPeerID("second"))
 	if err != nil {
 		t.Fatalf("classify second delivery: %v", err)
 	}

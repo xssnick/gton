@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xssnick/gton/internal/extmsg"
+	sharddomain "github.com/xssnick/gton/service/shard"
 	"github.com/xssnick/tonutils-go/address"
 	tonnodeapi "github.com/xssnick/tonutils-go/adnl/node"
 	"github.com/xssnick/tonutils-go/tl"
@@ -75,14 +76,6 @@ func (n *Node) sendExternalMessage(ctx context.Context, data []byte, addrKey ext
 		Root:     root,
 		Message:  msg,
 	}
-	if len(targets) == 0 {
-		// A configured validator/collator may be between FastSync memberships.
-		// Public isolation must not prevent local pool admission in that gap.
-		if checked {
-			return n.acceptCheckedExternalMessage(ctx, ev)
-		}
-		return n.acceptExternalMessage(ctx, ev)
-	}
 
 	pending := make([]externalMessageTarget, 0, len(targets))
 	for _, target := range targets {
@@ -92,7 +85,14 @@ func (n *Node) sendExternalMessage(ctx context.Context, data []byte, addrKey ext
 		pending = append(pending, target)
 	}
 	if len(pending) == 0 {
-		return nil
+		// A configured validator/collator may be between FastSync memberships.
+		// Public isolation must not prevent local pool admission in that gap.
+		// Neither may broadcast deduplication: the copy seen on every target can
+		// be one this node rejected, for example before the account state caught up.
+		if checked {
+			return n.acceptCheckedExternalMessage(ctx, ev)
+		}
+		return n.acceptExternalMessage(ctx, ev)
 	}
 
 	// The address limit and the broadcast capacity are taken before admission:
@@ -141,6 +141,13 @@ func (n *Node) acceptExternalMessage(ctx context.Context, event ExternalMessageE
 	return n.externalMessageAdmission.AcceptExternalMessage(ctx, event)
 }
 
+func (n *Node) checkExternalMessage(ctx context.Context, event ExternalMessageEvent) (ExternalMessageEvent, error) {
+	if n.externalMessageAdmission == nil {
+		return event, nil
+	}
+	return n.externalMessageAdmission.CheckExternalMessage(ctx, event)
+}
+
 func (n *Node) externalMessageSeen(hash string, now time.Time) bool {
 	return n.processedExternalMessages.Seen(hash, now) || n.myExternalMessages.Seen(hash, now)
 }
@@ -158,8 +165,15 @@ type externalMessageTarget struct {
 }
 
 func (n *Node) enqueueExternalMessageTargets(targets []externalMessageTarget, payload []byte, now time.Time) error {
+	available := len(targets)
 	queued := 0
 	for _, target := range targets {
+		// Isolation may have started while admission or the pacer was waiting.
+		// Losing the last public route still leaves the local admission valid.
+		if target.sub.publicOverlayPaused() {
+			available--
+			continue
+		}
 		req := rebroadcastRequest{
 			subscription: target.sub,
 			kind:         "tonNode.externalMessageBroadcast",
@@ -172,7 +186,7 @@ func (n *Node) enqueueExternalMessageTargets(targets []externalMessageTarget, pa
 		n.myExternalMessages.Mark(target.hash, now)
 		queued++
 	}
-	if queued == 0 {
+	if queued == 0 && available != 0 {
 		return errors.New("local external message rebroadcast queues are full")
 	}
 	return nil
@@ -220,7 +234,10 @@ func (n *Node) externalMessageTargets(addrKey extmsg.AddressKey, data []byte) ([
 	}
 
 	if !skipPublic && !n.disablePublicExternalMessages {
-		sub, err := n.subscriptionForWorkchain(addrKey.Workchain)
+		sub, err := n.publicExternalMessageSubscription(addrKey)
+		if errors.Is(err, errOverlayInactive) {
+			return targets, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -230,6 +247,49 @@ func (n *Node) externalMessageTargets(addrKey extmsg.AddressKey, data []byte) ([
 		})
 	}
 	return targets, nil
+}
+
+// publicExternalMessageSubscription selects the overlay of the destination shard
+// at the monitored depth. While the workchain is split less than that depth, no
+// node monitoring it joins such an overlay, so the message goes to the closest
+// joined parent, as in FullNodeImpl::get_shard_overlay_actor.
+func (n *Node) publicExternalMessageSubscription(addrKey extmsg.AddressKey) (*overlaySubscription, error) {
+	block, err := n.overlayBlockForDownload(ton.BlockIDExt{
+		Workchain: addrKey.Workchain,
+		Shard:     externalMessageLeafShard(addrKey),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	for block.Shard != topShard {
+		joined, err := n.shardOverlayJoined(block.Workchain, block.Shard)
+		if err != nil {
+			return nil, err
+		}
+		if joined {
+			break
+		}
+
+		block.Shard, err = sharddomain.Parent(block.Shard)
+		if err != nil {
+			return nil, fmt.Errorf("parent of external message shard: %w", err)
+		}
+	}
+	return n.subscriptionForOverlayBlock(block)
+}
+
+func (n *Node) shardOverlayJoined(workchain int32, shard int64) (bool, error) {
+	spec, err := buildOverlaySpec(n.zeroStateFileHash, workchain, shard, overlayName(workchain, shard))
+	if err != nil {
+		return false, fmt.Errorf("build external message overlay: %w", err)
+	}
+
+	n.subscriptionsMx.RLock()
+	sub := n.subscriptions[overlaySpecKey(spec)]
+	n.subscriptionsMx.RUnlock()
+
+	return sub != nil && sub.isActive(), nil
 }
 
 func (n *Node) customExternalMessageTargets(addrKey extmsg.AddressKey, data []byte) ([]externalMessageTarget, bool) {
@@ -259,25 +319,6 @@ func (n *Node) customExternalMessageTargets(addrKey extmsg.AddressKey, data []by
 
 func externalMessageLeafShard(key extmsg.AddressKey) int64 {
 	return int64(binary.BigEndian.Uint64(key.Account[:8]) | 1)
-}
-
-func (n *Node) subscriptionForWorkchain(workchain int32) (*overlaySubscription, error) {
-	if len(n.zeroStateFileHash) == 0 {
-		return nil, errors.New("node is not started")
-	}
-
-	spec, err := buildOverlaySpec(n.zeroStateFileHash, workchain, topShard, overlayName(workchain, topShard))
-	if err != nil {
-		return nil, err
-	}
-
-	sub, err := n.getOrCreateSubscription(spec)
-	if err != nil {
-		return nil, err
-	}
-	sub.setActive(true, time.Time{})
-	n.startSubscription(sub)
-	return sub, nil
 }
 
 type parsedExternalMessage struct {

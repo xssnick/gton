@@ -229,6 +229,15 @@ func (s *overlaySubscription) classifyBroadcastPayload(peer *overlayPeer, msg an
 		}
 	}
 
+	// An unauthorized source may send only external messages here: the reference
+	// check_broadcast parses nothing else. Plumtree has its own source policy.
+	if s.spec.servesPublicIngress() && !trusted && (delivery == DeliverySimple || delivery == DeliveryFEC) {
+		if _, external := msg.(tonnodeapi.NewExternalMessageBroadcast); !external {
+			s.node.chainNode().noteBroadcastDrop(s.spec.Name, broadcastKindLabel(msg), "unauthorized_public_broadcast")
+			return ignoredBroadcastResult(), nil
+		}
+	}
+
 	if sourcePeerID.IsZero() && peer != nil {
 		sourcePeerID = peer.id
 	}
@@ -349,16 +358,27 @@ func (s *overlaySubscription) classifyBroadcastPayload(peer *overlayPeer, msg an
 			return ignoredBroadcastResult(), nil
 		}
 		addrKey := parsed.address
-		if err = s.node.chainNode().addExternalMessageAddressLimit(addrKey, now); err != nil {
-			s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "address_rate_limited")
-			return ignoredBroadcastResult(), nil
-		}
-		if err = s.node.chainNode().acceptExternalMessage(s.node.chainNode().runCtx, ExternalMessageEvent{
+		checked, err := s.node.chainNode().checkExternalMessage(s.node.chainNode().runCtx, ExternalMessageEvent{
 			Priority: priority,
 			Body:     data.Message.Data,
 			Root:     parsed.root,
 			Message:  parsed.message,
-		}); err != nil {
+		})
+		if err != nil {
+			s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "external_message_rejected")
+			return ignoredBroadcastResult(), nil
+		}
+
+		// Only a message that passed its check may use up the address limit.
+		// Otherwise invalid messages in check at the same moment would crowd out
+		// a valid one to the same address. The slot is dated after the check,
+		// which can take a while.
+		now = time.Now()
+		if err = s.node.chainNode().addExternalMessageAddressLimit(addrKey, now); err != nil {
+			s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "address_rate_limited")
+			return ignoredBroadcastResult(), nil
+		}
+		if err = s.node.chainNode().acceptCheckedExternalMessage(s.node.chainNode().runCtx, checked); err != nil {
 			s.node.chainNode().externalMessageLimiter.Remove(addrKey, now)
 			s.node.chainNode().noteBroadcastDrop(s.spec.Name, kind, "external_message_rejected")
 			return ignoredBroadcastResult(), nil

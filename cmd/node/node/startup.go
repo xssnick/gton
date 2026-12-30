@@ -489,7 +489,6 @@ func runConfiguredNode(startOpts startupOptions, cfg nodeconfig.Config, extensio
 
 	if localValidator != nil || standaloneCollator != nil {
 		runOpts.RetainMasterchainHistory = true
-		runOpts.P2P.DisablePublicExternalMessages = !runOpts.P2P.PublicRebroadcast
 		runOpts.P2P.ValidatorOrCollator = true
 		if standaloneCollator != nil {
 			runOpts.P2P.CollatorADNLID = collationIdentity.keyID

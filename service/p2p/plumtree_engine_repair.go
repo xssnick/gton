@@ -25,11 +25,7 @@ func (e *plumtreeEngine) HandleIHave(
 	message BroadcastPlumtreeIHave,
 ) (plumtreeActions, error) {
 	// First, as in C++: an original sender drops IHAVEs without validating them.
-	// The producer lease flips the role while QUIC handlers run, hence the lock.
-	e.mu.Lock()
-	isOriginalSender := e.isOriginalSender
-	e.mu.Unlock()
-	if isOriginalSender {
+	if e.isOriginalSender {
 		return plumtreeActions{}, nil
 	}
 
@@ -178,12 +174,6 @@ func (e *plumtreeEngine) ignoreIHaveLocked(
 	key plumtreePartKey,
 	from PeerID,
 ) bool {
-	// Again under the lock that records the IHAVE: the role can flip while the
-	// signature is verified off the lock, and a record made after the switch
-	// would find the slots cleared and ask for a repair at once.
-	if e.isOriginalSender {
-		return true
-	}
 	if e.isSettledBroadcastLocked(key.broadcastID) {
 		return true
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/xssnick/gton/service/p2p"
 	"github.com/xssnick/gton/service/registry"
 	state2 "github.com/xssnick/gton/service/state"
@@ -55,7 +56,13 @@ func (s *SyncCoordinator) rememberMasterState(ctx context.Context, state *storag
 	}
 
 	s.rememberAppliedMasterCompressedState(state)
-	s.updateP2PShardOverlays(ctx, state, block, nil)
+	// A root-only restore also needs the header for the monitor depth.
+	if state.Parsed == nil {
+		state = masterStateForOverlays(state, &s.log)
+	}
+	if s.updateP2PMonitorMinSplitDepth(state) {
+		s.reconcileP2PShardOverlays(ctx, state, block, nil)
+	}
 }
 
 // rememberAppliedMasterCompressedState publishes a freshly applied masterchain
@@ -263,11 +270,22 @@ func (s *SyncCoordinator) cachedMonitorMinSplitDepth(state *storage.BlockState, 
 	return depth, nil
 }
 
-func (s *SyncCoordinator) updateP2PShardOverlays(ctx context.Context, state *storage.BlockState, block *PreparedBlock, shardTargets []ton.BlockIDExt) {
-	if !s.updateP2PMonitorMinSplitDepth(state) {
-		return
+// Apply and checkpoint restore use ParseStateProof, which omits the accounts
+// dictionary. Open it from this exact master root without mutating the header
+// shared with the apply loop and the state caches.
+func masterStateForOverlays(state *storage.BlockState, log *zerolog.Logger) *storage.BlockState {
+	if state.Cell == nil || (state.Parsed != nil && state.Parsed.Accounts.ShardAccounts != nil) {
+		return state
 	}
-	s.reconcileP2PShardOverlays(ctx, state, block, shardTargets)
+
+	master, err := storage.ParseStateCell(&state.Block, state.Cell, nil, state.StateRootHash, nil)
+	if err != nil {
+		// The proof header can still drive public overlays without a registry.
+		log.Warn().Err(err).Stringer("masterchain", storage.BlockRef(state.Block)).
+			Msg("failed to load masterchain accounts for validator registry")
+		return state
+	}
+	return master
 }
 
 // updateP2PMonitorMinSplitDepth is the cheap half of the overlay update: on
@@ -305,6 +323,7 @@ func (s *SyncCoordinator) reconcileP2PShardOverlays(ctx context.Context, state *
 	}
 	s.shardOverlayReconciledSeqno = state.Block.SeqNo
 
+	state = masterStateForOverlays(state, &s.log)
 	shards, err := s.masterBlockShardTargets(ctx, state, block, shardTargets)
 	if err != nil {
 		s.log.Debug().
@@ -359,23 +378,24 @@ func (s *SyncCoordinator) reconcileP2PShardOverlays(ctx context.Context, state *
 		s.protectedRegistryHash = cell.Hash{}
 		parsedRegistry = nil
 	}
-	if s.registryWatcher != nil && state.Parsed != nil {
-		s.registryWatcher.Observe(state.Parsed, parsedRegistry)
-	}
 	err = s.node.SetFastSyncOverlays(p2p.FastSyncState{
-		Registry:                   s.protectedRegistry,
-		MasterchainUnixTime:        masterchainTime,
-		PublicWarmupPeriod:         config.fastSync.publicWarmupPeriod,
-		Roster:                     config.fastSync.roster,
-		Shards:                     fastSyncShards,
-		MasterchainPlumtreeEnabled: config.fastSync.plumtreeEnabled(-1),
-		ShardPlumtreeEnabled:       config.fastSync.plumtreeEnabled(0),
+		Registry:            s.protectedRegistry,
+		MasterchainUnixTime: masterchainTime,
+		PublicWarmupPeriod:  config.fastSync.publicWarmupPeriod,
+		Roster:              config.fastSync.roster,
+		Shards:              fastSyncShards,
 	})
 	if err != nil {
 		s.log.Debug().
 			Err(err).
 			Str("masterchain", storage.FormatBlockRef(state.Block)).
 			Msg("failed to update FastSync overlays")
+	}
+
+	// The first address update can be sent as soon as Observe wakes the
+	// watcher. Install this block's protected routes before it picks targets.
+	if s.registryWatcher != nil && state.Parsed != nil {
+		s.registryWatcher.Observe(state.Parsed, parsedRegistry)
 	}
 }
 
@@ -393,6 +413,16 @@ func (s *SyncCoordinator) updateProtectedRegistry(state *registry.State) error {
 		return nil
 	}
 
+	view, err := protectedRegistryView(state, &s.log)
+	if err != nil {
+		return err
+	}
+	s.protectedRegistryHash = hash
+	s.protectedRegistry = view
+	return nil
+}
+
+func protectedRegistryView(state *registry.State, log *zerolog.Logger) (*p2p.ProtectedOverlayRegistry, error) {
 	view := &p2p.ProtectedOverlayRegistry{
 		Authorized: make(map[p2p.PeerID]struct{}),
 		Addresses:  make(map[p2p.PeerID]p2p.RegistryNode),
@@ -407,18 +437,16 @@ func (s *SyncCoordinator) updateProtectedRegistry(state *registry.State) error {
 		peer, err := registry.DecodeADNLNode(id, node.ADNLNode)
 		if err != nil {
 			// An invalid optional address does not revoke the on-chain role.
-			s.log.Warn().Err(err).Hex("adnl_id", id[:]).Msg("skipping invalid registry address")
+			log.Warn().Err(err).Hex("adnl_id", id[:]).Msg("skipping invalid registry address")
 			return nil
 		}
 		view.Addresses[id] = p2p.RegistryNode{PublicKey: peer.ID.(keys.PublicKeyED25519).Key, Addresses: peer.AddrList}
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	s.protectedRegistryHash = hash
-	s.protectedRegistry = view
-	return nil
+	return view, nil
 }
 
 type masterShardOverlayUpdate struct {
