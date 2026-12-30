@@ -419,6 +419,29 @@ func TestBlockAccepterRejectsShardTopLongerThanEightProofs(t *testing.T) {
 	}
 }
 
+// The same distance measured from a registry older than the masterchain block
+// the shard block refers to says only that the view is behind.
+func TestBlockAccepterWaitsForReferencedMasterchain(t *testing.T) {
+	base := newAcceptanceTestFixture(t, groups.ShardID{Workchain: 0, Shard: sharddomain.Root})
+	view := base.view(t)
+	view.Registered[0].Block.SeqNo = 1
+	view.MasterchainBlock.SeqNo--
+	long := acceptanceTestSuccessorFixture(t, base, 10, acceptanceTestBlockID(
+		base.config.Shard,
+		9,
+		0x91,
+	))
+	accepter, err := newAcceptanceTestAccepter(base, &acceptanceTestNode{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = accepter.acceptForTest(t.Context(), long.acceptance(simplex.VoteFinalize, false), acceptanceTestViewResolver(view))
+	if !errors.Is(err, ErrBlockNotReady) {
+		t.Fatalf("acceptance against an older masterchain view = %v, want ErrBlockNotReady", err)
+	}
+}
+
 func TestBlockAccepterBuildsShardTopAcrossSplitAndMerge(t *testing.T) {
 	left, err := sharddomain.Child(sharddomain.Root, true)
 	if err != nil {

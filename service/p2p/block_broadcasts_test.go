@@ -113,7 +113,7 @@ func TestBlockBroadcastsCachesTrustedCandidateAsColdPayloadWithoutPublishing(t *
 
 	node.BlockBroadcasts().cacheTrustedCandidate(trusted)
 
-	key := tnstore.BlockKey(candidate.ID)
+	key := newBlockIDFullKey(candidate.ID)
 	node.blockFinalityCache.mu.Lock()
 	finalityCandidate := node.blockFinalityCache.candidates[key]
 	node.blockFinalityCache.mu.Unlock()
@@ -150,7 +150,7 @@ func TestBlockBroadcastsRejectsAbsentTrustedCandidate(t *testing.T) {
 	}
 	node.BlockBroadcasts().cacheTrustedCandidate(TrustedBlockCandidate{})
 
-	key := tnstore.BlockKey(candidate.ID)
+	key := newBlockIDFullKey(candidate.ID)
 	node.blockFinalityCache.mu.Lock()
 	finalityCandidate := node.blockFinalityCache.candidates[key]
 	node.blockFinalityCache.mu.Unlock()
@@ -178,7 +178,7 @@ func TestBlockBroadcastsRejectsInvalidRawTrustedCandidate(t *testing.T) {
 
 	node.BlockBroadcasts().cacheTrustedCandidate(trusted)
 
-	key := tnstore.BlockKey(candidate.ID)
+	key := newBlockIDFullKey(candidate.ID)
 	node.blockFinalityCache.mu.Lock()
 	_, found := node.blockFinalityCache.candidates[key]
 	node.blockFinalityCache.mu.Unlock()

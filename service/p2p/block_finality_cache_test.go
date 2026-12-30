@@ -78,6 +78,46 @@ func TestBlockFinalityCacheAssemblesShardBlockInBothOrders(t *testing.T) {
 	}
 }
 
+// Another serialization of a block has its root hash and a different file hash.
+// It must neither displace the genuine candidate nor use up its finality.
+func TestBlockFinalityCacheIgnoresOtherSerialization(t *testing.T) {
+	now := time.Unix(1700000005, 0)
+	for _, finalityFirst := range []bool{false, true} {
+		cache := newBlockFinalityCache(time.Minute, 1<<20, 16)
+		genuine := testBlockFinalityCandidate(t, 312)
+		altered := genuine
+		altered.ID.FileHash = bytes.Repeat([]byte{0xEE}, 32)
+		finality := testShardBlockFinality(genuine.ID)
+
+		candidates := []DownloadedBlock{genuine, altered}
+		var assembled []DownloadedBlock
+		if finalityFirst {
+			candidates = []DownloadedBlock{altered, genuine}
+			blocks, err := cache.StoreFinality(finality, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assembled = append(assembled, blocks...)
+		}
+		for _, candidate := range candidates {
+			blocks, err := cache.StoreCandidate(candidate, now)
+			if err != nil {
+				t.Fatalf("finality first %t: %v", finalityFirst, err)
+			}
+			assembled = append(assembled, blocks...)
+		}
+		if !finalityFirst {
+			blocks, err := cache.StoreFinality(finality, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assembled = append(assembled, blocks...)
+		}
+
+		requireAssembledShardFinalityBlock(t, genuine, finality, assembled)
+	}
+}
+
 func TestBlockFinalityCacheAssemblesMasterchainBlock(t *testing.T) {
 	cache := newBlockFinalityCache(time.Minute, 1<<20, 16)
 	candidate := testMasterchainBlockFinalityCandidate(t)
@@ -145,13 +185,13 @@ func TestBlockFinalityCacheEvictsOldestEntry(t *testing.T) {
 	if cache.order.Len() != 2 {
 		t.Fatalf("cache order len = %d, want 2", cache.order.Len())
 	}
-	if cache.candidates[tnstore.BlockKey(first.ID)] != nil {
+	if cache.candidates[newBlockIDFullKey(first.ID)] != nil {
 		t.Fatal("oldest candidate was not evicted")
 	}
-	if cache.finalities[tnstore.BlockKey(second.ID)] == nil {
+	if cache.finalities[newBlockIDFullKey(second.ID)] == nil {
 		t.Fatal("newer finality was evicted")
 	}
-	if cache.candidates[tnstore.BlockKey(third.ID)] == nil {
+	if cache.candidates[newBlockIDFullKey(third.ID)] == nil {
 		t.Fatal("newest candidate was evicted")
 	}
 }

@@ -144,6 +144,18 @@ func (a *BlockAccepter) buildShardTopDescription(
 	if err != nil {
 		return err
 	}
+	// A registry older than the block's own masterchain reference may lag its
+	// shard topology or sit more than eight blocks behind, and neither says
+	// anything about the block. Judge it only against a view that has caught up.
+	if reference := prepared.link.header.MasterRef.SeqNo; reference > view.MasterchainBlock.SeqNo {
+		return fmt.Errorf(
+			"%w: masterchain reference %d is ahead of view %d",
+			ErrBlockNotReady,
+			reference,
+			view.MasterchainBlock.SeqNo,
+		)
+	}
+
 	anchor, err := resolveBlockAcceptanceAnchor(a.shard, view)
 	if err != nil {
 		return err

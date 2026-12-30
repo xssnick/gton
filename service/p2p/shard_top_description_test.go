@@ -2,9 +2,14 @@ package p2p
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"math"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/xssnick/gton/service/blockproof"
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
@@ -196,5 +201,71 @@ func TestParseShardTopBlockDescriptionTreatsCatchainAsUint32BitPattern(t *testin
 	}
 	if !strings.Contains(err.Error(), "check shard top block description proof") {
 		t.Fatalf("parser did not advance past the matching high-bit catchain seqno: %v", err)
+	}
+}
+
+type shardTopProofFixture struct {
+	Block struct {
+		Seqno     uint32
+		Workchain int32
+	}
+	Data []byte `json:"block_boc_base64"`
+}
+
+// The reference accepts a proof link that prunes BlockExtra and names a zero
+// creator for it.
+func TestShardDescriptionProofChainAcceptsPrunedBlockExtra(t *testing.T) {
+	raw, err := os.ReadFile("../validator/collator/testdata/tvm_replay_fat_block_66519406.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture shardTopProofFixture
+	if err = json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	root, err := cell.FromBOC(fixture.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var block tlb.Block
+	if err = tlb.LoadFromCell(&block, root.MustBeginParse()); err != nil {
+		t.Fatal(err)
+	}
+	fileHash := sha256.Sum256(fixture.Data)
+	id := ton.BlockIDExt{
+		Workchain: fixture.Block.Workchain,
+		Shard:     topShard,
+		SeqNo:     fixture.Block.Seqno,
+		RootHash:  root.Hash(),
+		FileHash:  fileHash[:],
+	}
+	signatures := shardDescriptionSignatureMeta{
+		ValidatorSetHash: block.BlockInfo.GenValidatorListHashShort,
+		CatchainSeqno:    block.BlockInfo.GenCatchainSeqno,
+	}
+
+	full, err := blockproof.BroadcastProofRoot(id, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err := validateShardDescriptionProofChain(id, signatures, []*cell.Cell{full})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(links[0].CreatedBy[:], block.Extra.CreatedBy) {
+		t.Fatalf("creator = %x, want %x", links[0].CreatedBy, block.Extra.CreatedBy)
+	}
+
+	// The header, the state update and the value flow, without the extra.
+	pruned, err := blockproof.BlockHeaderProof(root, id, 1|2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err = validateShardDescriptionProofChain(id, signatures, []*cell.Cell{pruned})
+	if err != nil {
+		t.Fatalf("proof with a pruned block extra: %v", err)
+	}
+	if links[0].CreatedBy != ([32]byte{}) {
+		t.Fatalf("creator of a pruned block extra = %x, want zero", links[0].CreatedBy)
 	}
 }

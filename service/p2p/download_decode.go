@@ -76,7 +76,27 @@ func decodeCompressedBlockV2(data DataFullCompressedV2, allowHardfork bool) (*Do
 		return nil, fmt.Errorf("decompress %s: %w", kind, err)
 	}
 
-	return verifyDownloadedBlock(kind, data.ID, data.Proof, block, data.IsLink, blockDecodeOptions{proofRoot: proof, blockRoot: root, allowHardfork: allowHardfork})
+	return verifyRecreatedBlockFile(root, block, func(block []byte) (*DownloadedBlock, error) {
+		return verifyDownloadedBlock(kind, data.ID, data.Proof, block, data.IsLink, blockDecodeOptions{proofRoot: proof, blockRoot: root, allowHardfork: allowHardfork})
+	})
+}
+
+// verifyRecreatedBlockFile verifies block file bytes recreated straight from
+// the parser's cell graph. That fast path keeps sender-side duplicate cells
+// while the reference node deduplicates on re-serialization, so a file hash
+// mismatch is retried with the canonical serializer: a block a C++ node would
+// accept must not be dropped here.
+func verifyRecreatedBlockFile(root *cell.Cell, blockBOC []byte, verify func([]byte) (*DownloadedBlock, error)) (*DownloadedBlock, error) {
+	block, err := verify(blockBOC)
+	if !errors.Is(err, errBlockFileHashMismatch) {
+		return block, err
+	}
+
+	blockBOC, err = cell.ToBlockBOC(root, 0)
+	if err != nil {
+		return nil, fmt.Errorf("serialize recreated block: %w", err)
+	}
+	return verify(blockBOC)
 }
 
 // decompressNetworkBlock decompresses a block and recreates its file bytes in

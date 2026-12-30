@@ -122,7 +122,7 @@ func TestUnsignedCandidateBroadcastIsNotPublishedToNonfinalView(t *testing.T) {
 		t.Fatalf("unsigned candidate was published to the non-final view under kinds %v", recorder.kinds)
 	}
 
-	key := storage.BlockKey(candidate.ID)
+	key := newBlockIDFullKey(candidate.ID)
 	node.blockFinalityCache.mu.Lock()
 	_, cachedForFinality := node.blockFinalityCache.candidates[key]
 	node.blockFinalityCache.mu.Unlock()

@@ -306,7 +306,7 @@ func TestProcessedCandidateBroadcastSkipsDecodedPipeline(t *testing.T) {
 	}
 	node.acceptBroadcast(second.accepted)
 
-	key := tnstore.BlockKey(downloaded.ID)
+	key := newBlockIDFullKey(downloaded.ID)
 	cached := node.shardCandidateCache.candidates[key]
 	if cached.block.sourcePeerID != firstSource {
 		t.Fatalf("processed candidate ran pipeline again: source=%x want=%x", cached.block.sourcePeerID, firstSource)

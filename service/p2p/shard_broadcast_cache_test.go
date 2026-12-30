@@ -345,7 +345,7 @@ func TestShardDescriptionProofSkipsDecodeOfFinalityHeldBlock(t *testing.T) {
 		t.Fatalf("description proofs retained payload: candidates=%d proofs=%d", len(cache.candidates), len(cache.proofs))
 	}
 	for _, block := range []DownloadedBlock{finalized, pending} {
-		if _, ok := cache.assembled[tnstore.BlockKey(block.ID)]; !ok {
+		if _, ok := cache.assembled[newBlockIDFullKey(block.ID)]; !ok {
 			t.Fatalf("block %s was not marked assembled", tnstore.FormatBlockRef(block.ID))
 		}
 	}
@@ -429,7 +429,7 @@ func TestShardCandidateCacheReleasesAssembledPayloadAndSuppressesDuplicates(t *t
 	}
 	requireAssembledShardCandidate(t, blocks, downloaded)
 
-	key := tnstore.BlockKey(downloaded.ID)
+	key := newBlockIDFullKey(downloaded.ID)
 	if len(cache.candidates) != 0 || len(cache.proofs) != 0 {
 		t.Fatalf("assembled payload retained: candidates=%d proofs=%d", len(cache.candidates), len(cache.proofs))
 	}
@@ -451,16 +451,54 @@ func TestShardCandidateCacheReleasesAssembledPayloadAndSuppressesDuplicates(t *t
 	}
 }
 
+func TestShardCandidateCacheIgnoresOtherSerialization(t *testing.T) {
+	now := time.Unix(710, 0)
+	for _, proofFirst := range []bool{false, true} {
+		cache := newShardBlockCandidateCache(time.Minute, 1<<20, 16)
+		block := testShardBroadcastDownloadedBlock(t, 28, 0x28)
+		genuine := testShardBlockCandidate(block)
+		altered := genuine
+		altered.ID.FileHash = bytes.Repeat([]byte{0xEE}, 32)
+		proofs := []ShardDescriptionProof{{Block: block.ID, Proof: block.Proof, ProofBOC: block.ProofBOC}}
+
+		candidates := []DownloadedBlock{genuine, altered}
+		var assembled []DownloadedBlock
+		if proofFirst {
+			candidates = []DownloadedBlock{altered, genuine}
+			blocks, err := cache.StoreProofs(proofs, testNoShardBlockHeld, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assembled = append(assembled, blocks...)
+		}
+		for _, candidate := range candidates {
+			blocks, err := cache.StoreCandidate(candidate, now)
+			if err != nil {
+				t.Fatalf("proof first %t: %v", proofFirst, err)
+			}
+			assembled = append(assembled, blocks...)
+		}
+		if !proofFirst {
+			blocks, err := cache.StoreProofs(proofs, testNoShardBlockHeld, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assembled = append(assembled, blocks...)
+		}
+
+		requireAssembledShardCandidate(t, assembled, block)
+	}
+}
+
 func TestShardCandidateCacheAssemblesRemainingLinksAfterBadProof(t *testing.T) {
 	cache := newShardBlockCandidateCache(time.Minute, 1<<20, 16)
 	now := time.Unix(700, 0)
 
-	// A candidate is keyed by root hash alone, so a peer can park one whose
-	// declared FileHash does not match the signed chain link. Assembling it
-	// fails, and it sits ahead of the healthy link in the same batch.
+	// A candidate whose body does not decode fails to assemble, and it sits ahead
+	// of the healthy link in the same batch.
 	poisoned := testShardBroadcastDownloadedBlock(t, 26, 0x26)
 	badCandidate := testShardBlockCandidate(poisoned)
-	badCandidate.ID.FileHash = bytes.Repeat([]byte{0xEE}, 32)
+	badCandidate.BlockBOC = []byte{0xEE}
 
 	healthy := testShardBroadcastDownloadedBlock(t, 27, 0x27)
 	goodCandidate := testShardBlockCandidate(healthy)
@@ -483,13 +521,13 @@ func TestShardCandidateCacheAssemblesRemainingLinksAfterBadProof(t *testing.T) {
 
 	// the healthy link is released and suppressed; the bad one keeps its payload
 	// so a corrected candidate can still assemble it
-	if _, ok := cache.assembled[tnstore.BlockKey(healthy.ID)]; !ok {
+	if _, ok := cache.assembled[newBlockIDFullKey(healthy.ID)]; !ok {
 		t.Fatal("healthy link was not marked assembled")
 	}
-	if _, ok := cache.assembled[tnstore.BlockKey(poisoned.ID)]; ok {
+	if _, ok := cache.assembled[newBlockIDFullKey(poisoned.ID)]; ok {
 		t.Fatal("failed link was marked assembled")
 	}
-	if _, ok := cache.candidates[tnstore.BlockKey(poisoned.ID)]; !ok {
+	if _, ok := cache.candidates[newBlockIDFullKey(poisoned.ID)]; !ok {
 		t.Fatal("failed link lost its candidate payload")
 	}
 }

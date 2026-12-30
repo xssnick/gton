@@ -167,6 +167,11 @@ func (c *broadcastValidatorCache) putShardTopView(next *shardTopValidationView) 
 	}
 
 	c.shardTopView = next
+	select {
+	case c.shardTopViewAdvanced <- struct{}{}:
+	default:
+	}
+
 	return next, nil
 }
 

@@ -115,14 +115,18 @@ func blockIDFullKeyFromBlock(block ton.BlockIDExt) (blockIDFullKey, bool) {
 	if !storage2.BlockIDHashesKnown(block) {
 		return blockIDFullKey{}, false
 	}
+	return newBlockIDFullKey(block), true
+}
 
-	var key blockIDFullKey
-	key.workchain = block.Workchain
-	key.shard = block.Shard
-	key.seqno = block.SeqNo
+func newBlockIDFullKey(block ton.BlockIDExt) blockIDFullKey {
+	key := blockIDFullKey{
+		workchain: block.Workchain,
+		shard:     block.Shard,
+		seqno:     block.SeqNo,
+	}
 	copy(key.rootHash[:], block.RootHash)
 	copy(key.fileHash[:], block.FileHash)
-	return key, true
+	return key
 }
 
 func hardforksFromConfig(blocks []liteclient.ConfigBlock) ([]ton.BlockIDExt, map[blockIDFullKey]struct{}, error) {
