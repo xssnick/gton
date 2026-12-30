@@ -31,21 +31,6 @@ var ErrSemanticExecution = errors.New("collator: semantic execution failed")
 // account lanes concurrently at the call-site level.
 type SemanticVerifier struct {
 	machine *tvm.TVM
-	// onStorageStatRecompute observes every replayed transaction whose bound
-	// account storage-stat proof fell short of this replay's own update walk,
-	// making the executor recompute the stat from state (see
-	// tvm.TransactionExecutionResult.StorageStatRecomputed). The candidate
-	// still validates; the observation is the only signal that a producer's
-	// proof shape and our walk disagreed. Replay lanes run concurrently, so
-	// the callback must be safe to call from multiple goroutines.
-	onStorageStatRecompute func(MetricChain, [32]byte)
-}
-
-// SetStorageStatRecomputeObserver installs the storage-stat recompute
-// observer; see the field for the contract. Set once, before the verifier
-// starts serving.
-func (v *SemanticVerifier) SetStorageStatRecomputeObserver(fn func(MetricChain, [32]byte)) {
-	v.onStorageStatRecompute = fn
 }
 
 // NewSemanticVerifier constructs the production candidate transition
@@ -363,7 +348,6 @@ func (r *semanticReplay) newBlockContext() (*tvm.BlockContext, error) {
 		Now:           header.GenUtime,
 		BlockLT:       int64(header.StartLt),
 		RandSeed:      r.candidate.block.Extra.RandSeed,
-		GlobalID:      r.previous.GlobalID,
 	}
 	if header.NotMaster {
 		if r.transition.Masterchain == nil {
@@ -893,13 +877,6 @@ func (r *semanticReplay) replayAccount(lane *semanticAccountLane) error {
 		result, inboundMessage, replayErr := r.replayTransaction(current, inboundRoot, &transaction)
 		if replayErr != nil {
 			return fmt.Errorf("replay transaction %x:%d: %w", key, lt, replayErr)
-		}
-		if result.StorageStatRecomputed && r.verifier.onStorageStatRecompute != nil {
-			chain := MetricChainShardchain
-			if !header.NotMaster {
-				chain = MetricChainMasterchain
-			}
-			r.verifier.onStorageStatRecompute(chain, key)
 		}
 		transactionResult.afterActive = result.NextAccount.State().Status == tlb.AccountStatusActive
 		if result.TransactionCell.HashKey() != root.HashKey() {

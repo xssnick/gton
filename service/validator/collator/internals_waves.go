@@ -8,7 +8,6 @@ import (
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm"
-	"github.com/xssnick/tonutils-go/tvm/cell"
 
 	"github.com/xssnick/gton/service/validator/msgpool"
 )
@@ -490,13 +489,12 @@ func (c *collation) speculateInternalPlan(plan *internalPlan, from *tvm.Transact
 	// now, and the predecessor's result already carries the state that commit
 	// will install.
 	var current *tvm.PreparedAccount
-	var storageStat *cell.Cell
 	if from != nil {
-		current, storageStat = from.NextAccount, from.AccountStorageStat
+		current = from.NextAccount
 	} else {
-		current, storageStat = lane.current, lane.storageStat
+		current = lane.current
 	}
-	plan.result, plan.execErr = c.emulateFrom(lane, current, storageStat, plan.prepared, c.importAfterLT(lane))
+	plan.result, plan.execErr = c.emulateFrom(lane, current, plan.prepared, c.importAfterLT(lane))
 	plan.events = lane.tracer.detachEvents(plan.events)
 }
 

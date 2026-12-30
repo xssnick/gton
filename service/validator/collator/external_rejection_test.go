@@ -2,6 +2,9 @@ package collator
 
 import (
 	"bytes"
+	"errors"
+	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/address"
@@ -27,6 +30,7 @@ func TestExternalValidationRejectionDoesNotAbortCandidate(t *testing.T) {
 		{name: "depth", err: "inbound external message depth exceeds limit"},
 		{name: "anycast", err: "invalid inbound external message destination"},
 		{name: "merkle_depth", err: "inbound external message merkle depth exceeds limit"},
+		{name: "libraries", err: "inbound external StateInit carries libraries"},
 	} {
 		for _, mode := range []executionMode{
 			{name: "sequential", workers: -1},
@@ -38,11 +42,30 @@ func TestExternalValidationRejectionDoesNotAbortCandidate(t *testing.T) {
 				req.internalWaveWorkers = mode.workers
 				dst := address.NewAddress(0, 0, bytes.Repeat([]byte{0x75}, 32))
 				other := address.NewAddress(0, 0, bytes.Repeat([]byte{0x76}, 32))
+				var stateInit *tlb.StateInit
+				if test.name == "libraries" {
+					// An external may carry a StateInit to an active account only
+					// when the account address is its hash.
+					stateInit = &tlb.StateInit{Code: externalAcceptCode(t), Lib: cell.NewDict(256)}
+					library := cell.BeginCell().MustStoreBoolBit(true).MustStoreRef(externalAcceptCode(t)).EndCell()
+					if err := stateInit.Lib.SetIntKey(big.NewInt(1), library); err != nil {
+						t.Fatal(err)
+					}
+					stateRoot, err := tlb.ToCell(stateInit)
+					if err != nil {
+						t.Fatal(err)
+					}
+					dst = address.NewAddress(0, 0, stateRoot.Hash())
+				}
 				req.Previous.State = stateWithAccounts(t, req.Previous.State, activeContracts(t, req.Header.GenUtime,
 					activeContract{address: dst, code: externalAcceptCode(t), balance: 100_000_000_000},
 					activeContract{address: other, code: externalAcceptCode(t), balance: 100_000_000_000},
 				))
 				loose := req.Masterchain.Config
+				if test.name == "libraries" {
+					loose = epochConfigOf(t, masterBuildConfigWithParam(t, loose.execution.Root(),
+						int64(tlb.ConfigParamGlobalVersion), globalVersionCell(t, 17, loose.capabilities)))
+				}
 				configRoot := loose.execution.Root()
 				parsed, err := (tlb.BlockchainConfig{Root: configRoot}).GetSizeLimitsConfig()
 				if err != nil {
@@ -68,11 +91,11 @@ func TestExternalValidationRejectionDoesNotAbortCandidate(t *testing.T) {
 					// The rewrite preserves the account, while version 10 disables
 					// the address form that version 9 admitted.
 					dst = dst.WithAnycast(address.NewAnycast(1, []byte{0}))
-					version, err := tlb.ToCell(&tlb.GlobalVersion{Version: 9, Capabilities: loose.capabilities})
-					if err != nil {
-						t.Fatal(err)
-					}
-					loose = epochConfigOf(t, masterBuildConfigWithParam(t, configRoot, int64(tlb.ConfigParamGlobalVersion), version))
+					loose = epochConfigOf(t, masterBuildConfigWithParam(t, configRoot,
+						int64(tlb.ConfigParamGlobalVersion), globalVersionCell(t, 9, loose.capabilities)))
+				case "libraries":
+					configRoot = masterBuildConfigWithParam(t, configRoot,
+						int64(tlb.ConfigParamGlobalVersion), globalVersionCell(t, 18, loose.capabilities))
 				case "merkle_depth":
 					for range 3 {
 						tail, err = cell.CreateMerkleProof(tail)
@@ -88,8 +111,9 @@ func TestExternalValidationRejectionDoesNotAbortCandidate(t *testing.T) {
 				req.Masterchain.Config = epochConfigOf(t,
 					masterBuildConfigWithParam(t, configRoot, int64(tlb.ConfigParamSizeLimits), limitCell))
 				root, err := tlb.ToCell(&tlb.ExternalMessage{
-					DstAddr: dst,
-					Body:    cell.BeginCell().MustStoreRef(tail).EndCell(),
+					DstAddr:   dst,
+					StateInit: stateInit,
+					Body:      cell.BeginCell().MustStoreRef(tail).EndCell(),
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -108,7 +132,7 @@ func TestExternalValidationRejectionDoesNotAbortCandidate(t *testing.T) {
 					}
 				}
 
-				// Pin the actual TVM rejection, not a synthetic error string.
+				// Pin the actual TVM rejection, not a synthetic error.
 				c, err := testBuilder().prepare(t.Context(), req)
 				if err != nil {
 					t.Fatal(err)
@@ -119,7 +143,7 @@ func TestExternalValidationRejectionDoesNotAbortCandidate(t *testing.T) {
 				}
 				_, err = c.builder.machine.EmulateTransaction(c.blockCtx, lane.current, bad.message,
 					tvm.TransactionOptions{LogicalTime: int64(c.header.StartLt + 1)})
-				if err == nil || err.Error() != test.err {
+				if !errors.Is(err, tvm.ErrExternalRejected) || !strings.Contains(err.Error(), test.err) {
 					t.Fatalf("TVM rejection = %v, want %q", err, test.err)
 				}
 				goodRoot, err := tlb.ToCell(&tlb.ExternalMessage{DstAddr: other, Body: cell.BeginCell().EndCell()})
@@ -154,4 +178,15 @@ func TestExternalValidationRejectionDoesNotAbortCandidate(t *testing.T) {
 			})
 		}
 	}
+}
+
+func globalVersionCell(t *testing.T, version uint32, capabilities uint64) *cell.Cell {
+	t.Helper()
+
+	root, err := tlb.ToCell(&tlb.GlobalVersion{Version: version, Capabilities: capabilities})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return root
 }

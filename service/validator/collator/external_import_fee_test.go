@@ -173,11 +173,10 @@ func TestExternalImportFeeHandlingPreservesFatalErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A storage failure takes precedence over the account's unpaid import.
-	malformedStat := cell.BeginCell().EndCell()
-	result, err := c.emulateFrom(lane, lane.current, malformedStat, message, 0)
-	if err == nil || !strings.Contains(err.Error(), "invalid account storage stat") || result != nil {
-		t.Fatalf("storage failure became a message rejection: result=%+v err=%v", result, err)
+	// An execution fault is not a verdict on the message.
+	result, err := c.emulateFrom(lane, nil, message, 0)
+	if err == nil || !strings.Contains(err.Error(), "prepared account is required") || result != nil {
+		t.Fatalf("execution fault became a message rejection: result=%+v err=%v", result, err)
 	}
 
 	// Cancellation must survive even when TVM returns the known rejection.

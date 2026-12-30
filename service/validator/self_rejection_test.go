@@ -46,7 +46,6 @@ func (o *selfRejectionObserver) AddCandidateCache(collator.MetricChain, Candidat
 func (o *selfRejectionObserver) AddCandidateRetentionCapped(collator.MetricChain)            {}
 func (o *selfRejectionObserver) AddCandidatePersistFailure(collator.MetricChain)             {}
 func (o *selfRejectionObserver) AddCapturedFailedCandidate(collator.MetricChain)             {}
-func (o *selfRejectionObserver) AddStorageStatRecompute(collator.MetricChain)                {}
 func (o *selfRejectionObserver) AddChainTipWaitBackstop(collator.MetricChain)                {}
 func (o *selfRejectionObserver) ObserveSessionSpecRejection(SessionSpecRejectionObservation) {}
 func (o *selfRejectionObserver) ObserveValidationCoreStage(collator.ValidationCoreStageObservation) {

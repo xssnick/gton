@@ -29,11 +29,8 @@ import (
 // cover only the last account the collator happened to visit — the emitted map
 // was keyed by dictionary hash but assigned from a per-account recorder, so the
 // last assignment won. Every other account's branches reached the validator
-// pruned. Our own replay recovers from that (the executor recomputes the stat
-// from state when a bound dict is short, and only counts it), but the reference
-// validator does not: validate-query.cpp raises VmVirtError on the pruned cell
-// and votes REJECT. An insufficient proof is a consensus hazard, not a
-// nuisance.
+// pruned, where validate-query.cpp raises VmVirtError on the pruned cell and
+// votes REJECT. An insufficient proof is a consensus hazard, not a nuisance.
 //
 // Every hand-built account profile in this package has no storage extra at all,
 // and the mainnet fixture has no two accounts sharing a dictionary, so nothing
@@ -128,25 +125,38 @@ func testFullCollatedSharedStorageDict(t *testing.T, version uint32) {
 		}
 	}
 
-	// And end to end through the production verifier. The recompute observer is
-	// the second half of it: our executor silently recomputes a stat whose bound
-	// dictionary falls short, so a candidate with a short proof still verifies
-	// here while the reference rejects it. Zero recomputes is the assertion that
-	// the shipped proof really carried the replay.
+	// And end to end through the production verifier, which refuses a dictionary
+	// that falls short exactly as the reference does.
 	verification := shardVerificationRequest(req, candidate)
 	verification.Neighbors = collatedNeighborQueues(t, req, candidate)
 	verification.NeighborShardEndLT = req.NeighborShardEndLT
-	semantics := NewSemanticVerifier(tvm.NewTVM())
-	var recomputed [][32]byte
-	semantics.SetStorageStatRecomputeObserver(func(_ MetricChain, key [32]byte) {
-		recomputed = append(recomputed, key)
-	})
-	verification.Semantics = semantics
+	verification.Semantics = NewSemanticVerifier(tvm.NewTVM())
 	if err = verifyShardCandidateForTest(context.Background(), verification); err != nil {
 		t.Fatalf("verify shared storage dict candidate: %v", err)
 	}
-	for _, key := range recomputed {
-		t.Errorf("account %x fell back to recomputing its storage stat: the shipped proof was short", key)
+
+	if version < 16 {
+		// collatedWithout does not reach into the wrapper these versions put
+		// around an account storage proof.
+		return
+	}
+
+	// The lookup of the first account's key takes this path. Without a node of
+	// it the candidate is invalid, which is not a failure of the local execution.
+	recorder := newAccountPathRecorder()
+	if _, err = shared.AsDictWithTrace(256, recorder.trace).LoadValueByBytesKey(touchedByFirst.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorder.path) < 2 {
+		t.Fatal("the shared dictionary has no node below its root")
+	}
+	for _, node := range recorder.path[1:] {
+		short := collatedWithout(t, candidate, node.HashKeyAt(0))
+		verification = shardVerificationRequest(req, short)
+		verification.Neighbors = collatedNeighborQueues(t, req, short)
+		verification.NeighborShardEndLT = req.NeighborShardEndLT
+		verification.Semantics = NewSemanticVerifier(tvm.NewTVM())
+		requireBoundaryRejection(t, verifyShardCandidateForTest(context.Background(), verification))
 	}
 }
 

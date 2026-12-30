@@ -11,6 +11,7 @@ import (
 	"github.com/xssnick/tonutils-go/tvm"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	cellsliceop "github.com/xssnick/tonutils-go/tvm/op/cellslice"
+	execop "github.com/xssnick/tonutils-go/tvm/op/exec"
 	funcsop "github.com/xssnick/tonutils-go/tvm/op/funcs"
 	stackop "github.com/xssnick/tonutils-go/tvm/op/stack"
 )
@@ -115,6 +116,68 @@ func TestFullCollatedProofCoversCellsReachedOnlyThroughTheMachine(t *testing.T) 
 	}
 }
 
+// TestFullCollatedProofCoversReadsOfRunvmChild runs code whose inline PUSHCONT
+// has lost the recording trace inside a RUNVM child. The cell it reads is in the
+// collated proof only if the child reports its loads too; without it no
+// validator can replay the block.
+func TestFullCollatedProofCoversReadsOfRunvmChild(t *testing.T) {
+	addr := address.NewAddress(0, 0, bytes.Repeat([]byte{0x51}, 32))
+	target := cell.BeginCell().
+		MustStoreUInt(0xDD, 8).
+		MustStoreRef(cell.BeginCell().MustStoreUInt(0xEE, 8).EndCell()).
+		EndCell()
+	body := executionReadOps(t,
+		stackop.PUSHREFSLICE(target.MustBeginParse()).Serialize(),
+		stackop.DROP().Serialize(),
+	)
+	child := executionReadOps(t, stackop.PUSHCONT(body).Serialize(), execop.EXECUTE().Serialize())
+	code := executionReadOps(t,
+		stackop.DROP().Serialize(),
+		funcsop.ACCEPT().Serialize(),
+		stackop.PUSHINT(big.NewInt(0)).Serialize(),
+		stackop.PUSHREFSLICE(child.MustBeginParse()).Serialize(),
+		execop.RUNVM(0).Serialize(),
+		stackop.DROP().Serialize(),
+	)
+
+	req := emptyCandidateRequest(t)
+	accounts, err := tlb.NewShardAccountsAugDict()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := cell.BeginCell().MustStoreSlice(addr.Data(), 256).EndCell()
+	data := cell.BeginCell().EndCell()
+	if err = accounts.Set(key, executionReadShardAccount(t, addr, code, data, req.Header.GenUtime)); err != nil {
+		t.Fatal(err)
+	}
+	req.Previous.State = stateWithAccounts(t, req.Previous.State, accounts)
+	req = advanceCandidateRequest(t, req)
+	req.Masterchain.Config.capabilities |= capFullCollatedData
+	attachFullCollatedTestNeighbors(t, &req)
+
+	message, err := tlb.ToCell(&tlb.ExternalMessage{DstAddr: addr, Body: cell.BeginCell().EndCell()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Externals = []ExternalInput{externalInput(t, message)}
+
+	candidate, err := testBuilder().BuildShard(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidate.Stats.Transactions != 1 || candidate.Stats.ExternalIncluded != 1 {
+		t.Fatalf("fixture did not run the transaction under test: %+v", candidate.Stats)
+	}
+
+	verification := shardVerificationRequest(req, candidate)
+	verification.NeighborShardEndLT = req.NeighborShardEndLT
+	verification.Semantics = NewSemanticVerifier(tvm.NewTVM())
+	verification.Neighbors = collatedNeighborQueues(t, req, candidate)
+	if err = verifyShardCandidateForTest(context.Background(), verification); err != nil {
+		t.Fatalf("verify candidate: %v", err)
+	}
+}
+
 // executionReadCode drops the is-external flag, accepts, opens c4 without
 // descending into it, and then reads the reference the inbound message body
 // carries. The stack below the flag is (balance, msg balance, msg cell, body),
@@ -122,15 +185,21 @@ func TestFullCollatedProofCoversCellsReachedOnlyThroughTheMachine(t *testing.T) 
 func executionReadCode(t *testing.T) *cell.Cell {
 	t.Helper()
 
-	code := cell.BeginCell()
-	for _, op := range []*cell.Builder{
+	return executionReadOps(t,
 		stackop.DROP().Serialize(),
 		funcsop.ACCEPT().Serialize(),
 		stackop.PUSHCTR(4).Serialize(),
 		cellsliceop.CTOS().Serialize(),
 		stackop.DROP().Serialize(),
 		cellsliceop.LDREFRTOS().Serialize(),
-	} {
+	)
+}
+
+func executionReadOps(t *testing.T, ops ...*cell.Builder) *cell.Cell {
+	t.Helper()
+
+	code := cell.BeginCell()
+	for _, op := range ops {
 		if err := code.StoreBuilder(op); err != nil {
 			t.Fatal(err)
 		}

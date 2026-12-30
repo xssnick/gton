@@ -697,7 +697,6 @@ func (b *Builder) prepare(ctx context.Context, req ShardRequest) (*collation, er
 		BlockLT:       int64(header.StartLt),
 		RandSeed:      req.RandSeed[:],
 		PrevBlocks:    req.Masterchain.PrevBlocks,
-		GlobalID:      oldState.GlobalID,
 		Libraries:     req.Masterchain.Libraries,
 	})
 	if err != nil {

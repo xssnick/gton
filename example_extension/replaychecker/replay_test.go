@@ -210,8 +210,8 @@ func fatBlockExecutionContext(tb testing.TB, fixture fatFixture, block *tlb.Bloc
 // This exercises the whole migrated hot path against real data: the config
 // epoch cache / prepared blockchain config, the per-block BlockContext with derived
 // per-account rand seeds and per-tx logical time, PrepareAccount without a BOC
-// roundtrip, single-parse chaining through NextAccount, the AccountStorageStat
-// carry, and the happy-path compare.
+// roundtrip, single-parse chaining through NextAccount, which carries the
+// storage stat, and the happy-path compare.
 func TestValidateAccountBlockFatFixture(t *testing.T) {
 	loaded := loadFatFixture(t)
 	v := newTestValidator()

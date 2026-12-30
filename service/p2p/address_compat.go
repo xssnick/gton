@@ -16,8 +16,6 @@ import (
 func init() {
 	tl.Register(CompatAddressTCP{}, "adnl.address.tcp ip:int port:int = adnl.Address")
 	tl.Register(CompatAddressTCP6{}, "adnl.address.tcp6 ip:int128 port:int = adnl.Address")
-	tl.Register(CompatAddressTunnel{}, "adnl.address.tunnel to:int256 pubkey:PublicKey = adnl.Address")
-	tl.Register(CompatAddressReverse{}, "adnl.address.reverse = adnl.Address")
 	tl.Register(CompatAddressList{}, "")
 }
 
@@ -30,13 +28,6 @@ type CompatAddressTCP6 struct {
 	IP   []byte `tl:"int128"`
 	Port int32  `tl:"int"`
 }
-
-type CompatAddressTunnel struct {
-	To     []byte `tl:"int256"`
-	PubKey any    `tl:"struct boxed [pub.ed25519,pub.aes,pub.unenc,pub.overlay]"`
-}
-
-type CompatAddressReverse struct{}
 
 type CompatAddressList struct {
 	Addresses  []any `tl:"vector struct boxed [adnl.address.udp,adnl.address.udp6,adnl.address.tcp,adnl.address.tcp6,adnl.address.tunnel,adnl.address.reverse,adnl.address.quic]"`

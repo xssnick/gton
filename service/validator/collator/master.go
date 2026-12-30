@@ -368,7 +368,6 @@ func (b *Builder) prepareMaster(ctx context.Context, req MasterRequest) (*collat
 		BlockLT:       int64(header.StartLt),
 		RandSeed:      req.RandSeed[:],
 		PrevBlocks:    prevBlocks,
-		GlobalID:      oldState.GlobalID,
 		Libraries:     executionLibraries,
 	})
 	if err != nil {
@@ -1001,9 +1000,8 @@ func (c *collation) processMasterTickTock(tock bool) error {
 		}
 
 		result, emulateErr := c.builder.machine.EmulateTickTockTransaction(c.blockCtx, lane.current, tock, tvm.TransactionOptions{
-			LogicalTime:        int64(transactionLT),
-			AccountStorageStat: lane.storageStat,
-			OnCellLoad:         c.recordExecutionRead,
+			LogicalTime: int64(transactionLT),
+			OnCellLoad:  c.recordExecutionRead,
 		})
 		if emulateErr != nil {
 			return fmt.Errorf("execute %s transaction for %x: %w", tickTockName(tock), accountID, emulateErr)
@@ -1108,9 +1106,8 @@ func (c *collation) processMasterSpecial(amount tlb.CurrencyCollection, destinat
 		return nil, fmt.Errorf("%w: special transaction logical time overflow", ErrInvalidInput)
 	}
 	result, err := c.builder.machine.EmulateTransaction(c.blockCtx, lane.current, prepared, tvm.TransactionOptions{
-		LogicalTime:        int64(transactionLT),
-		AccountStorageStat: lane.storageStat,
-		OnCellLoad:         c.recordExecutionRead,
+		LogicalTime: int64(transactionLT),
+		OnCellLoad:  c.recordExecutionRead,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("execute system message: %w", err)

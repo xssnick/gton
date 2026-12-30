@@ -37,6 +37,8 @@ github.com/cockroachdb/swiss v0.0.0-20260820225851-333444432258/go.mod h1:yBRu/c
 github.com/cockroachdb/tokenbucket v0.0.0-20250429170803-42689b6311bb h1:3bCgBvB8PbJVMX1ouCcSIxvsqKPYM7gs72o0zC76n9g=
 github.com/cockroachdb/tokenbucket v0.0.0-20250429170803-42689b6311bb/go.mod h1:7nc4anLGjupUW/PeY5qiNYsdNXj7zopG+eqsS7To5IQ=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
+github.com/decred/dcrd/dcrec/secp256k1/v4 v4.3.0 h1:rpfIENRNNilwHwZeG5+P150SMrnNEcHYvcCuK6dPZSg=
+github.com/decred/dcrd/dcrec/secp256k1/v4 v4.3.0/go.mod h1:v57UDF4pDQJcEfFUCRop3lJL149eHGSe9Jvczhzjo/0=
 github.com/getsentry/sentry-go v0.46.0 h1:mbdDaarbUdOt9X+dx6kDdntkShLEX3/+KyOsVDTPDj0=
 github.com/getsentry/sentry-go v0.46.0/go.mod h1:evVbw2qotNUdYG8KxXbAdjOQWWvWIwKxpjdZZIvcIPw=
 github.com/ghemawat/stream v0.0.0-20171120220530-696b145b53b9 h1:r5GgOLGbza2wVHRzK7aAj6lWZjfbAwiu/RDCVOKjRyM=
@@ -97,8 +99,8 @@ github.com/xssnick/quic-go-ton v0.0.0-20261001181112-f2ad8f940a32 h1:59QoMns49v1
 github.com/xssnick/quic-go-ton v0.0.0-20261001181112-f2ad8f940a32/go.mod h1:e+7c+V0mRRcFrHULuyBFUeTYm6Fu0A7jXfUKi67bMfE=
 github.com/xssnick/raptorq v1.7.0 h1:+t7PP54m3JPhZPAMDdovt/pmVeLZ7aBenFG6iPh679w=
 github.com/xssnick/raptorq v1.7.0/go.mod h1:mo5n6T4yaqZkNVMWonRuMS0tcyD4XQ6PwwTjaY3ZwQY=
-github.com/xssnick/tonutils-go v1.20.1-0.20261228125120-1a071dd39023 h1:mLOfmS6YqBufWt/dWVF7iwTC8Iz/WeRPDkVFS++4reg=
-github.com/xssnick/tonutils-go v1.20.1-0.20261228125120-1a071dd39023/go.mod h1:ZCcuf9xjG4vW7pyUqSwEXu+aXm0ivryLnZGAQWC5d/E=
+github.com/xssnick/tonutils-go v1.20.1-0.20261230115031-a3abf890862c h1:D6emSdTBIfPEXBngJGnTSzt9wUkYre0QP1r+FEYH2Sk=
+github.com/xssnick/tonutils-go v1.20.1-0.20261230115031-a3abf890862c/go.mod h1:74cbR9RmMoY+thD8AXaYnziEiLGlGVq8FePKh5SPYNM=
 github.com/yuin/goldmark v1.1.27/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 github.com/yuin/goldmark v1.2.1/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9decYSb74=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

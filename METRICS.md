@@ -106,7 +106,6 @@ labels. When metrics are disabled, the new stage clocks are skipped entirely.
 | `gton_validator_candidate_persist_failures_total` | counter | `chain` | Failed durable writes of a candidate produced by this node. |
 | `gton_validator_self_rejected_candidates_total` | counter | `chain` | Candidates this node produced and then rejected in its own validation. Always a defect on this node. |
 | `gton_validator_captured_failed_candidates_total` | counter | `chain` | Candidates refused with a TVM/semantic replay error whose block, collated proofs and context were dumped to disk for offline replay. |
-| `gton_validator_storage_stat_recomputes_total` | counter | `chain` | Replayed transactions whose bound account storage-stat proof was pruned short of this validator's update walk, so the stat was recomputed from state. The candidate still validates; a steady rate names a producer whose proof shape (update order) disagrees with our replay. |
 | `gton_validator_chain_tip_wait_backstops_total` | counter | `chain` | Predecessor reads that waited past the backstop for a block to become readable. |
 | `gton_validator_session_spec_rejections_total` | counter | `chain`, `role`, `reason` | Transitions of a local validator or observer session specification into rejection. |
 | `gton_validator_candidate_outbound_queue_items` | gauge | `chain` | Candidates currently waiting for a source-side private two-step sender worker. A nonzero steady value means old slots are queueing behind transport work. |

@@ -20,7 +20,7 @@ func TestParseCompatibleAddressListKeepsSupportedAddresses(t *testing.T) {
 				IP:   net.ParseIP("127.0.0.1").To4(),
 				Port: 31303,
 			},
-			CompatAddressReverse{},
+			CompatAddressTCP{IP: net.ParseIP("127.0.0.1").To4(), Port: 32303},
 		},
 		Version:    1,
 		ReinitDate: 2,

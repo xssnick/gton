@@ -6,6 +6,7 @@ import (
 	"container/heap"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -24,9 +25,12 @@ import (
 )
 
 type accountLane struct {
-	address            *address.Address
-	original           *tlb.ShardAccount
-	current            *tvm.PreparedAccount
+	address  *address.Address
+	original *tlb.ShardAccount
+	current  *tvm.PreparedAccount
+	// storageStat is the storage dictionary current stores the hash of, or nil
+	// when it stores none or the dictionary is not known. Execution takes the
+	// storage stat from current itself; this one feeds the cache of the block.
 	storageStat        *cell.Cell
 	initialStorageStat *cell.Cell
 	// storageProof traces every read of the account's storage-stat dictionary
@@ -772,21 +776,20 @@ func (c *collation) importAfterLT(lane *accountLane) uint64 {
 // collation has not yet admitted. afterLT must already carry every floor the
 // caller applies; see executePrepared.
 func (c *collation) emulate(lane *accountLane, message *tvm.PreparedMessage, afterLT uint64) (*tvm.TransactionExecutionResult, error) {
-	return c.emulateFrom(lane, lane.current, lane.storageStat, message, afterLT)
+	return c.emulateFrom(lane, lane.current, message, afterLT)
 }
 
-// emulateFrom is emulate against an explicit account state: current and
-// storageStat stand where the lane's committed fields would. It exists for
-// chained speculation, where a successor is emulated from its predecessor's
-// emulated post-state before that predecessor has retired — the lane fields
-// still hold the pre-chain state, and the main goroutine is the one that will
-// move them, so a worker must not read them. Committing the predecessor sets
-// the lane fields to exactly the values passed here, which is what keeps a
-// chained emulation byte-identical to one run after the commit.
+// emulateFrom is emulate against an explicit account state: current stands
+// where the lane's committed field would. It exists for chained speculation,
+// where a successor is emulated from its predecessor's emulated post-state
+// before that predecessor has retired — the lane field still holds the
+// pre-chain state, and the main goroutine is the one that will move it, so a
+// worker must not read it. Committing the predecessor sets the lane field to
+// exactly the value passed here, which is what keeps a chained emulation
+// byte-identical to one run after the commit.
 func (c *collation) emulateFrom(
 	lane *accountLane,
 	current *tvm.PreparedAccount,
-	storageStat *cell.Cell,
 	message *tvm.PreparedMessage,
 	afterLT uint64,
 ) (*tvm.TransactionExecutionResult, error) {
@@ -795,30 +798,18 @@ func (c *collation) emulateFrom(
 		return nil, fmt.Errorf("%w: transaction lt overflow", ErrInvalidInput)
 	}
 	result, err := c.builder.machine.EmulateTransaction(c.blockCtx, current, message, tvm.TransactionOptions{
-		LogicalTime:        int64(minLT + 1),
-		AccountStorageStat: storageStat,
-		OnCellLoad:         lane.tracer.onExecutionRead,
+		LogicalTime: int64(minLT + 1),
+		OnCellLoad:  lane.tracer.onExecutionRead,
 	})
 	if err != nil {
-		if message.Message().MsgType != tlb.MsgTypeExternalIn {
-			return nil, err
-		}
-
-		// tonutils-go exposes these pre-compute rejections as untyped errors.
 		// cppnode maps unpack_input_msg failures to account rejection (-701).
 		// A queued external can become invalid when the config changes, so the
 		// collator must reject it even if ingress validated it under an older epoch.
-		// Match only these exact errors; state, storage and execution faults stay fatal.
-		switch err.Error() {
-		case "external import fees exceed account balance",
-			"invalid inbound external message destination",
-			"inbound external message depth exceeds limit",
-			"inbound external message size exceeds limit",
-			"inbound external message merkle depth exceeds limit":
-			result = &tvm.TransactionExecutionResult{Accepted: false}
-		default:
+		// State, storage and execution faults stay fatal.
+		if !errors.Is(err, tvm.ErrExternalRejected) {
 			return nil, err
 		}
+		result = &tvm.TransactionExecutionResult{Accepted: false}
 	}
 	if err = c.ctx.Err(); err != nil {
 		return nil, err
@@ -842,13 +833,14 @@ func (c *collation) commitExecution(
 	if _, err := c.recordCellTreeReads(result.Actions, false); err != nil {
 		return fmt.Errorf("record transaction action reads: %w", err)
 	}
-	// Without a bound storage-stat dictionary, changing c4 makes the state-limit
+	// For an account without a storage stat, changing c4 makes the state-limit
 	// check walk the whole resulting tree. An inline continuation can move a
 	// predecessor subtree into c4 without preserving its trace, just as it can
 	// for an action message. The c4 root can still carry a trace while one of its
 	// moved descendants does not, so the root trace alone cannot make this walk
-	// conditional. A valid bound stat stops on known hashes; unchanged c4 skips
-	// the state-limit walk entirely.
+	// conditional. A storage stat stops on known hashes and reports every cell
+	// it loads in StorageStatLoads; unchanged c4 skips the state-limit walk
+	// entirely.
 	var previousData *cell.Cell
 	if state := lane.current.State(); state.StateInit != nil {
 		previousData = state.StateInit.Data
@@ -857,7 +849,7 @@ func (c *collation) commitExecution(
 	if previousData != nil && result.Data != nil {
 		dataChanged = previousData.HashKey() != result.Data.HashKey()
 	}
-	if (lane.storageStat == nil || result.StorageStatRecomputed) && dataChanged && result.Data != nil {
+	if !lane.current.HasStorageStat() && dataChanged && result.Data != nil {
 		if _, err := c.recordCellTreeReads(result.Data, false); err != nil {
 			return fmt.Errorf("record transaction data reads: %w", err)
 		}
@@ -892,6 +884,11 @@ func (c *collation) commitExecution(
 	}
 	if err = c.limits.addTransaction(result.NextAccount.ShardAccount().Account, result.TransactionCell, result.EndLT, gas); err != nil {
 		return err
+	}
+	// Recorded only now: the size estimate takes a recorded cell for a part of
+	// the old state, and most of these are new.
+	for _, loaded := range result.StorageStatLoads {
+		c.recordExecutionRead(loaded)
 	}
 	c.updateAccountEstimate(lane)
 	if c.limits.transactions%accountEstimateSampleInterval == 0 {
@@ -990,11 +987,6 @@ func (c *collation) resolveLaneWith(key [32]byte, speculative bool) (*accountLan
 			}
 		}
 	}
-	if storageStat != nil {
-		if err = c.blockCtx.BindAccountStorageStat(prepared, storageStat); err != nil {
-			return nil, fmt.Errorf("bind account storage stat %x: %w", key, err)
-		}
-	}
 
 	initialStorageStat := storageStat
 	if storageStat != nil && c.fullCollated {
@@ -1004,6 +996,13 @@ func (c *collation) resolveLaneWith(key [32]byte, speculative bool) (*accountLan
 		// buffers for it in speculation, so what the builder records is the
 		// same set of cells either way.
 		storageStat = storageStat.WithTrace(lane.tracer.statTrace)
+	}
+	if storageStat != nil {
+		// A stat computed above answers from its own counts. The proof needs
+		// the lookups in the dictionary, so the bound one replaces it.
+		if err = c.blockCtx.BindAccountStorageStat(prepared, storageStat); err != nil {
+			return nil, fmt.Errorf("bind account storage stat %x: %w", key, err)
+		}
 	}
 
 	lane.keyCell = keyCell
