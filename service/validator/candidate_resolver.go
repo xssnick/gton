@@ -1498,6 +1498,27 @@ func (r *candidateResolver) resolveFinalization(
 	return r.resolveWithOwnership(ctx, id, true)
 }
 
+// localFinalization checks that id and, through empty candidates, the block it
+// finalizes can be resolved without asking a peer. It returns ErrNotFound when
+// a payload or a notarization is missing here.
+func (r *candidateResolver) localFinalization(ctx context.Context, id simplex.CandidateID) error {
+	for {
+		resolution, err := r.localResolution(ctx, id)
+		if err != nil {
+			return err
+		}
+		if resolution.Candidate == nil {
+			return corestorage.ErrNotFound
+		}
+
+		candidate := resolution.Candidate.Candidate
+		if !candidate.Empty || !candidate.Parent.Exists {
+			return nil
+		}
+		id = candidate.Parent.ID
+	}
+}
+
 func (r *candidateResolver) resolveWithOwnership(
 	ctx context.Context,
 	id simplex.CandidateID,

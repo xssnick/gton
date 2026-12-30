@@ -420,6 +420,7 @@ func (s *sessionSupervisor) run(ctx context.Context) {
 	managed := make(map[sessionActorID]*managedConsensusSession)
 	preparing := make(map[sessionActorID]*sessionPreparation)
 	retryAt := make(map[sessionActorID]sessionRetry)
+	activeSeqnos := make(map[groups.ShardID]uint32)
 	specRejections := make(map[sessionSpecRejectionKey]struct{})
 	reaper := newSessionReaper(s.storage, &s.log)
 	var prepareWG sync.WaitGroup
@@ -454,8 +455,7 @@ func (s *sessionSupervisor) run(ctx context.Context) {
 			if snapshot != nil {
 				var specErrors []sessionSpecError
 				nextDesired, specErrors := s.desiredSessions(snapshot)
-				s.pinCriticalSessionProtocols(desired, nextDesired)
-				s.bindSessionJournals(desired, nextDesired)
+				s.bindSessionConfigs(desired, nextDesired, managed, preparing)
 				specRejections = s.observeSessionSpecRejections(specRejections, specErrors)
 				for i := range specErrors {
 					item := &specErrors[i]
@@ -463,15 +463,16 @@ func (s *sessionSupervisor) run(ctx context.Context) {
 				}
 				retainSessionRetryDeadlines(desired, nextDesired, retryAt)
 				desired = nextDesired
-				s.reconcileDesired(ctx, desired, managed, preparing, retryAt, &prepareWG, reaper)
+				activeSeqnos = activeCatchainSeqnos(snapshot)
+				s.reconcileDesired(ctx, desired, managed, preparing, retryAt, activeSeqnos, &prepareWG, reaper)
 			}
 		case result := <-s.sessionResults:
 			s.handleRunResult(result, desired, managed, retryAt)
 		case result := <-s.prepareResults:
 			s.handlePrepareResult(ctx, result, desired, managed, preparing, retryAt)
-			s.reconcileDesired(ctx, desired, managed, preparing, retryAt, &prepareWG, reaper)
+			s.reconcileDesired(ctx, desired, managed, preparing, retryAt, activeSeqnos, &prepareWG, reaper)
 		case <-retryC:
-			s.reconcileDesired(ctx, desired, managed, preparing, retryAt, &prepareWG, reaper)
+			s.reconcileDesired(ctx, desired, managed, preparing, retryAt, activeSeqnos, &prepareWG, reaper)
 		}
 
 		retryC = resetSessionRetryTimer(retryTimer, desired, managed, preparing, retryAt)
@@ -499,52 +500,45 @@ func (s *sessionSupervisor) observeSessionSpecRejections(
 	return current
 }
 
-// pinCriticalSessionProtocols follows the group lifetime: critical config 30
-// values are fixed when a session ID is first observed. Reusing the
-// durable vote journal with different slot/window semantics could reinterpret
-// recovered progress and must not restart the same signing identity. A real
-// critical change therefore requires a new session ID (normally via a key
-// block or an explicit unsafe rotation).
-func (s *sessionSupervisor) pinCriticalSessionProtocols(
+func (s *sessionSupervisor) bindSessionConfigs(
 	previous map[sessionActorID]desiredSession,
 	next map[sessionActorID]desiredSession,
+	managed map[sessionActorID]*managedConsensusSession,
+	preparing map[sessionActorID]*sessionPreparation,
 ) {
 	for id, candidate := range next {
 		current, exists := previous[id]
-		if !exists || (current.config.RequireFullCollatedData == candidate.config.RequireFullCollatedData &&
-			current.config.Protocol == candidate.config.Protocol) {
-			continue
-		}
-		// The reference fixes the validation policy when it creates the group.
-		candidate.config.RequireFullCollatedData = current.config.RequireFullCollatedData
-		if current.config.Protocol == candidate.config.Protocol {
-			next[id] = candidate
-			continue
+		config := &candidate.config
+		if exists && current.config.StorageID.ValidatorKeyID == config.StorageID.ValidatorKeyID {
+			// Reinterpreting the vote journal with different slot/window
+			// semantics requires a new session ID.
+			config.RequireFullCollatedData = current.config.RequireFullCollatedData
+			if current.config.Protocol != config.Protocol {
+				s.log.Error().
+					Hex("session_id", id.SessionID[:]).
+					Int("local_index", id.LocalIndex).
+					Interface("configured", config.Protocol).
+					Interface("pinned", current.config.Protocol).
+					Msg("validator critical session config changed without a new session id")
+				config.Protocol = current.config.Protocol
+				config.StorageID.Protocol = current.config.StorageID.Protocol
+			}
 		}
 
-		s.log.Error().
-			Hex("session_id", id.SessionID[:]).
-			Int("local_index", id.LocalIndex).
-			Interface("configured", candidate.config.Protocol).
-			Interface("pinned", current.config.Protocol).
-			Msg("validator critical session config changed without a new session id")
-		candidate.config.Protocol = current.config.Protocol
-		candidate.config.StorageID.Protocol = current.config.StorageID.Protocol
-		next[id] = candidate
-	}
-}
-
-func (s *sessionSupervisor) bindSessionJournals(
-	previous map[sessionActorID]desiredSession,
-	next map[sessionActorID]desiredSession,
-) {
-	for id, candidate := range next {
-		current, exists := previous[id]
-		if exists && current.config.StorageID == candidate.config.StorageID &&
-			len(current.config.Validators) == len(candidate.config.Validators) {
-			candidate.config.Journal = current.config.Journal
+		if exists && current.config.StorageID == config.StorageID &&
+			len(current.config.Validators) == len(config.Validators) {
+			config.Journal = current.config.Journal
+			// Group::reconcile creates each identity with its own overlay roster.
+			// Preserve that roster through preparation and promotion. A queued
+			// identity or a fresh attempt after a failed prepare gets the new view.
+			if managed[id] != nil || preparing[id] != nil {
+				config.OverlayMembers = current.config.OverlayMembers
+				config.AllCurrentValidators = current.config.AllCurrentValidators
+				config.AllCollators = current.config.AllCollators
+				config.CollatorsByValidator = current.config.CollatorsByValidator
+			}
 		} else {
-			candidate.config.Journal = s.storage.Journal(candidate.config.StorageID, len(candidate.config.Validators))
+			config.Journal = s.storage.Journal(config.StorageID, len(config.Validators))
 		}
 		next[id] = candidate
 	}
@@ -957,6 +951,7 @@ func (s *sessionSupervisor) reconcileDesired(
 	managed map[sessionActorID]*managedConsensusSession,
 	preparing map[sessionActorID]*sessionPreparation,
 	retryAt map[sessionActorID]sessionRetry,
+	activeSeqnos map[groups.ShardID]uint32,
 	prepareWG *sync.WaitGroup,
 	reaper *sessionReaper,
 ) {
@@ -1068,7 +1063,22 @@ func (s *sessionSupervisor) reconcileDesired(
 
 		return
 	}
-	reaper.schedule(ctx, desired, claimed, now)
+	reaper.schedule(ctx, activeSeqnos, claimed, now)
+}
+
+// activeCatchainSeqnos is the catchain seqno of the group that runs each shard,
+// whether or not this node is in it. It is empty while the snapshot may not
+// drive sessions, because such a snapshot proves nothing superseded.
+func activeCatchainSeqnos(snapshot *groups.Snapshot) map[groups.ShardID]uint32 {
+	seqnos := make(map[groups.ShardID]uint32, len(snapshot.Active))
+	if !snapshot.Ready || !snapshot.LifecycleEnabled {
+		return seqnos
+	}
+	for i := range snapshot.Active {
+		seqnos[snapshot.Active[i].Shard] = snapshot.Active[i].CatchainSeqno
+	}
+
+	return seqnos
 }
 
 // claimedNamespaces is every durable namespace a live actor still owns, keyed

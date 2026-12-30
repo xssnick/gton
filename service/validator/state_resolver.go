@@ -10,6 +10,7 @@ import (
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 
+	corestorage "github.com/xssnick/gton/service/storage"
 	"github.com/xssnick/gton/service/validator/collator"
 	"github.com/xssnick/gton/service/validator/groups"
 	"github.com/xssnick/gton/service/validator/simplex"
@@ -45,7 +46,6 @@ type stateResolver struct {
 	storage    ValidatorStorage
 	backend    SessionBackend
 	candidates *candidateResolver
-	recovery   []simplex.VerifiedCertificate
 	// slotsPerLeaderWindow is a critical session parameter and never changes for
 	// the life of this resolver. targetRate is noncritical and does, through
 	// updateParams; both retention margins here are derived from them rather
@@ -57,6 +57,9 @@ type stateResolver struct {
 	wg     sync.WaitGroup
 
 	mu sync.Mutex
+	// recovery holds the journaled masterchain finalizations in slot order.
+	// replayRecoveryBefore drops its reconciled prefix.
+	recovery []simplex.VerifiedCertificate
 	// targetRate is the noncritical slot rate the wall-clock retention margins
 	// are converted against. It is read under mu because updateParams writes it.
 	targetRate            time.Duration
@@ -237,9 +240,27 @@ func (r *stateResolver) start(ctx context.Context, start SessionStart) error {
 	// crash can leave the consensus journal ahead of the node database. Replay
 	// masterchain finalizations in slot order before Simplex starts: its normal
 	// unordered certificate bootstrap may prune older slots after seeing the
-	// newest certificate and therefore cannot repair the missing prefix itself.
+	// newest certificate.
 	for _, certificate := range r.recovery {
-		if err = r.finalizeWith(ctx, certificate.Vote().ID, certificate, nil); err != nil {
+		id := certificate.Vote().ID
+		r.mu.Lock()
+		reconciled := r.finalized[id].reconciled
+		r.mu.Unlock()
+		if reconciled {
+			continue
+		}
+
+		// The session network starts only after this replay, so waiting here for
+		// a candidate this node does not hold could never end. Once it has
+		// started, Simplex delivers the newest finalization again, and
+		// finalizeInner replays the rest of this list before it.
+		if err = r.candidates.localFinalization(ctx, id); errors.Is(err, corestorage.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("validator runtime: read masterchain finalization: %w", err)
+		}
+		if err = r.finalizeWith(ctx, id, certificate, nil); err != nil {
 			return fmt.Errorf("validator runtime: replay masterchain finalization: %w", err)
 		}
 	}
@@ -267,9 +288,14 @@ func (r *stateResolver) reconcileAppliedRecovery(ctx context.Context) error {
 			continue
 		}
 
-		resolution, err := r.candidates.resolveFinalization(ctx, id)
+		// A finalization that is not fully held here says nothing about what the
+		// node applied, and no peer can be asked yet. An older one still can.
+		resolution, err := r.candidates.localResolution(ctx, id)
 		if err != nil {
 			return err
+		}
+		if resolution.Candidate == nil {
+			continue
 		}
 		block := resolution.Candidate.Candidate.Block
 		if lastChecked != nil && sameBlockID(block, *lastChecked) {
@@ -305,18 +331,15 @@ func (r *stateResolver) reconcileAppliedRecovery(ctx context.Context) error {
 	}
 
 	r.mu.Lock()
-	for i := 0; i <= appliedThrough; i++ {
-		id := r.recovery[i].Vote().ID
-		if _, persisted := r.persisted[id]; !persisted {
-			continue
-		}
+	for _, certificate := range r.recovery[:appliedThrough+1] {
+		// The applied chain covers a finalization without its marker as well.
+		// Left pending, one whose candidate is gone would hold back every later
+		// finalization.
+		id := certificate.Vote().ID
 		state := r.finalized[id]
-		if state != nil {
-			state.isDone = true
-			state.reconciled = true
-			if appliedState != nil && id == appliedStateID {
-				r.rememberAppliedStateLocked(id, state, appliedState)
-			}
+		state.reconciled = true
+		if appliedState != nil && id == appliedStateID {
+			r.rememberAppliedStateLocked(id, state, appliedState)
 		}
 	}
 	r.mu.Unlock()
@@ -1384,6 +1407,9 @@ func (r *stateResolver) finalizeInner(
 	if finalCertificate.IsZero() && r.shard.IsMasterchain() {
 		return nil
 	}
+	if err := r.replayRecoveryBefore(id.Slot); err != nil {
+		return err
+	}
 
 	resolution, err := r.candidates.resolveFinalization(r.ctx, id)
 	if err != nil {
@@ -1507,6 +1533,32 @@ func (r *stateResolver) finalizeInner(
 	}
 
 	return nil
+}
+
+// replayRecoveryBefore submits the journaled finalizations older than slot which
+// start could not replay. Simplex may deliver only the newest one again, and the
+// walk over its parents does not reach the older ones: it ends at the first
+// masterchain parent without a final certificate of its own, such as an empty
+// candidate.
+func (r *stateResolver) replayRecoveryBefore(slot uint32) error {
+	for {
+		r.mu.Lock()
+		for len(r.recovery) != 0 && r.finalized[r.recovery[0].Vote().ID].reconciled {
+			r.recovery = r.recovery[1:]
+		}
+		if len(r.recovery) == 0 || r.recovery[0].Vote().ID.Slot >= slot {
+			r.mu.Unlock()
+
+			return nil
+		}
+		oldest := r.recovery[0]
+		r.mu.Unlock()
+
+		id := oldest.Vote().ID
+		if err := r.finalizeWith(r.ctx, id, oldest, nil); err != nil {
+			return fmt.Errorf("validator runtime: replay masterchain finalization of slot %d: %w", id.Slot, err)
+		}
+	}
 }
 
 // waitReplayApplied preserves the ordering guaranteed by the C++

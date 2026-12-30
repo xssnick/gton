@@ -276,6 +276,57 @@ func (b *controllerTestBackend) UpdateSession(_ context.Context, update SessionU
 	return nil
 }
 
+func TestControllerPinsCollatorRosterAcrossPromotion(t *testing.T) {
+	controller, backend, observer := newControllerTestFixture(t)
+	first := controllerTestSnapshot(backend.id)
+	first.PersistentOverlay = append(first.PersistentOverlay, groups.PersistentOverlayMember{ADNL: backend.id})
+	future := first.Active[0]
+	future.ID = [32]byte{0x22}
+	first.Future = []groups.Session{future}
+	if err := controller.reconcileSnapshot(t.Context(), first); err != nil {
+		t.Fatal(err)
+	}
+
+	second := controllerTestSnapshot(backend.id)
+	second.MasterchainBlock = runtimeTestBlockID(-1, -1<<63, first.MasterchainBlock.SeqNo+1)
+	second.Active = append(second.Active, future)
+	next := future
+	next.ID = [32]byte{0x23}
+	second.Future = []groups.Session{next}
+	other := [32]byte{0x32}
+	second.CollatorIDs = append(second.CollatorIDs, other)
+	second.CollatorsByValidator[0].CollatorADNLIDs = second.CollatorIDs
+	second.PersistentOverlay = append(second.PersistentOverlay,
+		groups.PersistentOverlayMember{ADNL: backend.id}, groups.PersistentOverlayMember{ADNL: other})
+	if err := controller.reconcileSnapshot(t.Context(), second); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range [][32]byte{first.Active[0].ID, future.ID, next.ID} {
+		session := observer.preparedSessions[id]
+		want := first.CollatorIDs
+		if id == next.ID {
+			want = second.CollatorIDs
+		}
+		if !slices.Equal(session.Overlay.AllCollators, want) || len(session.Overlay.CollatorsByValidator) != 1 ||
+			!slices.Equal(session.Overlay.CollatorsByValidator[0].CollatorADNLIDs, want) ||
+			slices.Contains(session.Overlay.AllOverlayNodes, other) != (id == next.ID) {
+			t.Fatalf("session %x collators = %x, want %x", id, session.Overlay.AllCollators, want)
+		}
+		if session.Update.MasterchainBlock.SeqNo != second.MasterchainBlock.SeqNo {
+			t.Fatalf("session %x did not receive the new masterchain block", id)
+		}
+	}
+
+	removed := controllerTestSnapshot(other)
+	removed.MasterchainBlock = runtimeTestBlockID(-1, -1<<63, second.MasterchainBlock.SeqNo+1)
+	if err := controller.reconcileSnapshot(t.Context(), removed); err != nil {
+		t.Fatal(err)
+	}
+	if len(observer.preparedSessions) != 0 || len(backend.records) != 0 {
+		t.Fatal("unregistered local collator retained its sessions")
+	}
+}
+
 func TestControllerKeepsReconciledProjectionOnDeferredBackendRefresh(t *testing.T) {
 	controller, backend, _ := newControllerTestFixture(t)
 	snapshot := controllerTestSnapshot(backend.id)
@@ -2031,7 +2082,11 @@ func TestControllerReconcilesRecoveredObserverInventory(t *testing.T) {
 	activated := observer.activated
 	updated := observer.updated
 	retired := observer.retired
+	recoveredOverlay := observer.preparedSessions[desiredID].Overlay
 	observer.mu.Unlock()
+	if !slices.Equal(recoveredOverlay.AllCollators, snapshot.CollatorIDs) {
+		t.Fatal("recovered observer did not initialize its roster from the first snapshot")
+	}
 	if prepared != 1 || activated != 1 || updated != 0 || retired != 1 {
 		t.Fatalf(
 			"recovered observer lifecycle prepare=%d activate=%d update=%d retire=%d, want 1/1/0/1",

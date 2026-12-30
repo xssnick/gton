@@ -23,7 +23,7 @@ import (
 // production caller, and TestSessionReaperWorker* below cover the dispatch that
 // does.
 //
-// desired supplies the supersede proof; claimed is every namespace a live actor
+// highest supplies the supersede proof; claimed is every namespace a live actor
 // still owns, which is never deleted even when a newer generation exists,
 // because a session that has not finished closing is still writing.
 //
@@ -33,7 +33,7 @@ import (
 // looks unclaimed and its live vote journal is deleted.
 func (r *sessionReaper) reap(
 	ctx context.Context,
-	desired map[sessionActorID]desiredSession,
+	highest map[groups.ShardID]uint32,
 	claimed map[sessionNamespaceKey]struct{},
 	now time.Time,
 ) {
@@ -41,7 +41,7 @@ func (r *sessionReaper) reap(
 		return
 	}
 
-	r.reapHighest(ctx, highestDesiredSeqnos(desired), claimed, now)
+	r.reapHighest(ctx, highest, claimed, now)
 }
 
 type permanentReaperTestError struct {
@@ -119,6 +119,17 @@ func reaperTestDesired(ids ...SessionStorageID) map[sessionActorID]desiredSessio
 	return desired
 }
 
+// reaperTestActive is the active group view in which each namespace names the
+// group that runs its shard. The local identity plays no part in it.
+func reaperTestActive(ids ...SessionStorageID) map[groups.ShardID]uint32 {
+	highest := make(map[groups.ShardID]uint32, len(ids))
+	for _, id := range ids {
+		highest[id.Shard] = max(highest[id.Shard], id.CatchainSeqno)
+	}
+
+	return highest
+}
+
 // reaperTestClaims builds the claimed set through the supervisor's own builder,
 // so every reaper test also pins that the two agree on what identity a claim is
 // keyed by. Keyed by anything finer than the namespace, a live session stops
@@ -159,12 +170,12 @@ func TestSessionReaperScheduleDoesNotBlockSupervisor(t *testing.T) {
 	reaper := newSessionReaper(storage, &log)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	desiredSet := reaperTestDesired(desired)
+	active := reaperTestActive(desired)
 	claims := reaperTestClaims(t, desired)
 
 	returned := make(chan struct{})
 	go func() {
-		reaper.schedule(ctx, desiredSet, claims, time.Now())
+		reaper.schedule(ctx, active, claims, time.Now())
 		close(returned)
 	}()
 	select {
@@ -209,7 +220,7 @@ func TestSessionReaperCloseCancelsWorker(t *testing.T) {
 	reaper := newSessionReaper(storage, &log)
 	reaper.schedule(
 		context.Background(),
-		reaperTestDesired(desired),
+		reaperTestActive(desired),
 		reaperTestClaims(t, desired),
 		time.Now(),
 	)
@@ -254,7 +265,7 @@ func TestSessionReaperFailureBarrierCancelsActivePass(t *testing.T) {
 	reaper := newSessionReaper(storage, &log)
 	reaper.schedule(
 		context.Background(),
-		reaperTestDesired(desired),
+		reaperTestActive(desired),
 		reaperTestClaims(t, desired),
 		time.Now(),
 	)
@@ -312,7 +323,7 @@ func TestSessionReaperPublishKeepsOnlyTheNewestSnapshot(t *testing.T) {
 		reaperTestClaims(t, live),
 	} {
 		reaper.publish(sessionReapRequest{
-			highest: highestDesiredSeqnos(reaperTestDesired(live)),
+			highest: reaperTestActive(live),
 			claimed: claimed,
 			now:     oldest.Add(time.Duration(i) * time.Second),
 		}, false)
@@ -365,7 +376,7 @@ func TestSessionReaperDeadlineDoesNotPoisonTailNamespaces(t *testing.T) {
 	now := time.Now()
 	passCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	reaper.reap(passCtx, reaperTestDesired(desired), reaperTestClaims(t, desired), now)
+	reaper.reap(passCtx, reaperTestActive(desired), reaperTestClaims(t, desired), now)
 
 	if calls := storage.deleteCalls(); calls != 1 {
 		t.Fatalf("delete calls after deadline = %d, want only the blocked head", calls)
@@ -376,7 +387,7 @@ func TestSessionReaperDeadlineDoesNotPoisonTailNamespaces(t *testing.T) {
 
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(desired),
+		reaperTestActive(desired),
 		reaperTestClaims(t, desired),
 		now.Add(2*sessionReapRetryDelay),
 	)
@@ -399,7 +410,7 @@ func TestReaperDeletesSupersededValidatorNamespaces(t *testing.T) {
 	storage.setNamespaces(older, oldest, current)
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(current),
+		reaperTestActive(current),
 		reaperTestClaims(t, current),
 		time.Now(),
 	)
@@ -417,7 +428,7 @@ func TestReaperDeletesSupersededValidatorNamespaces(t *testing.T) {
 // vote journal, and losing a live journal loses double-vote protection, so the
 // reaper must never delete a namespace it cannot prove superseded. The three
 // shapes here are the ones the supervisor actually produces: the desired
-// generation itself, a lineage whose shard has momentarily vanished from the
+// generation itself, a shard that has momentarily vanished from the
 // snapshot, and a generation newer than anything desired.
 func TestReaperKeepsTheLiveGeneration(t *testing.T) {
 	shard := supervisorTestShard()
@@ -428,12 +439,12 @@ func TestReaperKeepsTheLiveGeneration(t *testing.T) {
 	t.Run("equal seqno is not superseded", func(t *testing.T) {
 		reaper, storage := newReaperTest(t)
 		storage.setNamespaces(live)
-		// Same lineage, same catchain seqno, different session id: a rotation
+		// Same shard, same catchain seqno, different session id: a rotation
 		// that reused the generation must not take the running journal with it.
 		desired := reaperTestNamespace(0xb3, shard, identity, 7)
 		reaper.reap(
 			context.Background(),
-			reaperTestDesired(desired),
+			reaperTestActive(desired),
 			reaperTestClaims(t, desired),
 			time.Now(),
 		)
@@ -442,23 +453,23 @@ func TestReaperKeepsTheLiveGeneration(t *testing.T) {
 		}
 	})
 
-	t.Run("empty desired set deletes nothing", func(t *testing.T) {
+	t.Run("no active group deletes nothing", func(t *testing.T) {
 		reaper, storage := newReaperTest(t)
 		storage.setNamespaces(live, newer)
-		// desiredSessions returns an empty map whenever the group snapshot is not
+		// The supervisor passes an empty view whenever the group snapshot is not
 		// ready or lifecycle is disabled, and every managed session is retired in
 		// that pass. Retirement is therefore not evidence of supersession.
 		reaper.reap(
 			context.Background(),
-			reaperTestDesired(),
+			reaperTestActive(),
 			reaperTestClaims(t),
 			time.Now(),
 		)
 		if len(storage.deletedNamespaces()) != 0 {
-			t.Fatalf("empty desired set deleted %+v", storage.deletedNamespaces())
+			t.Fatalf("empty group view deleted %+v", storage.deletedNamespaces())
 		}
 		if storage.scanCount() != 0 {
-			t.Fatal("empty desired set scanned the namespace index")
+			t.Fatal("empty group view scanned the namespace index")
 		}
 	})
 
@@ -468,7 +479,7 @@ func TestReaperKeepsTheLiveGeneration(t *testing.T) {
 		desired := reaperTestNamespace(0xb4, shard, identity, 7)
 		reaper.reap(
 			context.Background(),
-			reaperTestDesired(desired),
+			reaperTestActive(desired),
 			reaperTestClaims(t, desired),
 			time.Now(),
 		)
@@ -480,12 +491,11 @@ func TestReaperKeepsTheLiveGeneration(t *testing.T) {
 
 // TestReaperKeepsClaimedAndForeignNamespaces covers the two exclusions that are
 // not about the catchain seqno: a namespace a live actor still owns, and one
-// belonging to another lineage or role entirely.
+// belonging to an unrelated shard or another role entirely.
 func TestReaperKeepsClaimedAndForeignNamespaces(t *testing.T) {
 	shard := supervisorTestShard()
 	masterchain := groups.ShardID{Workchain: -1, Shard: math.MinInt64}
 	identity := supervisorTestID(0x43)
-	other := supervisorTestID(0x44)
 
 	desired := reaperTestNamespace(0xc9, shard, identity, 9)
 	// Superseded by catchain seqno, but a session that has not finished closing
@@ -502,19 +512,97 @@ func TestReaperKeepsClaimedAndForeignNamespaces(t *testing.T) {
 		ValidatorIndex: -1,
 	}
 	otherShard := reaperTestNamespace(0xc3, masterchain, identity, 8)
-	otherIdentity := reaperTestNamespace(0xc4, shard, other, 8)
 
 	reaper, storage := newReaperTest(t)
-	storage.setNamespaces(claimed, observer, otherShard, otherIdentity)
+	storage.setNamespaces(claimed, observer, otherShard)
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(desired),
+		reaperTestActive(desired),
 		reaperTestClaims(t, desired, claimed),
 		time.Now(),
 	)
 
 	if deleted := storage.deletedNamespaces(); len(deleted) != 0 {
 		t.Fatalf("deleted namespaces = %+v, want none", deleted)
+	}
+}
+
+// TestReaperDeletesNamespacesOfReplacedKeys covers what identity-bound
+// supersession could never prove: a validator key replaced by the next election,
+// and a shard this node no longer validates, have no successor of their own.
+func TestReaperDeletesNamespacesOfReplacedKeys(t *testing.T) {
+	shard := supervisorTestShard()
+	current := reaperTestNamespace(0x70, shard, supervisorTestID(0x71), 20)
+
+	reaper, storage := newReaperTest(t)
+	stored := []SessionStorageID{current}
+	for i := range byte(5) {
+		stored = append(stored, reaperTestNamespace(0x72+i, shard, supervisorTestID(0x80+i), 10+uint32(i)))
+	}
+	storage.setNamespaces(stored...)
+	reaper.reap(context.Background(), reaperTestActive(current), reaperTestClaims(t, current), time.Now())
+
+	if remaining := storage.storedNamespaces(); len(remaining) != 1 || remaining[0] != current {
+		t.Fatalf("remaining namespaces = %+v, want only the active generation", remaining)
+	}
+}
+
+// TestReaperFollowsShardSplitsAndMerges pins the supersede proof across a
+// changed shard layout. A split keeps the seqno of the parent, so only the first
+// rotation of a child proves the parent finished; a merge starts above both of
+// its parents.
+func TestReaperFollowsShardSplitsAndMerges(t *testing.T) {
+	parent := groups.ShardID{Workchain: 0, Shard: math.MinInt64}
+	left := groups.ShardID{Workchain: 0, Shard: 0x4000000000000000}
+	right := groups.ShardID{Workchain: 0, Shard: -0x4000000000000000}
+	masterchain := groups.ShardID{Workchain: -1, Shard: math.MinInt64}
+	identity := supervisorTestID(0x90)
+
+	for _, test := range []struct {
+		name    string
+		active  map[groups.ShardID]uint32
+		stored  SessionStorageID
+		deleted bool
+	}{
+		{"split child at the parent's seqno", map[groups.ShardID]uint32{left: 7, right: 7}, reaperTestNamespace(0x91, parent, identity, 7), false},
+		{"split child after its rotation", map[groups.ShardID]uint32{left: 7, right: 8}, reaperTestNamespace(0x92, parent, identity, 7), true},
+		{"merged shard", map[groups.ShardID]uint32{parent: 9}, reaperTestNamespace(0x93, left, identity, 8), true},
+		{"sibling shard", map[groups.ShardID]uint32{right: 9}, reaperTestNamespace(0x94, left, identity, 8), false},
+		{"other workchain", map[groups.ShardID]uint32{masterchain: 9}, reaperTestNamespace(0x95, left, identity, 8), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reaper, storage := newReaperTest(t)
+			storage.setNamespaces(test.stored)
+			reaper.reap(context.Background(), test.active, nil, time.Now())
+			if deleted := len(storage.deletedNamespaces()) != 0; deleted != test.deleted {
+				t.Fatalf("deleted = %t, want %t", deleted, test.deleted)
+			}
+		})
+	}
+}
+
+// TestActiveCatchainSeqnosIgnoresUnprovenGroups keeps the vote journal of the
+// group that still runs: a future group is prepared while the current one votes,
+// and a snapshot that may not drive sessions proves nothing at all.
+func TestActiveCatchainSeqnosIgnoresUnprovenGroups(t *testing.T) {
+	shard := supervisorTestShard()
+	active := supervisorTestGroup(0xa1, shard, supervisorTestID(0xa2))
+	future := supervisorTestGroup(0xa3, shard, supervisorTestID(0xa2))
+	future.CatchainSeqno = active.CatchainSeqno + 1
+
+	snapshot := supervisorTestSnapshot(90, []groups.Session{active}, []groups.Session{future})
+	if seqnos := activeCatchainSeqnos(snapshot); len(seqnos) != 1 || seqnos[shard] != active.CatchainSeqno {
+		t.Fatalf("active seqnos = %v, want %d for the running group", seqnos, active.CatchainSeqno)
+	}
+
+	notReady := *snapshot
+	notReady.Ready = false
+	disabled := *snapshot
+	disabled.LifecycleEnabled = false
+	for name, snapshot := range map[string]*groups.Snapshot{"not ready": &notReady, "lifecycle disabled": &disabled} {
+		if seqnos := activeCatchainSeqnos(snapshot); len(seqnos) != 0 {
+			t.Fatalf("%s snapshot reported active seqnos %v", name, seqnos)
+		}
 	}
 }
 
@@ -530,7 +618,7 @@ func TestReaperScansOncePerGeneration(t *testing.T) {
 	storage.setNamespaces(reaperTestNamespace(0xd0, shard, identity, 6))
 	claimed := reaperTestClaims(t, desired)
 	for range 3 {
-		reaper.reap(context.Background(), reaperTestDesired(desired), claimed, time.Now())
+		reaper.reap(context.Background(), reaperTestActive(desired), claimed, time.Now())
 	}
 	if storage.scanCount() != 1 {
 		t.Fatalf("namespace scans = %d, want 1 for one generation", storage.scanCount())
@@ -540,7 +628,7 @@ func TestReaperScansOncePerGeneration(t *testing.T) {
 	storage.setNamespaces(desired)
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(next),
+		reaperTestActive(next),
 		reaperTestClaims(t, next),
 		time.Now(),
 	)
@@ -566,13 +654,13 @@ func TestReaperRetriesAfterAFailedPass(t *testing.T) {
 	storage.deleteErr = errors.New("write queue is closed")
 	claimed := reaperTestClaims(t, desired)
 	now := time.Now()
-	reaper.reap(context.Background(), reaperTestDesired(desired), claimed, now)
+	reaper.reap(context.Background(), reaperTestActive(desired), claimed, now)
 	if len(storage.deletedNamespaces()) != 0 || storage.scanCount() != 1 {
 		t.Fatalf("failed pass deleted %+v after %d scans", storage.deletedNamespaces(), storage.scanCount())
 	}
 
 	// The backoff holds the retry off the next reconciliation.
-	reaper.reap(context.Background(), reaperTestDesired(desired), claimed, now.Add(time.Second))
+	reaper.reap(context.Background(), reaperTestActive(desired), claimed, now.Add(time.Second))
 	if storage.scanCount() != 1 {
 		t.Fatalf("retried within the backoff: scans = %d", storage.scanCount())
 	}
@@ -582,14 +670,14 @@ func TestReaperRetriesAfterAFailedPass(t *testing.T) {
 	// deleteFailures or abandoned.
 	for attempt := 0; attempt < sessionReapMaxDeleteAttempts; attempt++ {
 		now = now.Add(2 * sessionReapRetryDelay)
-		reaper.reap(context.Background(), reaperTestDesired(desired), claimed, now)
+		reaper.reap(context.Background(), reaperTestActive(desired), claimed, now)
 	}
 	if len(reaper.deleteFailures) != 0 || len(reaper.abandoned) != 0 {
 		t.Fatalf("transient failure created failures=%v abandoned=%v", reaper.deleteFailures, reaper.abandoned)
 	}
 
 	storage.deleteErr = nil
-	reaper.reap(context.Background(), reaperTestDesired(desired), claimed, now.Add(2*sessionReapRetryDelay))
+	reaper.reap(context.Background(), reaperTestActive(desired), claimed, now.Add(2*sessionReapRetryDelay))
 	if deleted := storage.deletedNamespaces(); len(deleted) != 1 || deleted[0] != stale {
 		t.Fatalf("retried pass deleted %+v, want the stale namespace", deleted)
 	}
@@ -598,7 +686,7 @@ func TestReaperRetriesAfterAFailedPass(t *testing.T) {
 // TestSupervisorReapsStaleValidatorNamespacesOnStartup drives the whole path a
 // crash leaves behind: namespaces orphaned between a rotation and a teardown
 // that never ran. The first reconciliation with a ready snapshot is what reaps
-// them, because every lineage is new to the watermark then.
+// them, because every shard is new to the watermark then.
 func TestSupervisorReapsStaleValidatorNamespacesOnStartup(t *testing.T) {
 	localKey := supervisorTestID(0x47)
 	shard := supervisorTestShard()
@@ -607,7 +695,8 @@ func TestSupervisorReapsStaleValidatorNamespacesOnStartup(t *testing.T) {
 	preparer := newSupervisorTestPreparer()
 
 	// supervisorTestGroup pins catchain seqno 7, so these two are strictly
-	// older generations of the same lineage, and the third is another shard.
+	// older generations of the same shard, and the third belongs to a shard the
+	// snapshot has no group for.
 	stale := reaperTestNamespace(0xf1, shard, localKey, 5)
 	staler := reaperTestNamespace(0xf2, shard, localKey, 6)
 	foreign := reaperTestNamespace(
@@ -616,7 +705,8 @@ func TestSupervisorReapsStaleValidatorNamespacesOnStartup(t *testing.T) {
 		localKey,
 		5,
 	)
-	storage.setNamespaces(stale, staler, foreign)
+	replacedKey := reaperTestNamespace(0xf4, shard, supervisorTestID(0x4f), 4)
+	storage.setNamespaces(stale, staler, foreign, replacedKey)
 
 	supervisor := newSessionSupervisor(zerolog.Nop(), keys, storage, preparer.prepare)
 	defer supervisor.Close()
@@ -626,12 +716,12 @@ func TestSupervisorReapsStaleValidatorNamespacesOnStartup(t *testing.T) {
 	supervisor.Start(context.Background())
 
 	waitFor(t, func() bool {
-		return len(storage.deletedNamespaces()) == 2
+		return len(storage.deletedNamespaces()) == 3
 	}, "stale validator namespaces were not reaped")
 
 	remaining := storage.storedNamespaces()
 	if len(remaining) != 1 || remaining[0] != foreign {
-		t.Fatalf("remaining namespaces = %+v, want only the untouched masterchain lineage", remaining)
+		t.Fatalf("remaining namespaces = %+v, want only the untouched masterchain namespace", remaining)
 	}
 }
 
@@ -649,16 +739,16 @@ func TestReaperRescansWhileASupersededNamespaceIsStillClaimed(t *testing.T) {
 	reaper, storage := newReaperTest(t)
 	storage.setNamespaces(stuck)
 	stillClosing := reaperTestClaims(t, desired, stuck)
-	reaper.reap(context.Background(), reaperTestDesired(desired), stillClosing, time.Now())
+	reaper.reap(context.Background(), reaperTestActive(desired), stillClosing, time.Now())
 	if len(storage.deletedNamespaces()) != 0 || storage.scanCount() != 1 {
 		t.Fatalf("claimed namespace deleted %+v after %d scans", storage.deletedNamespaces(), storage.scanCount())
 	}
 
 	// The session finally closed. The very next reconciliation must reap it
-	// rather than treat this lineage as already handled.
+	// rather than treat this shard as already handled.
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(desired),
+		reaperTestActive(desired),
 		reaperTestClaims(t, desired),
 		time.Now(),
 	)
@@ -666,15 +756,15 @@ func TestReaperRescansWhileASupersededNamespaceIsStillClaimed(t *testing.T) {
 		t.Fatalf("deleted = %+v after the claim was released, want the stuck namespace", deleted)
 	}
 
-	// With nothing left blocked, the lineage is finally recorded as done.
+	// With nothing left blocked, the shard is finally recorded as done.
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(desired),
+		reaperTestActive(desired),
 		reaperTestClaims(t, desired),
 		time.Now(),
 	)
 	// Two scans: the blocked pass and the one that finished the work. The third
-	// call finds the lineage recorded as done and does not touch the index.
+	// call finds the shard recorded as done and does not touch the index.
 	if storage.scanCount() != 2 {
 		t.Fatalf("namespace scans = %d, want the completed pass to stop rescanning", storage.scanCount())
 	}
@@ -703,7 +793,7 @@ func TestReaperKeepsALiveNamespaceWhoseDescriptorProtocolDiffers(t *testing.T) {
 	if storedKey, liveKey := mustNamespaceKey(t, stored), mustNamespaceKey(t, live); storedKey != liveKey {
 		t.Fatalf("protocol changed the namespace key: %+v vs %+v", storedKey, liveKey)
 	}
-	// A newer generation of the same lineage is what makes the stored one look
+	// A newer generation of the same shard is what makes the stored one look
 	// superseded, and it is also the pass's real work.
 	next := reaperTestNamespace(0x53, shard, identity, 8)
 
@@ -714,7 +804,7 @@ func TestReaperKeepsALiveNamespaceWhoseDescriptorProtocolDiffers(t *testing.T) {
 
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(live, next),
+		reaperTestActive(live, next),
 		reaperTestClaims(t, live, next),
 		time.Now(),
 	)
@@ -761,7 +851,7 @@ func TestReaperKeepsALiveGenerationsVoteJournal(t *testing.T) {
 
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(live, newer),
+		reaperTestActive(live, newer),
 		reaperTestClaims(t, live, newer),
 		time.Now(),
 	)
@@ -779,7 +869,7 @@ func TestReaperKeepsALiveGenerationsVoteJournal(t *testing.T) {
 // TestReaperReapsPastAnUndeletableNamespace pins that one namespace the store
 // refuses does not abandon the rest of the pass. DeleteSession rejects a
 // namespace whose summary row is missing or undecodable, and a single such
-// leftover used to end the loop and take every other superseded lineage on the
+// leftover used to end the loop and take every other superseded namespace on the
 // node with it — silently restoring the unbounded growth this reaper removes.
 func TestReaperReapsPastAnUndeletableNamespace(t *testing.T) {
 	shard := supervisorTestShard()
@@ -803,7 +893,7 @@ func TestReaperReapsPastAnUndeletableNamespace(t *testing.T) {
 
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(desiredShard, desiredMaster),
+		reaperTestActive(desiredShard, desiredMaster),
 		reaperTestClaims(t, desiredShard, desiredMaster),
 		time.Now(),
 	)
@@ -820,7 +910,7 @@ func TestReaperReapsPastAnUndeletableNamespace(t *testing.T) {
 
 // TestReaperAbandonsAPermanentlyUndeletableNamespace is the poison-record
 // policy: a namespace the store will never accept is retried a bounded number
-// of times and then left alone with an Error, rather than holding its lineage's
+// of times and then left alone with an Error, rather than holding the
 // watermark down and rescanning the whole index once per backoff forever.
 func TestReaperAbandonsAPermanentlyUndeletableNamespace(t *testing.T) {
 	shard := supervisorTestShard()
@@ -837,28 +927,28 @@ func TestReaperAbandonsAPermanentlyUndeletableNamespace(t *testing.T) {
 	now := time.Now()
 	claims := reaperTestClaims(t, desired)
 	for attempt := range sessionReapMaxDeleteAttempts {
-		reaper.reap(context.Background(), reaperTestDesired(desired), claims, now)
+		reaper.reap(context.Background(), reaperTestActive(desired), claims, now)
 		if got := storage.deleteAttempts(); got != attempt+1 {
 			t.Fatalf("delete attempts after pass %d = %d", attempt+1, got)
 		}
-		// Every failing pass keeps the lineage unfinished, so the next
+		// Every failing pass keeps the shard unfinished, so the next
 		// reconciliation past the backoff scans again instead of waiting a whole
 		// catchain generation.
 		now = now.Add(2 * sessionReapRetryDelay)
 	}
 
 	// The pass that exhausts the attempts is also the one that gives up, so the
-	// lineage is recorded as done and an unchanged generation stops rescanning.
-	reaper.reap(context.Background(), reaperTestDesired(desired), claims, now)
+	// shard is recorded as done and an unchanged generation stops rescanning.
+	reaper.reap(context.Background(), reaperTestActive(desired), claims, now)
 	if scans := storage.scanCount(); scans != sessionReapMaxDeleteAttempts {
-		t.Fatalf("namespace scans = %d, want the abandoned lineage to stop rescanning", scans)
+		t.Fatalf("namespace scans = %d, want the abandoned namespace to stop rescanning", scans)
 	}
 
 	// A later rotation scans the index again and still must not re-offer it.
 	rotated := reaperTestNamespace(0x62, shard, identity, 8)
 	reaper.reap(
 		context.Background(),
-		reaperTestDesired(rotated),
+		reaperTestActive(rotated),
 		reaperTestClaims(t, rotated),
 		now.Add(4*sessionReapRetryDelay),
 	)
