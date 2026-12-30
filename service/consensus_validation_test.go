@@ -227,6 +227,48 @@ func TestPreverifyMasterchainConsensusSignatures(t *testing.T) {
 	}
 }
 
+// A forged successor of the last block of an epoch can name the next epoch in
+// its header. The set of the old epoch must not be cached under that key, or
+// every honest block of the new epoch would be refused.
+func TestForgedHeaderDoesNotPoisonValidatorCache(t *testing.T) {
+	blockID := testMasterBlockID(101)
+	state := func(fixture *signatureCacheTestFixture) *storage.BlockState {
+		extra := cell.BeginCell().
+			MustStoreUInt(0xcc26, 16).
+			MustStoreDict(nil).
+			MustStoreSlice(make([]byte, 32), 256).
+			MustStoreRef(fixture.cfg.Root).
+			MustStoreRef(testMonitorMasterInfo(t, testMasterBlockID(1), false)).
+			MustStoreCoins(0).
+			MustStoreDict(nil).
+			EndCell()
+		return &storage.BlockState{Block: testMasterBlockID(100), Parsed: &tlb.ShardStateUnsplit{McStateExtra: extra}}
+	}
+	oldEpoch, newEpoch := newSignatureCacheTestFixture(t, 1), newSignatureCacheTestFixture(t, 2)
+
+	validators, err := blockproof.MasterchainValidatorsForBlock(newEpoch.cfg, &blockID, 7)
+	if err != nil {
+		t.Fatalf("select new epoch validators: %v", err)
+	}
+	want, err := blockproof.PrepareValidatorSet(7, validators)
+	if err != nil {
+		t.Fatalf("prepare new epoch validators: %v", err)
+	}
+	key := masterchainValidatorCacheKey{prevKeyBlockSeqno: 101, catchainSeqno: 7, validatorSetHash: want.Hash()}
+
+	svc := &SyncCoordinator{log: zerolog.Nop()}
+	if _, err = svc.masterchainValidatorsForConsensus(state(oldEpoch), blockID, key); err == nil {
+		t.Fatal("accepted the old validator set for a header naming the new one")
+	}
+	got, err := svc.masterchainValidatorsForConsensus(state(newEpoch), blockID, key)
+	if err != nil {
+		t.Fatalf("validators of the new epoch after a forged header: %v", err)
+	}
+	if got.Hash() != want.Hash() {
+		t.Fatalf("validator set hash = %08x, want %08x", got.Hash(), want.Hash())
+	}
+}
+
 func TestParsedProofCacheDeduplicatesByRootPointer(t *testing.T) {
 	downloaded := mustLoadFixtureDownloadedBlock(t)
 	proofRoot, err := blockproof.BroadcastProofRoot(downloaded.ID, downloaded.Block)

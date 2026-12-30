@@ -244,8 +244,12 @@ type Options struct {
 	// public overlays; zero takes the default, a negative value disables the
 	// bound. See relay_budget.go.
 	RelayEgressBitsPerSecond int64
-	CustomOverlays           []CustomOverlayConfig
-	PeerCache                storage.OverlayPeerCache
+	// QueryLimits bounds the chain queries served to overlay peers. The zero
+	// value serves them without limits; gton.RunNode replaces it with
+	// DefaultQueryLimits.
+	QueryLimits    QueryLimits
+	CustomOverlays []CustomOverlayConfig
+	PeerCache      storage.OverlayPeerCache
 	// Deprecated: protected membership comes from the masterchain. Legacy snapshots are left untouched.
 	FastSyncCertificateStorage storage.FastSyncCertificateStorage
 }

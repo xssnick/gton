@@ -48,6 +48,8 @@ var GitCommit = "unknown"
 // enough headroom to absorb answer bursts without drops.
 const liteserverSendQueueSize = 2048
 
+const maxQueryLimitWindow = 24 * time.Hour
+
 type cliCommands struct {
 	version                bool
 	lsPubkey               bool
@@ -70,10 +72,17 @@ type startupOptions struct {
 	LogFilePath string
 	LogFile     logFileOptions
 
+	// Messages carries the external message pool limits. The validator and the
+	// standalone collator each own a pool with these limits.
+	Messages msgpool.Config
+
 	GlobalConfigURL     string
 	ReplaceGlobalConfig bool
 	PprofAddr           string
 	LiteQueryWorkers    int
+	// UnsafeRotations are the operator's emergency catchain rotations. Every
+	// validator of the network has to be started with the same ones.
+	UnsafeRotations []groups.UnsafeRotationRule
 }
 
 func Run(extensions ...hooks.ExtensionFactory) {
@@ -295,8 +304,15 @@ func runConfiguredNode(startOpts startupOptions, cfg nodeconfig.Config, extensio
 		Dur("http_api_request_timeout", httpOpts.RequestTimeout).
 		Msg("configured http api")
 
-	maximalVerticalSeqno := uint32(len(globalConfig.Validator.Hardforks))
-	validatorOpts, err := configureValidator(cfg.Validator, maximalVerticalSeqno)
+	sharedRuntimeOpts := startOpts.sharedRuntimeOptions(len(globalConfig.Validator.Hardforks))
+	for _, rule := range sharedRuntimeOpts.Groups.UnsafeRotations {
+		logger.Warn().
+			Uint32("from_masterchain_seqno", rule.FromMasterchainSeqno).
+			Uint32("catchain_seqno", rule.CatchainSeqno).
+			Uint32("rotation_id", rule.ID).
+			Msg("unsafe catchain rotation is configured")
+	}
+	validatorOpts, err := configureValidator(cfg.Validator, sharedRuntimeOpts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
@@ -448,12 +464,9 @@ func runConfiguredNode(startOpts startupOptions, cfg nodeconfig.Config, extensio
 		}()
 
 		poolLog := logger.With().Str("component", "collator").Str("subcomponent", "msgpool").Logger()
-		collatorRuntime, runtimeErr := validator.NewRuntime(validator.SharedRuntimeOptions{
-			Messages: msgpool.Config{Logger: &poolLog},
-			Groups: groups.TrackerOptions{
-				MaximalVerticalSeqno: maximalVerticalSeqno,
-			},
-		})
+		collatorRuntimeOpts := sharedRuntimeOpts
+		collatorRuntimeOpts.Messages.Logger = &poolLog
+		collatorRuntime, runtimeErr := validator.NewRuntime(collatorRuntimeOpts)
 		if runtimeErr != nil {
 			logger.Error().Err(runtimeErr).Msg("failed to initialize standalone collator runtime")
 			fmt.Fprintf(os.Stderr, "initialize standalone collator runtime: %v\n", runtimeErr)
@@ -573,6 +586,8 @@ func parseNodeFlags(args []string, stderr io.Writer) (startupOptions, cliCommand
 	liteQueryWorkersFlag := flags.Int("liteserver-query-workers", 0, "liteserver query worker goroutines, 0 uses tonutils default")
 	archiveCheckpointPeriodFlag := flags.Duration("archive-checkpoint-period", runOpts.ArchiveCheckpointPeriod, "archive catch-up current-state checkpoint max interval")
 	archivePrefetchWindowsFlag := flags.Int("archive-prefetch-windows", runOpts.ArchivePrefetchWindows, "archive catch-up imported window prefetch depth, 0 uses the default")
+	flags.IntVar(&startOpts.Messages.MempoolLimit, "mempool-max-messages", msgpool.DefaultMempoolLimit, "external messages the validator or collator pool keeps per priority level")
+	flags.Int64Var(&startOpts.Messages.MempoolBytesLimit, "mempool-max-bytes", msgpool.DefaultMempoolBytesLimit, "serialized bytes of external messages the validator or collator pool keeps per priority level")
 	flags.StringVar(&runOpts.P2P.PlumtreeStatsFile, "collect-plumtree-stats", "", "append public and protected Plumtree topology records to a rotating JSONL file")
 	flags.StringVar(&runOpts.P2P.PlumtreeStatsFile, "plumtree-stats-file", "", "file for public and protected Plumtree topology records")
 	flags.BoolVar(&runOpts.P2P.PublicRebroadcast, "public-rebroadcast", false, "relay protected and custom block broadcasts to public shard overlays")
@@ -603,12 +618,29 @@ func parseNodeFlags(args []string, stderr io.Writer) (startupOptions, cliCommand
 		runOpts.P2P.PublicRebroadcastCertificates[id] = cert
 		return nil
 	})
+	flags.Func("unsafe-catchain-rotate", "DANGEROUS forced rotation of all validator groups from masterchain seqno MC_SEQNO while the masterchain catchain seqno is CC_SEQNO, in the form MC_SEQNO:CC_SEQNO:ID (repeatable)", func(value string) error {
+		rule, err := parseUnsafeRotation(value)
+		if err != nil {
+			return err
+		}
+		startOpts.UnsafeRotations = append(startOpts.UnsafeRotations, rule)
+		return nil
+	})
+	addQueryLimitFlags(flags, "", "public", &runOpts.P2P.QueryLimits.Public)
+	addQueryLimitFlags(flags, "-protected", "protected", &runOpts.P2P.QueryLimits.Protected)
+	addQueryLimitFlags(flags, "-custom", "custom", &runOpts.P2P.QueryLimits.Custom)
 	if err := flags.Parse(args); err != nil {
 		return startupOptions{}, cliCommands{}, err
 	}
 
 	if runOpts.P2P.PublicRebroadcastFanout <= 0 {
 		return startupOptions{}, cliCommands{}, errors.New("public-rebroadcast-fanout must be positive")
+	}
+	if startOpts.Messages.MempoolLimit <= 0 {
+		return startupOptions{}, cliCommands{}, errors.New("mempool-max-messages must be positive")
+	}
+	if startOpts.Messages.MempoolBytesLimit <= 0 {
+		return startupOptions{}, cliCommands{}, errors.New("mempool-max-bytes must be positive")
 	}
 	startOpts.ConfigFile = resolveConfigPath(*configPath)
 	startOpts.DataDir = strings.TrimSpace(*dataDirFlag)
@@ -686,6 +718,67 @@ func parseNodeFlags(args []string, stderr io.Writer) (startupOptions, cliCommand
 	startOpts.Node = runOpts
 
 	return startOpts, commands, nil
+}
+
+// addQueryLimitFlags declares the limits on queries served to one sort of
+// overlays. The names and units are those of the reference validator engine.
+func addQueryLimitFlags(flags *flag.FlagSet, suffix, overlays string, limit *p2p.QueryLimit) {
+	windowUsage := fmt.Sprintf(
+		"sliding window of the query limits in %s overlays, in `seconds`, 0 turns them off (default %g)",
+		overlays,
+		limit.Window.Seconds(),
+	)
+	flags.Func("fullnode-ratelimit-window-size"+suffix, windowUsage, func(value string) error {
+		seconds, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return err
+		}
+		if !(seconds >= 0 && seconds <= maxQueryLimitWindow.Seconds()) {
+			return fmt.Errorf("expected from 0 to %g seconds", maxQueryLimitWindow.Seconds())
+		}
+		limit.Window = time.Duration(seconds * float64(time.Second))
+		return nil
+	})
+	flags.Uint64Var(&limit.Global, "fullnode-ratelimit-global"+suffix, limit.Global, "heavy and medium queries served in "+overlays+" overlays per window, in cost units")
+	flags.Uint64Var(&limit.Heavy, "fullnode-ratelimit-heavy"+suffix, limit.Heavy, "heavy queries served in "+overlays+" overlays per window, in units of 2 MiB of requested data")
+	flags.Uint64Var(&limit.Medium, "fullnode-ratelimit-medium"+suffix, limit.Medium, "medium queries served in "+overlays+" overlays per window")
+	flags.Uint64Var(&limit.Small, "fullnode-ratelimit-small"+suffix, limit.Small, "small queries served in "+overlays+" overlays per window")
+}
+
+// sharedRuntimeOptions returns the runtime options that the validator and the
+// standalone collator take from the command line and the global config.
+func (o *startupOptions) sharedRuntimeOptions(hardforks int) validator.SharedRuntimeOptions {
+	return validator.SharedRuntimeOptions{
+		Messages: o.Messages,
+		Groups: groups.TrackerOptions{
+			MaximalVerticalSeqno: uint32(hardforks),
+			UnsafeRotations:      o.UnsafeRotations,
+		},
+	}
+}
+
+// parseUnsafeRotation reads MC_SEQNO:CC_SEQNO:ID, the form the reference
+// validator engine takes, so that one instruction fits all operators.
+func parseUnsafeRotation(value string) (groups.UnsafeRotationRule, error) {
+	parts := strings.Split(value, ":")
+	if len(parts) != 3 {
+		return groups.UnsafeRotationRule{}, errors.New("expected MC_SEQNO:CC_SEQNO:ID")
+	}
+
+	var numbers [3]uint32
+	for i, part := range parts {
+		number, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return groups.UnsafeRotationRule{}, err
+		}
+		numbers[i] = uint32(number)
+	}
+
+	return groups.UnsafeRotationRule{
+		FromMasterchainSeqno: numbers[0],
+		CatchainSeqno:        numbers[1],
+		ID:                   numbers[2],
+	}, nil
 }
 
 func loadNodeConfig(ctx context.Context, path string, readOnly bool) (nodeconfig.Config, bool, error) {

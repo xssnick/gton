@@ -332,6 +332,12 @@ func (s *SyncCoordinator) masterchainValidatorsForConsensus(current *tnstore.Blo
 	if err != nil {
 		return nil, fmt.Errorf("prepare validator set for %s: %w", tnstore.FormatBlockRef(blockID), err)
 	}
+	// The key comes from a header whose signatures are not checked yet. The hash
+	// covers the catchain seqno and the whole roster, so without a match the set
+	// of this state would stay cached under another epoch's key.
+	if prepared.Hash() != key.validatorSetHash {
+		return nil, fmt.Errorf("validator set hash mismatch for %s: header=%08x config=%08x", tnstore.FormatBlockRef(blockID), key.validatorSetHash, prepared.Hash())
+	}
 	return s.validatorCache.put(key, prepared), nil
 }
 

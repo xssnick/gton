@@ -219,6 +219,20 @@ func (spec *overlaySpec) enforcesAcceptQueries() bool {
 	return spec.Kind == overlayKindCustomFixed
 }
 
+// servedQueryLimiter picks the budget that chain queries from this overlay are
+// served from. A private overlay hands its queries to its own handler before
+// any budget is consulted.
+func (spec *overlaySpec) servedQueryLimiter(limiters *queryLimiters) *queryLimiter {
+	switch spec.Kind {
+	case overlayKindCustomFixed:
+		return &limiters.custom
+	case overlayKindFastSync:
+		return &limiters.protected
+	default:
+		return &limiters.public
+	}
+}
+
 // probeDrivenQueryReadiness reports that peer readiness is owned by the probe
 // loop, so an application-query outcome must park or drop the peer rather than
 // feed unreliability, failedQueries and RTT. On a fixed roster eviction is

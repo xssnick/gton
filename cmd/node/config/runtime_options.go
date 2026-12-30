@@ -27,7 +27,7 @@ type RuntimeOptions struct {
 }
 
 func (cfg Config) RuntimeOptions(nodeOpts gton.NodeOptions) (RuntimeOptions, error) {
-	p2pOpts, err := p2pOptionsFromConfig(cfg)
+	p2pOpts, err := p2pOptionsFromConfig(nodeOpts.P2P, cfg)
 	if err != nil {
 		return RuntimeOptions{}, err
 	}
@@ -368,11 +368,11 @@ func decodedCellCacheOptionsFromConfig(cfg Storage) (gton.DecodedCellCacheOption
 	return opts, nil
 }
 
-func p2pOptionsFromConfig(cfg Config) (p2p.Options, error) {
-	opts := p2p.Options{
-		ListenAddr:    strings.TrimSpace(cfg.ADNL.ListenAddr),
-		DHTListenAddr: strings.TrimSpace(cfg.DHT.ListenAddr),
-	}
+// p2pOptionsFromConfig fills in what the config defines. The rest of opts comes
+// from the command line and stays as it is.
+func p2pOptionsFromConfig(opts p2p.Options, cfg Config) (p2p.Options, error) {
+	opts.ListenAddr = strings.TrimSpace(cfg.ADNL.ListenAddr)
+	opts.DHTListenAddr = strings.TrimSpace(cfg.DHT.ListenAddr)
 
 	var err error
 	opts.PrivateKey, err = privateKeyFromSeed(cfg.ADNL.Key, "adnl.key")

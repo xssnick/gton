@@ -65,6 +65,9 @@ func normalizeCollatorRegistry(entries []CollatorRegistryEntry) ([]CollatorRegis
 		sort.Slice(result[i].CollatorADNLIDs, func(left, right int) bool {
 			return bytes.Compare(result[i].CollatorADNLIDs[left][:], result[i].CollatorADNLIDs[right][:]) < 0
 		})
+		if result[i].CollatorADNLIDs[0] == ([32]byte{}) {
+			return nil, fmt.Errorf("entry %d has a zero collator ADNL ID", i)
+		}
 		for index := 1; index < len(result[i].CollatorADNLIDs); index++ {
 			if result[i].CollatorADNLIDs[index] == result[i].CollatorADNLIDs[index-1] {
 				return nil, fmt.Errorf("entry %d has duplicate collator ADNL ID %x", i, result[i].CollatorADNLIDs[index])
@@ -117,19 +120,22 @@ func resolveCollators(state *State, config *Config) (Collators, error) {
 	for i := range config.persistentValidatorSets {
 		validatorCount += len(config.persistentValidatorSets[i].Validators)
 	}
-	validatorIdentities := make(map[[32]byte]struct{}, validatorCount*2)
+	// A zero ID cannot identify an overlay peer. Ignore it like an occupied
+	// validator ID so one malformed entry cannot prevent the group from starting.
+	excluded := make(map[[32]byte]struct{}, validatorCount*2+1)
+	excluded[[32]byte{}] = struct{}{}
 	for i := range config.persistentValidatorSets {
 		for j := range config.persistentValidatorSets[i].Validators {
 			validator := config.persistentValidatorSets[i].Validators[j]
-			validatorIdentities[validator.PublicKeyHash] = struct{}{}
-			validatorIdentities[ValidatorADNL(validator)] = struct{}{}
+			excluded[validator.PublicKeyHash] = struct{}{}
+			excluded[ValidatorADNL(validator)] = struct{}{}
 		}
 	}
 
 	if contract.Legacy == nil {
 		var ids [][32]byte
 		err = contract.ForEachNode(func(id [32]byte, node tlb.ValidatorRegistryNode) error {
-			if _, occupied := validatorIdentities[id]; !occupied && node.Roles&registry.RoleCollator != 0 {
+			if _, skip := excluded[id]; !skip && node.Roles&registry.RoleCollator != 0 {
 				ids = append(ids, id)
 			}
 			return nil
@@ -162,7 +168,7 @@ func resolveCollators(state *State, config *Config) (Collators, error) {
 
 			filtered := collators[:0]
 			for _, id := range collators {
-				if _, occupied := validatorIdentities[id]; !occupied {
+				if _, skip := excluded[id]; !skip {
 					filtered = append(filtered, id)
 				}
 			}

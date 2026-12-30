@@ -380,6 +380,11 @@ func (s *overlaySubscription) dispatchPeerQueryFrom(
 		return nil, errors.New("this node does not accept queries")
 	}
 
+	class, cost := servedQueryCost(req)
+	if !s.spec.servedQueryLimiter(&s.node.chainNode().queryLimiters).allow(time.Now(), class, cost) {
+		return nil, errQueryRateLimited
+	}
+
 	switch query := req.(type) {
 	case overlay.GetRandomPeers:
 		if s.fastSync != nil {

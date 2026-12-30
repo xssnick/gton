@@ -147,6 +147,7 @@ func DefaultNodeOptions() NodeOptions {
 		Logger:                  zerolog.Nop(),
 		ArchiveCheckpointPeriod: service.DefaultArchiveCatchUpCheckpointPeriod,
 		ArchivePrefetchWindows:  service.DefaultArchiveCatchUpPrefetchWindows,
+		P2P:                     p2p.Options{QueryLimits: p2p.DefaultQueryLimits()},
 	}
 }
 
@@ -171,6 +172,9 @@ func applyNodeOptionDefaults(opts NodeOptions) NodeOptions {
 	}
 	if opts.Storage.PersistentStateKeepRecent == 0 {
 		opts.Storage.PersistentStateKeepRecent = service.DefaultPersistentStateKeepRecent
+	}
+	if opts.P2P.QueryLimits == (p2p.QueryLimits{}) {
+		opts.P2P.QueryLimits = p2p.DefaultQueryLimits()
 	}
 	return opts
 }

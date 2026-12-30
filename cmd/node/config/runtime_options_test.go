@@ -128,7 +128,7 @@ func TestP2POptionsFromConfig(t *testing.T) {
 		},
 	}
 
-	opts, err := p2pOptionsFromConfig(cfg)
+	opts, err := p2pOptionsFromConfig(p2p.Options{}, cfg)
 	if err != nil {
 		t.Fatalf("p2p options: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestP2POptionsFromConfig(t *testing.T) {
 }
 
 func TestP2POptionsRejectsInvalidCustomOverlays(t *testing.T) {
-	_, err := p2pOptionsFromConfig(Config{
+	_, err := p2pOptionsFromConfig(p2p.Options{}, Config{
 		CustomOverlays: []CustomOverlay{{
 			Name: "private-a",
 			Nodes: []CustomOverlayNode{{
@@ -186,7 +186,7 @@ func TestP2POptionsConsensusADNLOmitted(t *testing.T) {
 	cfg := consensusTestConfig()
 	cfg.ConsensusADNL = nil
 
-	opts, err := p2pOptionsFromConfig(cfg)
+	opts, err := p2pOptionsFromConfig(p2p.Options{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +333,7 @@ func TestP2POptionsConsensusADNLRejectsInvalidConfig(t *testing.T) {
 			cfg := consensusTestConfig()
 			tc.change(&cfg)
 
-			_, err := p2pOptionsFromConfig(cfg)
+			_, err := p2pOptionsFromConfig(p2p.Options{}, cfg)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
 			}
@@ -346,7 +346,7 @@ func TestP2POptionsConsensusADNLAllowsWrappedQUICPorts(t *testing.T) {
 	cfg.ConsensusADNL.ListenAddr = "0.0.0.0:65000"
 	cfg.ConsensusADNL.ExternalAddr = "203.0.113.10:65000"
 
-	if _, err := p2pOptionsFromConfig(cfg); err != nil {
+	if _, err := p2pOptionsFromConfig(p2p.Options{}, cfg); err != nil {
 		t.Fatalf("C++-compatible QUIC port wraparound was rejected: %v", err)
 	}
 }
@@ -462,7 +462,7 @@ func TestP2POptionsConsensusADNLAdvertisedEndpoints(t *testing.T) {
 			cfg := consensusTestConfig()
 			tc.change(&cfg)
 
-			_, err := p2pOptionsFromConfig(cfg)
+			_, err := p2pOptionsFromConfig(p2p.Options{}, cfg)
 			if tc.want == "" {
 				if err != nil {
 					t.Fatalf("non-overlapping published endpoints were rejected: %v", err)
@@ -481,7 +481,7 @@ func TestP2POptionsConsensusADNLAllowsClientPrimary(t *testing.T) {
 	cfg.ADNL = ADNL{}
 	cfg.DHT = DHT{}
 
-	if _, err := p2pOptionsFromConfig(cfg); err != nil {
+	if _, err := p2pOptionsFromConfig(p2p.Options{}, cfg); err != nil {
 		t.Fatalf("consensus network with client-only primary transport was rejected: %v", err)
 	}
 }
@@ -492,7 +492,7 @@ func TestP2POptionsConsensusADNLAllowsDHTOnDifferentInterface(t *testing.T) {
 	cfg.ConsensusADNL.ExternalAddr = "203.0.113.11:30305"
 	cfg.DHT.ListenAddr = "127.0.0.2:30305"
 
-	if _, err := p2pOptionsFromConfig(cfg); err != nil {
+	if _, err := p2pOptionsFromConfig(p2p.Options{}, cfg); err != nil {
 		t.Fatalf("non-overlapping UDP endpoints were rejected: %v", err)
 	}
 }

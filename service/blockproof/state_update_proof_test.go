@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
@@ -667,4 +669,84 @@ func BenchmarkBlockProofBuildersCompact(b *testing.B) {
 	baseID, baseRoot := testMainnetMasterBlock(b)
 	id, root := testBlockWithStateUpdate(b, baseID, baseRoot, testStateTransitionUpdates(b, testCompactBigDepth).compact)
 	benchmarkBlockProofBuilders(b, id, root)
+}
+
+// The reference reads every persistent and temporary validator set out of a key
+// block proof, so a broadcast proof that prunes one of them is refused.
+func TestBroadcastProofRootKeepsKeyBlockValidatorSets(t *testing.T) {
+	ids := []uint32{
+		tlb.ConfigParamCatchainConfig,
+		tlb.ConfigParamPrevValidators,
+		tlb.ConfigParamPrevTempValidators,
+		tlb.ConfigParamCurrentValidators,
+		tlb.ConfigParamCurrentTempValidators,
+		tlb.ConfigParamNextValidators,
+		tlb.ConfigParamNextTempValidators,
+	}
+	params := cell.NewDict(32)
+	for _, id := range ids {
+		value := cell.BeginCell().MustStoreUInt(uint64(id), 32).MustStoreRef(testStateLeaf(uint64(id))).EndCell()
+		wrapped := cell.BeginCell().MustStoreRef(value).EndCell()
+		if err := params.SetIntKey(new(big.Int).SetUint64(uint64(id)), wrapped); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	details := cell.BeginCell().MustStoreDict(nil).MustStoreBoolBit(false).MustStoreBoolBit(false).EndCell()
+	custom := cell.BeginCell().
+		MustStoreUInt(0xcca5, 16).
+		MustStoreBoolBit(true).
+		MustStoreDict(nil).
+		MustStoreDict(nil).
+		MustStoreCoins(0).
+		MustStoreDict(nil).
+		MustStoreCoins(0).
+		MustStoreDict(nil).
+		MustStoreRef(details).
+		MustStoreSlice(make([]byte, 32), 256).
+		MustStoreRef(params.AsCell()).
+		EndCell()
+	extra := cell.BeginCell().
+		MustStoreUInt(0x4a33f6fd, 32).
+		MustStoreRef(testStateLeaf(1)).
+		MustStoreRef(testStateLeaf(2)).
+		MustStoreRef(testStateLeaf(3)).
+		MustStoreSlice(make([]byte, 64), 512).
+		MustStoreBoolBit(true).
+		MustStoreRef(custom).
+		EndCell()
+
+	id, source := testMainnetMasterBlock(t)
+	refs := make([]*cell.Cell, 4)
+	for i := range refs {
+		refs[i] = source.MustPeekRef(i)
+	}
+	refs[3] = extra
+	root, err := source.RebuildWithRefs(refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.RootHash = root.Hash()
+
+	proof, err := BroadcastProofRoot(id, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ton.CheckBlockProof(proof, id.RootHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := ConfigFromKeyBlock(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		value, err := config.GetParam(id)
+		if err != nil {
+			t.Fatalf("param %d is missing from the proof: %v", id, err)
+		}
+		if value.IsSpecial() || value.MustPeekRef(0).IsSpecial() {
+			t.Fatalf("param %d is pruned from the proof", id)
+		}
+	}
 }

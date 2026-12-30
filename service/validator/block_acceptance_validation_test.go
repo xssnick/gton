@@ -118,6 +118,14 @@ func TestValidateAcceptedKeyBlockConfigMatchesValidatorParamPolicy(t *testing.T)
 			want: "next validator set",
 		},
 		{
+			name: "malformed temporary set rejected",
+			params: map[uint32]*cell.Cell{
+				tlb.ConfigParamCurrentValidators:     validSet,
+				tlb.ConfigParamCurrentTempValidators: cell.BeginCell().MustStoreUInt(0xff, 8).EndCell(),
+			},
+			want: "current temporary validator set",
+		},
+		{
 			name: "malformed catchain config defaults",
 			params: map[uint32]*cell.Cell{
 				tlb.ConfigParamCurrentValidators: validSet,
